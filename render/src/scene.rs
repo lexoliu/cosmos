@@ -16,6 +16,8 @@
 //! payload           S64 words, split low half then high half per word
 //! ```
 //!
+//! Both regions are addressed through the header. In a persistent arena
+//! the payload grows from the front and the index grows from the end.
 //! A hash slot with a zero fourth word is empty, which is why chunk payload
 //! offsets are stored biased by one. Lookup is open-addressed with linear
 //! probing, so a chunk query costs a couple of probes instead of the linear
@@ -80,6 +82,26 @@ impl SceneSample {
 
     const fn solid(material: MaterialId) -> Self {
         Self { material, skip: 1 }
+    }
+
+    /// Depth of a liquid in this voxel along the outward radial face, in metres.
+    /// Resolve partial cells through the same optical palette as the ray marcher.
+    #[must_use]
+    pub fn liquid_height_m(self, palette: &[crate::MaterialGpu], liquid: MaterialId) -> f32 {
+        if liquid == 0 {
+            return 0.0;
+        }
+        if self.material == liquid {
+            return 1.0;
+        }
+        // As in material_of, a sparse palette has no optics for unknown ids.
+        if let Some(entry) = palette.get(usize::from(self.material)) {
+            let [base, _, _, layer] = entry.subsurface_color_pad;
+            if layer < 0.0 && base.to_bits() == f32::from(liquid).to_bits() {
+                return -layer;
+            }
+        }
+        0.0
     }
 
     /// Whether this sample hit a non-empty voxel (`material != 0`).
@@ -409,6 +431,9 @@ impl<'a> SceneView<'a> {
 
         let header = self.s64_word(offset);
         let root_mask = (header & 0xFF) as u32;
+        if root_mask == 0 {
+            return SceneSample::empty(CHUNK_AXIS);
+        }
         let branch_count = ((header >> 8) & 0xF) as u32;
         let leaf_count = ((header >> 12) & 0xFFF) as u32;
         let stored_lod = S64Lod::from_bits(((header >> 24) & 0x3) as u8);
@@ -449,11 +474,7 @@ impl<'a> SceneView<'a> {
         if branch_mask & (1u64 << leaf_index) == 0 {
             return SceneSample::empty(LEAF_AXIS);
         }
-        let prefix = if leaf_index == 0 {
-            0
-        } else {
-            (1u64 << leaf_index) - 1
-        };
+        let prefix = (1u64 << leaf_index) - 1;
         let leaf_rank = (branch_mask & prefix).count_ones();
 
         let leaves_start = offset + 1 + branch_count * 2;
@@ -489,8 +510,9 @@ impl<'a> SceneView<'a> {
         let shift = ((voxel_index % 4) * 16).cast_unsigned();
         let material = ((packed >> shift) & 0xFFFF) as MaterialId;
         if material == 0 {
-            // Mixed leaves store empty voxels too; a single voxel is skippable.
-            return SceneSample::empty(1);
+            let octant = ((local[0] >> 1) & 1) | (local[1] & 2) | ((local[2] & 2) << 1);
+            let mask = descriptor >> crate::s64::UNIFORM_OCTANTS_SHIFT;
+            return SceneSample::empty(if mask & (1 << octant) == 0 { 1 } else { 2 });
         }
         SceneSample::solid(material)
     }
@@ -675,8 +697,41 @@ mod tests {
         assert_eq!(view.sample([5, 1, 1]).skip, 4);
         // A different root child of the same chunk is root-child-sized.
         assert_eq!(view.sample([20, 1, 1]).skip, 16);
+        let empty = scene_from(&[(coord, boxed_chunk(0))]);
+        let loaded = SceneView::new(&empty);
+        assert_eq!(loaded.chunk_count(), 1);
+        assert_eq!(loaded.sample([20, 1, 1]).skip, 32);
         // A neighbouring chunk is absent entirely.
         assert_eq!(view.sample([40, 1, 1]).skip, 32);
+    }
+
+    #[test]
+    fn mixed_leaves_skip_empty_octants_across_the_world_origin() {
+        for x in [-1, 0] {
+            let coord = ChunkCoord { x, y: -1, z: 0 };
+            let mut cells = boxed_chunk(0);
+            for z in 0..4 {
+                for y in 0..4 {
+                    for x in 0..4 {
+                        // Leave just the octants off the diagonal empty.
+                        if (x < 2) == (z < 2) && y % 2 == 0 {
+                            cells[LocalPos::new(x, y, z).to_index()] = 5;
+                        }
+                    }
+                }
+            }
+            let words = scene_from(&[(coord, cells)]);
+            let view = SceneView::new(&words);
+            for z in 0..4 {
+                for y in 0..4 {
+                    for x in 0..4 {
+                        let local = LocalPos::new(x, y, z);
+                        let sample = view.sample(world_of(coord, local));
+                        assert_eq!(sample.skip, if (x < 2) == (z < 2) { 1 } else { 2 });
+                    }
+                }
+            }
+        }
     }
 
     #[test]

@@ -4,17 +4,20 @@ use cosmos_core::direction::Direction;
 use cosmos_core::material::Phase;
 use cosmos_core::voxel::MaterialId;
 use cosmos_engine::RenderSnapshot;
+use cosmos_render::material_gpu::LiquidLayers;
 use cosmos_render::{
-    ArenaFlushStats, ChunkRebuildInput, ComputePresenter, InteractionProbe, PartialRebuildStats,
-    S64, S64Lod, SceneArena, rebuild_chunks_parallel,
+    ArenaFlushStats, ChunkRebuildInput, ComputePresenter, InteractionProbe, MaterialGpu,
+    PartialRebuildStats, S64, S64Lod, SceneArena, rebuild_chunks_parallel,
 };
-use cosmos_voxel::{ChunkData, L1_DIRTY_ALL, VoxelWorld};
+use cosmos_voxel::{ChunkData, VoxelWorld};
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use cosmos::falling_blocks::{FallingBlockRenderer, FallingBlockSnapshot};
 
 use crate::creature_render::CreatureDynamicRenderer;
-use crate::ingame::{CreatureRenderSnapshot, InteractionProbeResult, InteractionTarget};
+use crate::ingame::{
+    CreatureRenderSnapshot, InGameSession, InteractionProbeResult, InteractionTarget,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PendingGpuOp {
@@ -30,30 +33,51 @@ pub struct RenderBridge {
     presenter_synced: bool,
     generation: u64,
     last_rebuild_stats: PartialRebuildStats,
-    liquid_materials: Vec<bool>,
+    phases: RenderPhases,
     hidden_creature_positions: FxHashSet<WorldPos>,
     hidden_creature_indices: FxHashMap<ChunkCoord, Vec<usize>>,
+    snapshots: Vec<CreatureRenderSnapshot>,
     creatures: CreatureDynamicRenderer,
     #[allow(dead_code, reason = "called by Wave 2 runtime integration")]
     falling_blocks: FallingBlockRenderer,
 }
 
-fn build_liquid_material_table() -> Vec<bool> {
-    let materials = compiled_assets::materials();
-    let mut table = vec![false; materials.len()];
-    for (id, slot) in table.iter_mut().enumerate() {
-        let Ok(mat_id) = MaterialId::try_from(id) else {
-            break;
-        };
-        if let Some(def) = materials.get(mat_id) {
-            *slot = def.phase_at_293k == Phase::Liquid;
-        }
-    }
-    table
+// Phase changes retain the species ID in the simulation. Resolve the
+// solid or liquid optical material only when building the render snapshot.
+#[derive(Debug)]
+struct RenderPhases {
+    palette: Vec<MaterialGpu>,
+    liquids: Vec<Option<LiquidLayers>>,
+    water: MaterialId,
+    ice: MaterialId,
 }
 
-fn is_liquid_material(table: &[bool], material: MaterialId) -> bool {
-    table.get(usize::from(material)).copied().unwrap_or(false)
+impl RenderPhases {
+    fn new() -> Self {
+        let materials = compiled_assets::materials();
+        let water = materials.id_of("water").expect("registered water");
+        let ice = materials.solid_form(water);
+        let mut palette = crate::creature_render::client_palette(&materials);
+        let mut liquids = vec![None; materials.len()];
+        for (id, _, def) in materials.iter() {
+            if def.phase_at_293k == Phase::Liquid {
+                liquids[usize::from(id)] = Some(LiquidLayers::append(&mut palette, id));
+            }
+        }
+        for species in [ice, materials.id_of("snow").expect("registered snow")] {
+            liquids[usize::from(species)] = liquids[usize::from(water)];
+        }
+        Self {
+            palette,
+            liquids,
+            water,
+            ice,
+        }
+    }
+
+    fn liquid(&self, material: MaterialId) -> Option<LiquidLayers> {
+        self.liquids[usize::from(material)]
+    }
 }
 
 enum RenderMaterialBuf<'a> {
@@ -76,35 +100,46 @@ impl RenderMaterialBuf<'_> {
 /// Returns a zero-copy borrow when the chunk contains neither visible fluid nor masked markers.
 fn effective_render_materials<'a>(
     chunk: &'a ChunkData,
-    liquid_materials: &[bool],
+    phases: &RenderPhases,
     hidden_indices: Option<&[usize]>,
 ) -> RenderMaterialBuf<'a> {
     let has_hidden = hidden_indices.is_some_and(|indices| !indices.is_empty());
-    let first_visible_fluid = chunk.ext.as_deref().and_then(|ext| {
+    let frozen = chunk.material.contains(&phases.water);
+    // Occupancy markers may hide water in the only wet cell in a chunk.
+    // Search for the first visible liquid only on the zero-copy path.
+    let start_idx = if has_hidden || frozen {
+        0
+    } else if let Some(first) = chunk.ext.as_deref().and_then(|ext| {
         (0..CHUNK_VOLUME).find(|&i| {
             ext.fluid_level[i] > 0
                 && chunk.material[i] == 0
-                && is_liquid_material(liquid_materials, ext.fluid_type[i])
+                && phases.liquid(ext.fluid_type[i]).is_some()
         })
-    });
-    if first_visible_fluid.is_none() && !has_hidden {
+    }) {
+        first
+    } else {
         return RenderMaterialBuf::Borrowed(&chunk.material);
-    }
+    };
     let mut merged = chunk.material.clone();
-    if let (Some(start_idx), Some(ext)) = (first_visible_fluid, chunk.ext.as_deref()) {
-        for i in start_idx..CHUNK_VOLUME {
-            if ext.fluid_level[i] > 0
-                && merged[i] == 0
-                && is_liquid_material(liquid_materials, ext.fluid_type[i])
-            {
-                merged[i] = ext.fluid_type[i];
+    if frozen {
+        for mat in &mut *merged {
+            if *mat == phases.water {
+                *mat = phases.ice;
             }
         }
     }
     if let Some(indices) = hidden_indices {
         for &idx in indices {
-            if idx < CHUNK_VOLUME {
-                merged[idx] = 0;
+            merged[idx] = 0;
+        }
+    }
+    if let Some(ext) = chunk.ext.as_deref() {
+        for i in start_idx..CHUNK_VOLUME {
+            if merged[i] == 0
+                && ext.fluid_level[i] > 0
+                && let Some(liquid) = phases.liquid(ext.fluid_type[i])
+            {
+                merged[i] = liquid.material(ext.fluid_level[i]);
             }
         }
     }
@@ -139,16 +174,54 @@ impl RenderBridge {
             presenter_synced: false,
             generation: 0,
             last_rebuild_stats: PartialRebuildStats::default(),
-            liquid_materials: build_liquid_material_table(),
+            phases: RenderPhases::new(),
             hidden_creature_positions: FxHashSet::default(),
             hidden_creature_indices: FxHashMap::default(),
+            snapshots: Vec::new(),
             creatures: CreatureDynamicRenderer::new(),
             falling_blocks: FallingBlockRenderer::new(),
         }
     }
 
+    #[must_use]
+    pub fn material_palette(&self) -> &[MaterialGpu] {
+        &self.phases.palette
+    }
+
+    /// Mask actor occupancy before rebuilding terrain, so a step never uploads a marker
+    /// and then removes it in a second rebuild of the same chunk.
+    pub fn sync_session(&mut self, session: &mut InGameSession) {
+        self.snapshots = session.creature_render_snapshots();
+        self.sync_masks(session.world_mut().voxels_mut());
+    }
+
+    fn sync_masks(&mut self, world: &mut VoxelWorld) {
+        let next: FxHashSet<_> = self
+            .snapshots
+            .iter()
+            .filter(|s| s.cover_albedo.is_none())
+            .map(|s| s.position)
+            .collect();
+        if next != self.hidden_creature_positions {
+            for pos in self.hidden_creature_positions.symmetric_difference(&next) {
+                let (coord, local) = pos.to_chunk_and_local();
+                world.mark_render_dirty(coord, local);
+            }
+            self.hidden_creature_positions = next;
+            self.hidden_creature_indices.clear();
+            for pos in &self.hidden_creature_positions {
+                let (coord, local) = pos.to_chunk_and_local();
+                self.hidden_creature_indices
+                    .entry(coord)
+                    .or_default()
+                    .push(local.to_index());
+            }
+        }
+        self.sync_world(world);
+    }
+
     /// Incrementally rebuild only the dirty `4x4x4` L1 subtrees reported by
-    /// `VoxelWorld::take_render_dirty` across `rayon` workers and update the
+    /// `VoxelWorld::take_render_dirty` and update the
     /// persistent scene arena in place.
     ///
     /// Returns whether any resident chunk was added, updated, or removed.
@@ -169,7 +242,7 @@ impl RenderBridge {
                         dirty_mask,
                         effective_render_materials(
                             chunk,
-                            &self.liquid_materials,
+                            &self.phases,
                             self.hidden_creature_indices.get(&coord).map(Vec::as_slice),
                         ),
                     ));
@@ -179,6 +252,14 @@ impl RenderBridge {
                 None => removed.push(coord),
             }
         }
+        self.apply_dirty(&prepared, removed)
+    }
+
+    fn apply_dirty(
+        &mut self,
+        prepared: &[(ChunkCoord, [u64; 8], RenderMaterialBuf<'_>)],
+        removed: impl IntoIterator<Item = ChunkCoord>,
+    ) -> bool {
         let inputs: Vec<ChunkRebuildInput<'_>> = prepared
             .iter()
             .map(|(coord, dirty_mask, material)| ChunkRebuildInput {
@@ -211,6 +292,9 @@ impl RenderBridge {
             stats.rebuilt_leaves += result.stats.rebuilt_leaves;
             stats.reused_leaves += result.stats.reused_leaves;
             stats.reused_octants += result.stats.reused_octants;
+            if self.resident.get(&result.coord) == Some(&result.s64) {
+                continue;
+            }
             self.arena
                 .upsert_chunk(result.coord, &result.s64)
                 .expect("scene arena exceeded GPU voxel budget");
@@ -244,7 +328,7 @@ impl RenderBridge {
                     entry.l1_dirty_mask,
                     effective_render_materials(
                         &entry.data,
-                        &self.liquid_materials,
+                        &self.phases,
                         self.hidden_creature_indices
                             .get(&entry.coord)
                             .map(Vec::as_slice),
@@ -252,52 +336,7 @@ impl RenderBridge {
                 )
             })
             .collect();
-        let inputs: Vec<ChunkRebuildInput<'_>> = prepared
-            .iter()
-            .map(|(coord, dirty_mask, material)| ChunkRebuildInput {
-                coord: *coord,
-                existing: self.resident.get(coord),
-                material: material.as_array(),
-                dirty_mask: *dirty_mask,
-                target_lod: S64Lod::L2,
-            })
-            .collect();
-
-        let rebuilt = if inputs.is_empty() {
-            Vec::new()
-        } else {
-            rebuild_chunks_parallel(&inputs)
-        };
-
-        let mut changed = false;
-        let mut stats = PartialRebuildStats::default();
-
-        for &coord in snapshot.unloaded_chunks.iter() {
-            if self.resident.remove(&coord).is_some() {
-                self.arena.remove_chunk(coord);
-                self.pending_gpu_ops.insert(coord, PendingGpuOp::Remove);
-                changed = true;
-            }
-        }
-
-        for result in rebuilt {
-            stats.rebuilt_leaves += result.stats.rebuilt_leaves;
-            stats.reused_leaves += result.stats.reused_leaves;
-            stats.reused_octants += result.stats.reused_octants;
-            self.arena
-                .upsert_chunk(result.coord, &result.s64)
-                .expect("scene arena exceeded GPU voxel budget");
-            self.resident.insert(result.coord, result.s64);
-            self.pending_gpu_ops
-                .insert(result.coord, PendingGpuOp::Upsert);
-            changed = true;
-        }
-
-        self.last_rebuild_stats = stats;
-        if changed {
-            self.generation += 1;
-        }
-        changed
+        self.apply_dirty(&prepared, snapshot.unloaded_chunks.iter().copied())
     }
 
     /// Stream pending chunk upserts and removals into `presenter`'s persistent
@@ -337,77 +376,26 @@ impl RenderBridge {
         presenter.flush_scene_arena(device, queue)
     }
 
-    /// Synchronizes live creature snapshots into sculpted multi-voxel GPU dynamic bodies
-    /// while hiding their legacy `1x1x1` static occupancy markers from the terrain S64.
+    /// Interpolate joints and refresh motion vectors between simulation ticks.
     pub fn sync_creatures(
         &mut self,
-        snapshots: &[CreatureRenderSnapshot],
-        world: &VoxelWorld,
         presenter: &mut ComputePresenter,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         dt_seconds: f32,
     ) {
-        let mut next_positions: FxHashSet<WorldPos> = FxHashSet::default();
-        for snap in snapshots {
-            next_positions.insert(snap.position);
-        }
-
-        if next_positions != self.hidden_creature_positions {
-            let mut affected_chunks: FxHashSet<ChunkCoord> = FxHashSet::default();
-            for pos in self
-                .hidden_creature_positions
-                .symmetric_difference(&next_positions)
-            {
-                affected_chunks.insert(pos.to_chunk_and_local().0);
-            }
-            self.hidden_creature_positions = next_positions;
-            self.hidden_creature_indices.clear();
-            for &pos in &self.hidden_creature_positions {
-                let (coord, local) = pos.to_chunk_and_local();
-                self.hidden_creature_indices
-                    .entry(coord)
-                    .or_default()
-                    .push(local.to_index());
-            }
-            let mut prepared: Vec<(ChunkCoord, RenderMaterialBuf<'_>)> = Vec::new();
-            for coord in affected_chunks {
-                if let Some(chunk) = world.get_chunk(coord) {
-                    prepared.push((
-                        coord,
-                        effective_render_materials(
-                            chunk,
-                            &self.liquid_materials,
-                            self.hidden_creature_indices.get(&coord).map(Vec::as_slice),
-                        ),
-                    ));
-                }
-            }
-            if !prepared.is_empty() {
-                let inputs: Vec<ChunkRebuildInput<'_>> = prepared
-                    .iter()
-                    .map(|(coord, material)| ChunkRebuildInput {
-                        coord: *coord,
-                        existing: self.resident.get(coord),
-                        material: material.as_array(),
-                        dirty_mask: L1_DIRTY_ALL,
-                        target_lod: S64Lod::L2,
-                    })
-                    .collect();
-                for result in rebuild_chunks_parallel(&inputs) {
-                    self.arena
-                        .upsert_chunk(result.coord, &result.s64)
-                        .expect("scene arena exceeded GPU voxel budget");
-                    self.resident.insert(result.coord, result.s64);
-                    self.pending_gpu_ops
-                        .insert(result.coord, PendingGpuOp::Upsert);
-                }
-                self.generation += 1;
-            }
-        }
-
-        self.creatures
-            .sync_to_presenter(snapshots, dt_seconds, presenter, device, queue);
+        self.creatures.sync_to_presenter(
+            &self.snapshots,
+            dt_seconds,
+            presenter,
+            device,
+            queue,
+            crate::creature_render::Terrain {
+                scene: self.arena.view(),
+                palette: &self.phases.palette,
+                water: self.phases.water,
+            },
+        );
     }
 
     /// Removes all creature dynamic bodies and clears marker masks when exiting a session.
@@ -417,6 +405,7 @@ impl RenderBridge {
         device: &wgpu::Device,
         queue: &wgpu::Queue,
     ) {
+        self.snapshots.clear();
         self.hidden_creature_positions.clear();
         self.hidden_creature_indices.clear();
         self.creatures.clear(presenter, device, queue);
@@ -484,30 +473,52 @@ impl RenderBridge {
         self.arena.words()
     }
 
-    #[must_use]
-    #[allow(clippy::unused_self)]
-    pub fn decode_probe(&self, probe: InteractionProbe) -> InteractionProbeResult {
+    pub fn apply_probe(&self, session: &mut InGameSession, probe: InteractionProbe) {
+        if let Some((target, contact)) = self.decode_probe(probe) {
+            session.apply_probe_at(InteractionProbeResult { hit: Some(target) }, contact);
+        } else {
+            session.apply_probe(InteractionProbeResult { hit: None });
+        }
+    }
+
+    fn decode_probe(&self, probe: InteractionProbe) -> Option<(InteractionTarget, [f32; 3])> {
         if probe.has_hit == 0 {
-            return InteractionProbeResult { hit: None };
+            return None;
         }
-        let material =
-            MaterialId::try_from(probe.material).expect("interaction material overflowed u16");
-        InteractionProbeResult {
-            hit: Some(InteractionTarget {
-                hit: WorldPos {
-                    x: i64::from(probe.hit_x),
-                    y: i64::from(probe.hit_y),
-                    z: i64::from(probe.hit_z),
-                },
-                place: WorldPos {
-                    x: i64::from(probe.place_x),
-                    y: i64::from(probe.place_y),
-                    z: i64::from(probe.place_z),
-                },
-                face: decode_direction(probe.face),
-                material,
-            }),
-        }
+        let contact = WorldPos {
+            x: i64::from(probe.hit_x),
+            y: i64::from(probe.hit_y),
+            z: i64::from(probe.hit_z),
+        };
+        let face = decode_direction(probe.face);
+        // A moving limb is not a terrain voxel. Resolve the body against the
+        // latest visible population and keep its actual contact for occlusion.
+        let (hit, offset) = if let Some(body) = probe.dynamic_body_id() {
+            let id = crate::creature_render::part_owner(body)?;
+            let actor = self
+                .snapshots
+                .iter()
+                .find(|actor| actor.id == id && actor.cover_albedo.is_none())?;
+            let point = cosmos_engine::player_sim::relative_position_m(
+                contact,
+                glam::Vec3::from_array(probe.hit_offset),
+                actor.position,
+            );
+            (actor.position, point.as_vec3().to_array())
+        } else if self.hidden_creature_positions.contains(&contact) {
+            // A stale terrain readback must never turn into a hit on a moving animal.
+            return None;
+        } else {
+            (contact, probe.hit_offset)
+        };
+        let target = InteractionTarget {
+            hit,
+            place: face.surface_offset(hit, 0, 1, 0),
+            face,
+            material: MaterialId::try_from(probe.material)
+                .expect("interaction material overflowed u16"),
+        };
+        Some((target, offset))
     }
 }
 
@@ -519,6 +530,142 @@ mod tests {
     use cosmos_voxel::{ChunkData, VoxelWorld};
 
     use super::RenderBridge;
+
+    #[test]
+    fn pick_follows_the_owner_of_a_moving_part_and_discards_retired_bodies() {
+        use cosmos_core::direction::Direction;
+        use cosmos_render::InteractionProbe;
+        let mut bridge = RenderBridge::new();
+        let position = WorldPos {
+            x: 31,
+            y: 1500,
+            z: -32,
+        };
+        bridge
+            .snapshots
+            .push(crate::ingame::CreatureRenderSnapshot {
+                id: 4,
+                species_name: "boar".into(),
+                position,
+                facing: Direction::PosX,
+                needs: cosmos_engine::fauna::CreatureNeeds::default(),
+                cover_albedo: None,
+            });
+        let probe = |body: u64| InteractionProbe {
+            has_hit: 2,
+            body_words: [
+                u32::try_from(body & u64::from(u32::MAX)).unwrap(),
+                u32::try_from(body >> 32).unwrap(),
+            ],
+            hit_x: 32,
+            hit_y: 1501,
+            hit_z: -32,
+            hit_offset: [0.25, 0.125, 0.75],
+            face: 4,
+            material: 1,
+            ..InteractionProbe::empty()
+        };
+        for part in [0, 1, 10] {
+            let (hit, point) = bridge
+                .decode_probe(probe(crate::creature_render::part_body_id(4, part)))
+                .unwrap();
+            assert_eq!(hit.hit, position);
+            assert_eq!(hit.place, WorldPos { z: -31, ..position });
+            assert!(
+                glam::Vec3::from_array(point)
+                    .abs_diff_eq(glam::Vec3::new(1.25, 1.125, 0.75), f32::EPSILON)
+            );
+        }
+        assert!(
+            bridge
+                .decode_probe(probe(cosmos::falling_blocks::FALLING_BLOCK_BODY_ID_OFFSET))
+                .is_none()
+        );
+        assert!(
+            bridge
+                .decode_probe(probe(cosmos::ship_render::SHIP_BODY_ID_OFFSET))
+                .is_none()
+        );
+        bridge.hidden_creature_positions.insert(position);
+        assert!(
+            bridge
+                .decode_probe(InteractionProbe {
+                    has_hit: 1,
+                    hit_x: 31,
+                    hit_y: 1500,
+                    hit_z: -32,
+                    ..probe(0)
+                })
+                .is_none()
+        );
+        bridge.snapshots[0].cover_albedo = Some([0.4, 0.3, 0.2]);
+        assert!(
+            bridge
+                .decode_probe(probe(crate::creature_render::part_body_id(4, 1)))
+                .is_none()
+        );
+        bridge.snapshots.clear();
+        assert!(
+            bridge
+                .decode_probe(probe(crate::creature_render::part_body_id(4, 1)))
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn crossing_a_chunk_boundary_hides_markers_and_keeps_simultaneous_edits() {
+        let mut world = VoxelWorld::new();
+        for x in 0..=1 {
+            world.insert_chunk(ChunkData::new(ChunkCoord { x, y: 0, z: 0 }));
+        }
+        let old = WorldPos { x: 31, y: 1, z: 0 };
+        let new = WorldPos { x: 32, ..old };
+        let ground = WorldPos { y: 0, ..new };
+        world.set_voxel(old, Voxel::solid(32));
+        world.set_voxel(ground, Voxel::solid(2));
+        let mut bridge = RenderBridge::new();
+        bridge
+            .snapshots
+            .push(crate::ingame::CreatureRenderSnapshot {
+                id: 1,
+                species_name: "wolf".into(),
+                position: old,
+                facing: cosmos_core::direction::Direction::PosX,
+                needs: cosmos_engine::fauna::CreatureNeeds::default(),
+                cover_albedo: None,
+            });
+        bridge.sync_masks(&mut world);
+        let generation = bridge.generation();
+        bridge.snapshots[0].position = new;
+        world.set_voxel(old, Voxel::VACUUM);
+        world.set_voxel(new, Voxel::solid(32));
+        bridge.sync_masks(&mut world);
+        assert_eq!(bridge.last_rebuild_stats().rebuilt_leaves, 2);
+        assert_eq!(
+            bridge.generation(),
+            generation,
+            "occupancy alone never reuploads terrain"
+        );
+        bridge.snapshots[0].position = old;
+        world.set_voxel(new, Voxel::VACUUM);
+        world.set_voxel(old, Voxel::solid(32));
+        world.set_voxel(ground, Voxel::VACUUM);
+        bridge.sync_masks(&mut world);
+        assert_eq!(bridge.generation(), generation + 1);
+        let view = SceneView::new(bridge.payload_words());
+        for p in [[31, 1, 0], [32, 1, 0], [32, 0, 0]] {
+            assert_eq!(view.sample(p).material, 0);
+        }
+        bridge.snapshots[0].cover_albedo = Some([0.4, 0.3, 0.2]);
+        world.set_voxel(old, Voxel::solid(2));
+        bridge.sync_masks(&mut world);
+        assert_eq!(
+            SceneView::new(bridge.payload_words())
+                .sample([31, 1, 0])
+                .material,
+            2
+        );
+    }
 
     #[test]
     fn sync_world_rebuilds_only_dirty_l1_leaf_and_removes_unloaded_chunks() {
@@ -622,6 +769,62 @@ mod tests {
     }
 
     #[test]
+    fn liquid_level_changes_rebuild_one_leaf_and_keep_the_species() {
+        let pos = WorldPos { x: 12, y: 16, z: 4 };
+        let mut world = VoxelWorld::new();
+        let mut bridge = RenderBridge::new();
+        let water = bridge.phases.water;
+        for level in [190, 41, u8::MAX, 0] {
+            world.set_voxel(pos, Voxel::VACUUM.with_fluid(water, level));
+            assert!(bridge.sync_world(&mut world));
+            if level != 190 {
+                assert_eq!(bridge.last_rebuild_stats.rebuilt_leaves, 1);
+            }
+            let terrain = crate::creature_render::Terrain {
+                scene: SceneView::new(bridge.payload_words()),
+                palette: bridge.material_palette(),
+                water,
+            };
+            let fill = cosmos_core::voxel::decode_liquid_fraction(level);
+            assert!((terrain.water_level_m(pos) - fill).abs() < f64::from(f32::EPSILON));
+            let id = terrain.scene.sample([12, 16, 4]).material;
+            match level {
+                0 => assert_eq!(id, 0),
+                u8::MAX => assert_eq!(id, water),
+                _ => {
+                    let data = bridge.material_palette()[usize::from(id)].subsurface_color_pad;
+                    assert_eq!(data[0], f32::from(water));
+                    assert!((fill + f64::from(data[3])).abs() < f64::from(f32::EPSILON));
+                }
+            }
+        }
+        world.set_voxel_non_visual(pos, Voxel::VACUUM.with_fluid(1, 97));
+        assert!(!bridge.sync_world(&mut world));
+    }
+
+    #[test]
+    fn a_wading_creature_does_not_leave_a_dry_hole_in_the_liquid() {
+        let phases = super::RenderPhases::new();
+        let water = phases.water;
+        let layers = phases.liquid(water).unwrap();
+        let marker = cosmos_compiled_assets::materials().id_of("flesh").unwrap();
+        let local = cosmos_core::coord::LocalPos::new(8, 3, 0);
+        let index = local.to_index();
+        let mut chunk = ChunkData::new(ChunkCoord { x: 0, y: 0, z: 0 });
+        for level in [128, u8::MAX, 0] {
+            chunk.set(local, Voxel::solid(marker).with_fluid(water, level));
+            let rendered = super::effective_render_materials(&chunk, &phases, Some(&[index]));
+            let expected = if level == 0 {
+                0
+            } else {
+                layers.material(level)
+            };
+            assert_eq!(rendered.as_array()[index], expected);
+            assert_eq!(chunk.material[index], marker);
+        }
+    }
+
+    #[test]
     fn liquid_fluids_surface_in_s64_while_gases_stay_transparent() {
         let mut world = VoxelWorld::new();
         let coord = ChunkCoord { x: 0, y: 0, z: 0 };
@@ -635,11 +838,21 @@ mod tests {
             cosmos_core::coord::LocalPos::new(4, 4, 4),
             Voxel::new(0, 5, 255, 293.0, 101_325.0),
         );
+        chunk.set(
+            cosmos_core::coord::LocalPos::new(5, 4, 4),
+            Voxel::new(5, 0, 0, 255.0, 101_325.0),
+        );
+        chunk.set(
+            cosmos_core::coord::LocalPos::new(6, 4, 4),
+            Voxel::new(0, 16, 255, 295.0, 101_325.0),
+        );
         world.insert_chunk(chunk);
 
         let mut bridge = RenderBridge::new();
         assert!(bridge.sync_world(&mut world));
         let view = SceneView::new(bridge.payload_words());
+        assert_eq!(view.sample([5, 4, 4]).material, 16);
+        assert_eq!(view.sample([6, 4, 4]).material, 5);
         assert_eq!(view.sample([2, 2, 2]).material, 0);
         assert_eq!(view.sample([4, 4, 4]).material, 5);
     }

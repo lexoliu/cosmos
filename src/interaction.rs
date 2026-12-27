@@ -1294,7 +1294,7 @@ impl CompassViewModel {
                 kind: wp.kind,
                 label: wp.label.clone(),
                 distance_voxels: distance_between(player_pos, wp.position),
-                bearing_degrees: horizontal_bearing_degrees(player_pos, wp.position),
+                bearing_degrees: horizontal_bearing_degrees(camera, wp.position),
             })
             .collect();
         Self {
@@ -1321,29 +1321,16 @@ fn find_looked_at_planet(
         return None;
     }
     let active_name = &session.active_planet().name;
-    let (sy, cy) = camera.yaw_radians.sin_cos();
-    let (sp, cp) = camera.pitch_radians.sin_cos();
-    let look_dir = glam::Vec3::new(sy * cp, sp, -cy * cp).normalize();
-    if look_dir.y < -0.05 {
+    let (_, _, look_dir) = camera.view_axes();
+    if look_dir.dot(camera.frame * glam::Vec3::Y) < -0.05 {
         return None;
     }
-    let player = glam::Vec3::new(
-        i64_to_f32(camera.position.x),
-        i64_to_f32(camera.position.y),
-        i64_to_f32(camera.position.z),
-    );
-
     let mut best: Option<(f32, &str)> = None;
     for planet in session.planets().iter() {
         if &planet.name == active_name {
             continue;
         }
-        let center = glam::Vec3::new(
-            i64_to_f32(planet.center.x),
-            i64_to_f32(planet.center.y),
-            i64_to_f32(planet.center.z),
-        );
-        let to_planet = center - player;
+        let to_planet = camera.relative_to_eye(planet.center, glam::Vec3::ZERO);
         let dist = to_planet.length();
         if dist < 1.0 {
             continue;
@@ -1363,9 +1350,11 @@ fn find_looked_at_planet(
     })
 }
 
-fn horizontal_bearing_degrees(from: WorldPos, to: WorldPos) -> Option<u16> {
-    let dx = i64_to_f32(to.x - from.x);
-    let dz = i64_to_f32(to.z - from.z);
+fn horizontal_bearing_degrees(camera: CameraState, to: WorldPos) -> Option<u16> {
+    let offset =
+        cosmos_engine::player_sim::relative_position_m(to, glam::Vec3::ZERO, camera.position);
+    let tangent = camera.frame.conjugate() * offset.as_vec3();
+    let (dx, dz) = (tangent.x, tangent.z);
     if dx.abs() < 0.5 && dz.abs() < 0.5 {
         return None;
     }
@@ -2657,6 +2646,25 @@ mod tests {
         }
         .affected_positions(WorldPos { x: 9, y: 8, z: 7 }, Direction::PosZ);
         assert_eq!(positions, vec![WorldPos { x: 9, y: 8, z: 7 }]);
+    }
+
+    #[test]
+    fn compass_bearings_follow_the_tangent_frame() {
+        let here = WorldPos {
+            x: 5000,
+            y: 0,
+            z: 0,
+        };
+        let mut camera = CameraState::from_spawn(here);
+        camera.frame = glam::Quat::from_rotation_z(-std::f32::consts::FRAC_PI_2);
+        assert_eq!(
+            super::horizontal_bearing_degrees(camera, WorldPos { y: 7, ..here }),
+            Some(270)
+        );
+        assert_eq!(
+            super::horizontal_bearing_degrees(camera, WorldPos { x: 5002, ..here }),
+            None
+        );
     }
 
     #[test]

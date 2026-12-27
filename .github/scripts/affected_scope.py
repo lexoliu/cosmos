@@ -6,7 +6,7 @@ plus `src/lib.rs` module declarations using Python's standard-library
 `tomllib`, maps changed repository paths (including cross-directory `assets/**`
 and `tests/golden/**` embeddings) to affected packages and Cargo targets, and
 emits exact Clippy, Nextest, doc-test, and determinism commands sized to stay
-within the 15-minute PR CI budget.
+within the per-job PR CI budgets.
 
 The root `cosmos --lib` unit test binary (including the heavy world-prewarm
 tests) and release-profile benchmark linking (`cargo bench --workspace --no-run`)
@@ -563,6 +563,10 @@ def compute_affected_scope(
                 _propagate_lib_change(graph, selections, lib_pkg)
             for test_pkg in test_only_pkgs:
                 selections[test_pkg].lib_unit_tests = True
+            if path == "assets/materials.toml":
+                selections["cosmos-render"].integration_tests.update(
+                    ("gpu_atmo_water", "gpu_pbr_sss")
+                )
             continue
 
         # 4. Fail-closed fallback on unknown paths.
@@ -575,7 +579,7 @@ def compute_affected_scope(
             selections[name].mark_all(lib_changed=True)
 
     # Assemble minimal, non-overlapping Clippy, Nextest, doc-test, and
-    # determinism command lists within the 15-minute PR CI budget.
+    # determinism command lists within the per-job PR CI budgets.
     ordered_pkgs = sorted(graph.packages)
     root_pkg = graph.root_package
     whole_pkgs = [p for p in ordered_pkgs if selections[p].all_targets]
@@ -607,32 +611,29 @@ def compute_affected_scope(
                     ["cargo", "clippy", "-p", pkg_name, *target_flags, "--", *STRICT_CLIPPY_ARGS]
                 )
 
-    # Keep PR CI strictly within 15 minutes by running affected member crates
+    # Keep PR CI within budget by running affected member crates
     # (`test-crates`) and root client targets (`test-client`) in parallel, and
     # enumerating root `--bins` + explicit `--test <name>` targets rather than
     # `--tests` (which in Cargo includes `cosmos --lib`). Heavy `cosmos --lib`
     # unit tests execute in `.github/workflows/nightly.yml` while `cosmos --lib`
     # still compiles and passes Clippy, doc-tests, and integration tests on PRs.
-    crates_nextest_cmds: list[list[str]] = []
-    crates_involved_pkgs: set[str] = set()
-    whole_member_pkgs = [p for p in whole_pkgs if p != root_pkg]
-    if whole_member_pkgs:
-        pkg_flags = [arg for p in whole_member_pkgs for arg in ("-p", p)]
-        crates_nextest_cmds.append(["cargo", "nextest", "run", *pkg_flags, "--no-tests", "warn"])
-        crates_involved_pkgs.update(whole_member_pkgs)
+    def member_commands(packages: set[str]) -> list[list[str]]:
+        commands: list[list[str]] = []
+        flags = [arg for p in whole_pkgs if p in packages for arg in ("-p", p)]
+        if flags:
+            commands.append(["cargo", "nextest", "run", *flags, "--no-tests", "warn"])
+        for name in partial_pkgs:
+            if name in packages:
+                targets = _build_nextest_target_flags(selections[name], graph.packages[name])
+                if targets:
+                    commands.append(
+                        ["cargo", "nextest", "run", "-p", name, *targets, "--no-tests", "warn"]
+                    )
+        return commands
 
-    for pkg_name in partial_pkgs:
-        if pkg_name == root_pkg:
-            continue
-        sel = selections[pkg_name]
-        if not sel.has_any_test_target():
-            continue
-        target_flags = _build_nextest_target_flags(sel, graph.packages[pkg_name])
-        if target_flags:
-            crates_nextest_cmds.append(
-                ["cargo", "nextest", "run", "-p", pkg_name, *target_flags, "--no-tests", "warn"]
-            )
-            crates_involved_pkgs.add(pkg_name)
+    members = {
+        p for p in affected_packages if p != root_pkg and selections[p].has_any_test_target()
+    }
 
     client_nextest_cmds: list[list[str]] = []
     client_involved_pkgs: set[str] = set()
@@ -648,17 +649,6 @@ def compute_affected_scope(
                 ["cargo", "nextest", "run", "-p", root_pkg, *target_flags, "--no-tests", "warn"]
             )
             client_involved_pkgs.add(root_pkg)
-
-    crates_doctest_pkgs = [
-        p
-        for p in ordered_pkgs
-        if p != root_pkg and selections[p].lib_changed and graph.packages[p].doctest_enabled
-    ]
-    crates_doctest_cmd: list[str] | None = None
-    if crates_doctest_pkgs:
-        pkg_flags = [arg for p in crates_doctest_pkgs for arg in ("-p", p)]
-        crates_doctest_cmd = ["cargo", "test", "--doc", *pkg_flags]
-        crates_involved_pkgs.update(crates_doctest_pkgs)
 
     client_doctest_cmd: list[str] | None = None
     if root_sel.lib_changed and graph.packages[root_pkg].doctest_enabled:
@@ -682,7 +672,6 @@ def compute_affected_scope(
                 "fail",
             ]
         )
-        crates_involved_pkgs.add("cosmos-planet")
 
     client_determinism_cmds: list[list[str]] = []
     if (
@@ -714,11 +703,56 @@ def compute_affected_scope(
     gpu_targets = {"cosmos-render", "cosmos-test-harness", root_pkg}
 
     run_lint = bool(clippy_cmds)
-    run_test_crates = bool(crates_nextest_cmds or crates_doctest_cmd or crates_determinism_cmds)
     run_test_client = bool(client_nextest_cmds or client_doctest_cmd or client_determinism_cmds)
-    crates_shard_count = 3 if (run_test_crates and len(crates_involved_pkgs) >= 4) else 1
-    crates_shards = list(range(1, crates_shard_count + 1))
-    client_shard_count = 4 if (run_test_client and root_sel.all_targets) else 1
+
+    # Lavapipe dominates the renderer suite. Count partitions distribute each
+    # binary round-robin across four runners, while keeping
+    # the server and scripting dependencies out of those builds.
+    render = selections["cosmos-render"]
+    split_render = (
+        render.all_targets
+        or render.all_integration_tests
+        or "gpu_atmo_water" in render.integration_tests
+        or len(render.integration_tests) > 1
+    )
+    graphics = members & gpu_targets if split_render else set()
+    other = members - graphics
+    crates_shards = []
+    for label, packages, count in (
+        ("crates", other, 2 if len(other) >= 4 else 1),
+        ("render", graphics, 4),
+    ):
+        commands = member_commands(packages)
+        if not commands:
+            continue
+        # Match Cargo's feature set to the build that already ran on
+        # this runner. Combining renderer and server docs rebuilt both.
+        docs = [
+            arg
+            for p in sorted(packages)
+            if selections[p].lib_changed and graph.packages[p].doctest_enabled
+            for arg in ("-p", p)
+        ]
+        for index in range(1, count + 1):
+            flags = ["--partition", f"count:{index}/{count}"] if count > 1 else []
+            crates_shards.append({
+                "label": f"{label} ({index}/{count})",
+                "commands": [cmd + flags for cmd in commands],
+                "doctest": ["cargo", "test", "--doc", *docs] if docs and index == 1 else None,
+                "needs_alsa_udev": any_transitively_touches(packages, native_audio_input_targets),
+                "needs_vulkan": any_transitively_touches(packages, gpu_targets),
+            })
+    if members and not crates_shards:
+        raise ValueError("member checks selected without a test target")
+
+    # Keep the eight render_present cases spread across runners even for
+    # a focused shader edit. Hash partitioning placed four on one runner.
+    render_client = (
+        root_sel.all_targets
+        or root_sel.all_integration_tests
+        or "render_present" in root_sel.integration_tests
+    )
+    client_shard_count = 4 if (run_test_client and render_client) else 1
     client_shards = list(range(1, client_shard_count + 1))
 
     return {
@@ -728,25 +762,18 @@ def compute_affected_scope(
         "affected_packages": affected_packages,
         "run_fmt": needs_fmt,
         "run_lint": run_lint,
-        "run_test_crates": run_test_crates,
+        "run_test_crates": bool(crates_shards),
         "run_test_client": run_test_client,
-        "crates_shard_count": crates_shard_count,
         "crates_shards": crates_shards,
         "client_shard_count": client_shard_count,
         "client_shards": client_shards,
         "lint_needs_alsa_udev": run_lint
         and any_transitively_touches(affected_packages, native_audio_input_targets),
-        "crates_needs_alsa_udev": run_test_crates
-        and any_transitively_touches(crates_involved_pkgs, native_audio_input_targets),
-        "crates_needs_vulkan": run_test_crates
-        and any_transitively_touches(crates_involved_pkgs, gpu_targets),
         "client_needs_alsa_udev": run_test_client
         and any_transitively_touches(client_involved_pkgs, native_audio_input_targets),
         "client_needs_vulkan": run_test_client
         and any_transitively_touches(client_involved_pkgs, gpu_targets),
         "clippy_cmds": clippy_cmds,
-        "crates_nextest_cmds": crates_nextest_cmds,
-        "crates_doctest_cmd": crates_doctest_cmd,
         "crates_determinism_cmds": crates_determinism_cmds,
         "client_nextest_cmds": client_nextest_cmds,
         "client_doctest_cmd": client_doctest_cmd,
@@ -841,20 +868,15 @@ def _write_github_output(output_path: Path, plan: dict[str, object]) -> None:
         "run_test_crates",
         "run_test_client",
         "lint_needs_alsa_udev",
-        "crates_needs_alsa_udev",
-        "crates_needs_vulkan",
         "client_needs_alsa_udev",
         "client_needs_vulkan",
     )
     json_keys = (
         "affected_packages",
-        "crates_shard_count",
         "crates_shards",
         "client_shard_count",
         "client_shards",
         "clippy_cmds",
-        "crates_nextest_cmds",
-        "crates_doctest_cmd",
         "crates_determinism_cmds",
         "client_nextest_cmds",
         "client_doctest_cmd",

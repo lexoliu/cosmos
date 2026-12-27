@@ -156,6 +156,8 @@ pub enum LocomotionType {
 /// Sensory detection ranges and environmental comfort bounds for a creature.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct CreatureSenses {
+    /// Height of the eyes above the ground in metres at unit body scale.
+    pub eye_height_m: f32,
     /// Visual detection range in metres.
     pub sight_range: f32,
     /// Visual field-of-view angle in degrees or radians per perception config.
@@ -448,6 +450,11 @@ impl CreatureRegistry {
             assert!(
                 !creature.body_plan.parts.is_empty(),
                 "creature {} must define body parts",
+                creature.name
+            );
+            assert!(
+                creature.senses.eye_height_m.is_finite() && creature.senses.eye_height_m > 0.0,
+                "creature {} eye height must be positive and finite",
                 creature.name
             );
             assert!(

@@ -16,6 +16,11 @@
 
 //!include "common/camera.wgsl"
 //!include "common/sky.wgsl"
+//!include "common/noise.wgsl"
+@group(0) @binding(19) var<uniform> atmo: AtmosphereParams;
+@group(0) @binding(20) var linear_sampler: sampler;
+//!include "common/cloud_projection.wgsl"
+//!include "common/cloud_light.wgsl"
 //!include "common/material.wgsl"
 //!include "common/sss.wgsl"
 
@@ -39,7 +44,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let material = unpack_gbuffer_material(normal_material.w);
     if (
         material_subsurface_of(material) <= 1e-4
-            || (material == params.water_material_id && material_opacity_of(material) < 0.95)
+            || is_liquid_water(material) || crystal_boundary(normal_material.w)
     ) {
         textureStore(sss_out, out_coord, vec4<f32>(0.0));
         return;

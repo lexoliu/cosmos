@@ -27,72 +27,7 @@
 //!include "common/noise.wgsl"
 //!include "common/brdf.wgsl"
 
-fn is_liquid_water(material: u32) -> bool {
-    return material != 0u
-        && material == params.water_material_id
-        && material_opacity_of(material) < 0.95;
-}
-
-fn ao_occluder_weight(world: vec3<i32>, cache: ptr<function, ChunkCache>) -> f32 {
-    let mat = sample_scene_cached_lod(world, cache, SCENE_LOD_L2).material;
-    if (mat == 0u) {
-        return 0.0;
-    }
-    let op = material_opacity_of(mat);
-    if (op < 0.95) {
-        return op * 0.35;
-    }
-    return 1.0;
-}
-
-fn corner_ao_term(side_a: f32, side_b: f32, corner: f32) -> f32 {
-    let occ = select(side_a + side_b + corner, 3.0, side_a >= 0.99 && side_b >= 0.99);
-    return mix(1.0, 0.72, occ / 3.0);
-}
-
-/// Smooth bilinear 4-corner voxel ambient occlusion using a single shared
-/// `ChunkCache` across all eight face-plane neighbours. Transparent and porous
-/// materials contribute reduced occlusion so foliage and glass never darken
-/// adjacent ground like solid bricks.
-fn voxel_ao(hit_voxel: vec3<i32>, surface_world: vec3<f32>, normal: vec3<f32>) -> f32 {
-    let face_axis = vec3<i32>(
-        i32(round(normal.x)),
-        i32(round(normal.y)),
-        i32(round(normal.z)),
-    );
-    var tangent_a = vec3<i32>(1, 0, 0);
-    var tangent_b = vec3<i32>(0, 1, 0);
-    var u = fract(surface_world.x);
-    var v = fract(surface_world.y);
-    if (face_axis.y != 0) {
-        tangent_a = vec3<i32>(1, 0, 0);
-        tangent_b = vec3<i32>(0, 0, 1);
-        u = fract(surface_world.x);
-        v = fract(surface_world.z);
-    } else if (face_axis.x != 0) {
-        tangent_a = vec3<i32>(0, 1, 0);
-        tangent_b = vec3<i32>(0, 0, 1);
-        u = fract(surface_world.y);
-        v = fract(surface_world.z);
-    }
-
-    let root = hit_voxel + face_axis;
-    var cache = empty_chunk_cache();
-    let pa = ao_occluder_weight(root + tangent_a, &cache);
-    let na = ao_occluder_weight(root - tangent_a, &cache);
-    let pb = ao_occluder_weight(root + tangent_b, &cache);
-    let nb = ao_occluder_weight(root - tangent_b, &cache);
-    let pp = ao_occluder_weight(root + tangent_a + tangent_b, &cache);
-    let pn = ao_occluder_weight(root + tangent_a - tangent_b, &cache);
-    let np = ao_occluder_weight(root - tangent_a + tangent_b, &cache);
-    let nn = ao_occluder_weight(root - tangent_a - tangent_b, &cache);
-
-    let c00 = corner_ao_term(na, nb, nn);
-    let c10 = corner_ao_term(pa, nb, pn);
-    let c01 = corner_ao_term(na, pb, np);
-    let c11 = corner_ao_term(pa, pb, pp);
-    return mix(mix(c00, c10, u), mix(c01, c11, u), v);
-}
+//!include "common/voxel_ao.wgsl"
 
 fn safe_decode_normal(encoded: vec3<u32>) -> vec3<f32> {
     let n = decode_normal(encoded);
@@ -113,6 +48,7 @@ fn upsample_half_lighting(
     coord: vec2<i32>,
     centre_depth: f32,
     centre_normal: vec3<f32>,
+    incidence: f32,
     need_reflect: bool,
     need_sss: bool,
 ) -> HalfLighting {
@@ -128,7 +64,10 @@ fn upsample_half_lighting(
     var refl_acc = vec3<f32>(0.0);
     var sss_acc = vec3<f32>(0.0);
     var weight_sum = 0.0;
-    let inv_depth = 1.0 / max(centre_depth, 0.25);
+    // Project the depth difference onto the surface normal. Neighbouring
+    // rays on the same plane differ by at most the pixel diagonal, plus
+    // half-float rounding of the stored ray length.
+    let tolerance = pixel_radius_m(centre_depth) * 3.0 + centre_depth * 0.0005;
 
     for (var i = 0; i < span.x * span.y; i += 1) {
         let half_tap = lo + vec2<i32>(i % span.x, i / span.x);
@@ -139,8 +78,8 @@ fn upsample_half_lighting(
         let n_dot = max(dot(centre_normal, tap_nd.xyz), 0.0);
         let n2 = n_dot * n_dot;
         let n4 = n2 * n2;
-        let depth_rel = abs(tap_nd.w - centre_depth) * inv_depth;
-        let w = (n4 * n4) * exp(-depth_rel * 12.0);
+        let separation = abs(tap_nd.w - centre_depth) * incidence;
+        let w = (n4 * n4) * (1.0 - smoothstep(tolerance, 2.0 * tolerance, separation));
         if (w > 1e-4) {
             gi_acc += textureLoad(gi_in, half_tap, 0).rgb * w;
             if (need_reflect) {
@@ -153,7 +92,9 @@ fn upsample_half_lighting(
         }
     }
     if (weight_sum > 1e-4) {
-        let inv_w = 1.0 / weight_sum;
+        // Fade the last incompatible tap instead of amplifying a sliver of
+        // background irradiance to full intensity at a silhouette.
+        let inv_w = 1.0 / max(weight_sum, 0.25);
         return HalfLighting(gi_acc * inv_w, refl_acc * inv_w, sss_acc * inv_w);
     }
     // No compatible neighbour on this surface. Do not leak light through it.
@@ -196,26 +137,19 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let roughness = surface.roughness;
     let n_dot_v = max(dot(surface.normal, v), 1e-4);
     let f0 = surface_f0(material, albedo);
-    let diffuse_albedo = albedo * (1.0 - metallic) * (1.0 - fresnel_avg(f0));
+    let diffuse_albedo = surface_diffuse(normal_material.w, albedo, metallic) * (1.0 - fresnel_avg(f0));
 
     // Direct illumination resolved by ReSTIR DI (both sun/celestial lights and
     // active emissive voxels, with Cook-Torrance GGX BRDF and S64 visibility).
     let direct = textureLoad(di_in, coord, 0).rgb;
 
-    // Voxel corner AO applies to near-field opaque static L2 geometry only;
-    // porous foliage already resolves 3D micro-voxel self-shadowing, and
-    // dynamic bodies / distant L1/L0 macro-voxels shade cleanly without it.
-    var ao = 1.0;
-    if (!is_dynamic && pos_depth.w <= 24.0 && !material_is_porous_foliage(material)) {
-        let ao_fade = 1.0 - smoothstep(18.0, 24.0, pos_depth.w);
-        ao = mix(1.0, voxel_ao(voxel_pos, surface_world, geometric), ao_fade);
-    }
+    let ao = contact_visibility(voxel_pos, surface_world, geometric, pos_depth.w, material, is_dynamic);
 
     // Unified half-resolution bilateral upsample for GI, specular reflections,
     // and subsurface scattering (reads 8 B/texel `half_nd_in` once per tap).
-    let need_reflect = metallic > 0.0 || material_roughness_of(material) < 0.5;
-    let need_sss = material_subsurface_of(material) > 0.01;
-    let half_lit = upsample_half_lighting(coord, pos_depth.w, geometric, need_reflect, need_sss);
+    let need_reflect = traces_reflection(metallic, roughness);
+    let need_sss = material_subsurface_of(material) > 0.01 && !crystal_boundary(normal_material.w);
+    let half_lit = upsample_half_lighting(coord, pos_depth.w, geometric, abs(dot(geometric, v)), need_reflect, need_sss);
 
     // Half-resolution ReSTIR GI (denoised) — zero fake unoccluded sky ambient so
     // sealed underground caves with zero emitters remain genuinely dark.

@@ -15,8 +15,8 @@ struct Params {
     exposure: f32,
     /// Rays cast toward the sun's disc per pixel: spec 05's quality tier.
     shadow_taps: u32,
-    /// A-trous iterations run over the GI buffer, likewise tier-driven.
-    denoise_passes: u32,
+    /// Fraction of water tiles tracing a second pair of paths per quad.
+    water_pair_fraction: f32,
     /// Stride in `u32` words per row of the packed `rg16float` motion buffer.
     motion_stride_words: u32,
     camera_x: i32,
@@ -28,9 +28,9 @@ struct Params {
     camera_frac_z: f32,
     /// Specular reflection bounce depth: 1 on Standard, 2 on High (spec 05).
     reflection_bounces: u32,
-    camera_yaw: f32,
-    camera_pitch: f32,
+    camera_right: vec3<f32>,
     camera_fov_degrees: f32,
+    camera_forward: vec3<f32>,
     /// Frame delta time in seconds for dt-scaled pupil adaptation and particles.
     delta_time_s: f32,
     sun_dir_x: f32,
@@ -53,9 +53,9 @@ struct Params {
     prev_camera_frac_y: f32,
     prev_camera_frac_z: f32,
     prev_height: u32,
-    prev_camera_yaw: f32,
-    prev_camera_pitch: f32,
+    prev_camera_right: vec3<f32>,
     prev_camera_fov_degrees: f32,
+    prev_camera_forward: vec3<f32>,
     /// Tier-driven cloud ray-march step count (32 Standard, 64 High).
     cloud_steps: u32,
     /// Material id treated as liquid water when opacity < 0.95 (default 5).
@@ -67,14 +67,26 @@ struct Params {
     /// Normalized foliage wind sway amplitude (`0.0` in vacuum or zero wind).
     wind_strength: f32,
     /// World voxel coordinates of the targeted block for depth-occluded selection
-    /// outline rendering (`target_voxel_active != 0u` when active).
+    /// outline rendering (`SCENE_SELECTION` when active).
     target_voxel_x: i32,
     target_voxel_y: i32,
     target_voxel_z: i32,
-    target_voxel_active: u32,
+    scene_flags: u32,
     local_up: vec3<f32>,
     wind_y: f32,
+    camera_voxel_from_center: vec3<f32>,
+    radial_frame: u32,
+    // The direct beam and diffuse scattering scale at the camera's altitude.
+    solar: vec3<f32>,
+    first_liquid_layer: u32,
+    sky_filter: vec3<f32>,
+    surface_gravity_m_s2: f32,
 }
+
+// Shared with the host's Params.
+const SCENE_SELECTION = 1u;
+const SCENE_DYNAMIC_BODIES = 2u;
+const SCENE_SUBMERGED = 4u;
 
 /// Dynamic `VoxelBody` motion region for body-relative motion vector emission.
 /// Mirrors `BodyMotionRegion` in `render/src/drs.rs`.
@@ -99,6 +111,8 @@ struct InteractionProbe {
     hit_offset_x: f32,
     hit_offset_y: f32,
     hit_offset_z: f32,
+    body_id_low: u32,
+    body_id_high: u32,
 }
 
 /// Active half-resolution sub-viewport extent for the current DRS render size.
@@ -139,3 +153,7 @@ fn unpack_gbuffer_body_slot(packed: u32) -> u32 {
 fn pack_gbuffer_material_body(material: u32, body_slot: u32) -> u32 {
     return (material & 0xFFFFu) | ((body_slot & 0xFFFFu) << 16u);
 }
+
+// Solar angular radius in radians (0.53 degrees across), shared by
+// visibility, the visible disc and the path tracer's light sampler.
+const SUN_DISC_ANGULAR_RADIUS: f32 = 0.00465;

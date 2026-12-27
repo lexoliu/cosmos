@@ -23,33 +23,22 @@ fn camera_delta_from_prev() -> vec3<f32> {
     );
 }
 
-fn forward_dir_for(yaw: f32, pitch: f32) -> vec3<f32> {
-    let cp = cos(pitch);
-    return normalize(vec3<f32>(
-        sin(yaw) * cp,
-        sin(pitch),
-        -cos(yaw) * cp,
-    ));
-}
-
 fn forward_dir() -> vec3<f32> {
-    return forward_dir_for(params.camera_yaw, params.camera_pitch);
+    return params.camera_forward;
 }
 
-/// Orthonormal camera basis for arbitrary `(yaw, pitch)`.
-fn camera_basis_for(yaw: f32, pitch: f32) -> mat3x3<f32> {
-    let forward = forward_dir_for(yaw, pitch);
-    let right = vec3<f32>(cos(yaw), 0.0, sin(yaw));
-    let up = cross(right, forward);
-    return mat3x3<f32>(right, up, forward);
-}
-
+// Current and prior rays are evaluated in the transported frame used by the player.
+// The previous orientation belongs to its own origin, including camera roll.
 fn camera_basis() -> mat3x3<f32> {
-    return camera_basis_for(params.camera_yaw, params.camera_pitch);
+    let right = params.camera_right;
+    let forward = params.camera_forward;
+    return mat3x3<f32>(right, cross(right, forward), forward);
 }
 
 fn prev_camera_basis() -> mat3x3<f32> {
-    return camera_basis_for(params.prev_camera_yaw, params.prev_camera_pitch);
+    let right = params.prev_camera_right;
+    let forward = params.prev_camera_forward;
+    return mat3x3<f32>(right, cross(right, forward), forward);
 }
 
 /// Sub-pixel jittered screen UV for render pixel `pixel` inside the active

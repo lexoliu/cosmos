@@ -89,7 +89,7 @@ fn load_surface_fast(coord: vec2<i32>) -> SurfaceSample {
     }
     let nm = textureLoad(normal_material_in, coord, 0);
     let material = unpack_gbuffer_material(nm.w);
-    if (material == params.water_material_id && material_opacity_of(material) < 0.95) {
+    if (is_liquid_water(material)) {
         return SurfaceSample(
             false,
             vec3<f32>(0.0),
@@ -118,7 +118,7 @@ fn load_surface_fast(coord: vec2<i32>) -> SurfaceSample {
         geom_n,
         v,
         albedo,
-        albedo * (1.0 - metallic),
+        surface_diffuse(nm.w, albedo, metallic),
         roughness,
         f0,
         pd.w,
@@ -155,8 +155,7 @@ fn eval_target_pdf(s: SurfaceSample, light_index: u32) -> f32 {
     }
     let light = light_table.lights[light_index];
     let rad = restir_eval_emissive_radiance(
-        s.surf_pos,
-        s.geom_n,
+        restir_emissive_geometry(s.surf_pos, s.geom_n, light),
         s.shade_n,
         s.v,
         s.diffuse_albedo,
@@ -237,7 +236,11 @@ fn run_initial_temporal(gid: vec2<u32>, coord: vec2<i32>) -> bool {
             //    temporal/spatial reuse (dynamic body occlusion is verified in
             //    `main_spatial`'s final visibility ray).
             let light = light_table.lights[chosen_idx];
-            if (!restir_trace_light_visibility_static(s.surf_pos, s.geom_n, light, rnd0.zw)) {
+            let geom = restir_emissive_geometry(s.surf_pos, s.geom_n, light);
+            let tr = restir_emissive_transmittance(
+                s.surf_pos, s.geom_n, geom, light.radiance_half_extent.w, rnd0.zw, false,
+            );
+            if (all(tr == vec3<f32>(0.0))) {
                 curr.weight = 0.0;
             }
         }
@@ -330,6 +333,32 @@ fn run_initial_temporal(gid: vec2<u32>, coord: vec2<i32>) -> bool {
     return curr.weight > 0.0;
 }
 
+fn cache_surface(coord: vec2<i32>, pd: vec4<f32>, nm: vec4<u32>, geom_n: vec3<f32>,
+                 v: vec3<f32>) -> ProceduralSurface {
+    let slot = unpack_gbuffer_body_slot(nm.w);
+    let body = select(SCENE_NO_BODY, slot - 1u, slot != 0u);
+    let submerged = (params.scene_flags & SCENE_SUBMERGED) != 0u;
+    let proc = evaluate_hit(unpack_gbuffer_material(nm.w), pd.xyz, geom_n, v, pd.w,
+                            body, submerged);
+    textureStore(surface_out, coord, pack_surface(proc.albedo, proc.roughness, proc.normal));
+    return proc;
+}
+
+// A submerged primary ray has no air-side light reservoirs. Only real
+// solids consume the surface cache. An exit interface has material zero.
+@compute @workgroup_size(8, 8, 1)
+fn submerged_material(@builtin(global_invocation_id) gid: vec3<u32>) {
+    if (gid.x >= params.width || gid.y >= params.height) {
+        return;
+    }
+    let coord = vec2<i32>(gid.xy);
+    let pd = textureLoad(pos_depth_in, coord, 0);
+    let nm = textureLoad(normal_material_in, coord, 0);
+    if (pd.w > 0.0 && unpack_gbuffer_material(nm.w) != 0u) {
+        _ = cache_surface(coord, pd, nm, restir_safe_normal(nm.xyz), normalize(-pd.xyz));
+    }
+}
+
 fn run_spatial_and_resolve(gid: vec2<u32>, coord: vec2<i32>) {
     let out_idx = reservoir_index(coord);
     let pd = textureLoad(pos_depth_in, coord, 0);
@@ -340,7 +369,7 @@ fn run_spatial_and_resolve(gid: vec2<u32>, coord: vec2<i32>) {
     }
     let nm = textureLoad(normal_material_in, coord, 0);
     let material = unpack_gbuffer_material(nm.w);
-    if (material == params.water_material_id && material_opacity_of(material) < 0.95) {
+    if (material == 0u || is_liquid_water(material)) {
         textureStore(di_out, coord, vec4<f32>(0.0));
         textureStore(surface_out, coord, vec4<u32>(0u));
         return;
@@ -364,16 +393,15 @@ fn run_spatial_and_resolve(gid: vec2<u32>, coord: vec2<i32>) {
         }
     }
     let v = normalize(-pd.xyz);
-    let slot = unpack_gbuffer_body_slot(nm.w);
-    let need_normal = has_sun || has_emissives || material_metallic_of(material) > 0.0 || material_roughness_of(material) < 0.5;
-    let proc = evaluate_hit(material, pd.xyz, geom_n, v, pd.w, select(SCENE_NO_BODY, slot - 1u, slot != 0u), need_normal);
-    textureStore(surface_out, coord, pack_surface(proc.albedo, proc.roughness, proc.normal));
+    // A film of water or a polished facet can reflect the sky even on
+    // the unlit side of a nominally matte material.
+    let proc = cache_surface(coord, pd, nm, geom_n, v);
     if (!has_sun && !has_emissives) {
         textureStore(di_out, coord, vec4<f32>(0.0, 0.0, 0.0, 1.0));
         return;
     }
     let s = SurfaceSample(true, surf_pos, geom_n, proc.normal, v, proc.albedo,
-        proc.albedo * (1.0 - material_metallic_of(material)), proc.roughness,
+        surface_diffuse(nm.w, proc.albedo, material_metallic_of(material)), proc.roughness,
         surface_f0(material, proc.albedo), pd.w);
 
     // 1. Directional sun/celestial direct illumination from unified light table
@@ -503,11 +531,13 @@ fn run_spatial_and_resolve(gid: vec2<u32>, coord: vec2<i32>) {
         && final_r.weight > 0.0)
     {
         let light = light_table.lights[final_r.light_index];
-        let visible = restir_trace_light_visibility(s.surf_pos, s.geom_n, light, rnd_vis.xy);
-        if (visible) {
+        let geom = restir_emissive_geometry(s.surf_pos, s.geom_n, light);
+        let tr = restir_emissive_transmittance(
+            s.surf_pos, s.geom_n, geom, light.radiance_half_extent.w, rnd_vis.xy, true,
+        );
+        if (any(tr > vec3<f32>(0.0))) {
             let contrib = restir_eval_emissive_radiance(
-                s.surf_pos,
-                s.geom_n,
+                geom,
                 s.shade_n,
                 s.v,
                 s.diffuse_albedo,
@@ -515,7 +545,7 @@ fn run_spatial_and_resolve(gid: vec2<u32>, coord: vec2<i32>) {
                 s.f0,
                 light,
             );
-            emissive_direct = contrib * final_r.weight;
+            emissive_direct = tr * contrib * final_r.weight;
         } else {
             final_r.weight = 0.0;
         }

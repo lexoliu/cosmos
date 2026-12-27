@@ -12,24 +12,63 @@ const TAU_BRDF: f32 = 6.28318530718;
 const INV_PI: f32 = 0.31830988618;
 const BRDF_INV_PI: f32 = 0.31830988618;
 
-/// Direct solar irradiance, in the same arbitrary units as the sky in
-/// `common/sky.wgsl`.
-///
-/// What matters is the ratio between this and `SKY_INTENSITY`, because eye
-/// adaptation normalises the absolute level away. A sunlit diffuse surface
-/// should out-radiate the zenith sky by a few times over.
-const SUN_RADIANCE: vec3<f32> = vec3<f32>(10.8, 9.8, 8.2);
+const ROOT_SOIL = vec3<f32>(0.34, 0.23, 0.14);
 
-/// Angular radius of the sun's disc, in radians (~0.53 degrees diameter).
-const SUN_DISC_ANGULAR_RADIUS: f32 = 0.00465;
+// Humus darkens the upper half metre beneath turf. Use the same
+// vertical profile for resolved clods and the footprint of a bounce.
+fn rooted_soil(height: f32) -> vec3<f32> {
+    return ROOT_SOIL * mix(vec3<f32>(1.0), vec3<f32>(0.29, 0.24, 0.21),
+                           smoothstep(0.26, 0.80, height));
+}
 
 // Secondary rays integrate over a wider footprint. Retain the low-frequency
 // colour field without resolving individual pores or parallax.
-fn bounce_color(material: u32, pos: vec3<f32>) -> vec3<f32> {
+fn filtered_albedo(material: u32, pos: vec3<f32>, n: vec3<f32>) -> vec3<f32> {
     let variation = value_noise_3d(pos * 0.14) * 2.0 - 1.0;
     let amplitude = mix(0.04, 0.16, material_roughness_of(material))
         * (1.0 - material_metallic_of(material) * 0.8);
-    return material_albedo_of(material) * (1.0 + variation * amplitude);
+    var color = material_albedo_of(material);
+    if (material_surface_class(material) == 3u) {
+        if (n.y < 0.5) {
+            let height = select(fract(pos.y), 0.0, n.y < -0.5);
+            color = mix(rooted_soil(height), color, smoothstep(0.72, 0.88, height));
+        } else {
+            // Average the shaded root mat and scattered leaf tips over the
+            // bounce footprint. The underside is exposed soil, handled above.
+            color *= mix(0.59, 0.83, 0.5 + variation * 0.5);
+        }
+    }
+    return color * (1.0 + variation * amplitude);
+}
+
+fn bounce_color(hit: RayHit, pos: vec3<f32>, n: vec3<f32>) -> vec3<f32> {
+    let material = hit.material;
+    if (hit.body_index != SCENE_NO_BODY) {
+        let body = dynamic_bodies[hit.body_index];
+        let local = quat_rotate(body.inv_rotation, pos - scene_camera_origin() - body.pos_rel_radius.xyz);
+        let color = filtered_albedo(material, local, quat_rotate(body.inv_rotation, n));
+        return coat_color(material, color, body.grid_dims_flags.w);
+    }
+    let basis = growth_frame(voxel_radial(hit.voxel));
+    return filtered_albedo(material, (surface_origin() + (pos - scene_camera_origin())) * basis, n * basis);
+}
+
+// Diffuse energy remaining after the hemispherical Fresnel return.
+fn diffuse_reflectance(material: u32, albedo: vec3<f32>) -> vec3<f32> {
+    return albedo * (1.0 - material_metallic_of(material)) * (1.0 - fresnel_avg(surface_f0(material, albedo)));
+}
+
+fn granular_surface(kind: u32) -> bool {
+    return kind == 5u || kind == 7u || kind == 8u || kind == TILLED_SOIL || kind == CLAY;
+}
+
+// Light scattered inside a water-filled pore can escape only inside the
+// critical cone. Sum successive diffuse returns to the grains as a geometric
+// series. Dark soil absorbs more on each return than light silica.
+fn saturated_albedo(dry: vec3<f32>) -> vec3<f32> {
+    let index = material_ior_of(params.water_material_id);
+    let escape = (1.0 - fresnel_avg(material_f0(params.water_material_id)).r) / (index * index);
+    return dry * escape / (vec3<f32>(1.0) - dry * (1.0 - escape));
 }
 
 /// GGX / Trowbridge-Reitz normal distribution in terms of `alpha = roughness^2`.

@@ -29,7 +29,7 @@ Because a chunk has edge length `32 = 2 × 4 × 4` (`32³ = 32 768` voxels, wher
 
 - **Level 0 (root, `2×2×2` = 8 children of `16³` voxels)**: 8-bit `root_mask` + dominant `MaterialId` summary for the chunk.
 - **Level 1 (branch, `4×4×4` = 64 children of `4³` voxels per `16³` octant; 512 sub-blocks per chunk)**: `u64` child occupancy bitmask + population-count rank offset + per-branch dominant `MaterialId` table for L1 LOD shading.
-- **Level 2 (leaf, `4×4×4` = 64 voxels)**: either a single uniform-leaf descriptor (`UNIFORM_LEAF_FLAG | MaterialId`) when all 64 voxels match, or 16 `u64` words packing 64 `u16` `MaterialId`s.
+- **Level 2 (leaf, `4×4×4` = 64 voxels)**: either a single uniform-leaf descriptor (`UNIFORM_LEAF_FLAG | MaterialId`) when all 64 voxels match, or 16 `u64` words packing 64 `u16` `MaterialId`s. Bits 48–55 in the mixed descriptor flag uniform 2×2×2 octants in x, y, z bit order. Skip those octants in one step only for empty space and full water. Resolve partial liquid levels and foliage per voxel.
 - **Memory**: ≈ `0.19–0.5 B/voxel` (`~6–16 KB` per non-trivial terrain chunk; uniform chunks collapse to a handful of words).
 - **Traversal**: GPU ray march skips empty `32³` chunks, empty `16³` octants, and empty `4³` blocks in a single DDA jump.
 
@@ -58,20 +58,11 @@ The CPU does not determine exact compute workload. The GPU uses indirect dispatc
 
 Transfer (chunk upload) and compute (ray march, shading) are built as independent `CommandEncoder` submissions via separate `queue.submit()` calls, allowing driver-level overlap.
 
-### Ring buffer streaming upload
+### Incremental scene uploads
 
-Chunk data uploads use a pre-allocated ring staging buffer to avoid per-frame allocation. Only dirty chunks are uploaded.
+The header addresses the S64 payload at the front of the buffer and the hash index at the back. Both grow into the free space between them. Rehash only the index when its capacity changes. On buffer growth, copy the old payload on the GPU and apply the batched dirty ranges after the copy in the same submission. The initial upload skips unused space.
 
-### UMA zero-copy path
-
-On unified memory platforms (especially Apple Silicon):
-
-- If `MAPPABLE_PRIMARY_BUFFERS` is supported: use shared `MAP_WRITE | STORAGE` buffers for S64 uploads.
-- CPU rebuilds chunk S64 data (via rayon) → writes directly into GPU-visible shared memory.
-- GPU ray march passes read from that shared buffer directly.
-- **Fallback**: platforms without UMA support use `queue.write_buffer()` + staging buffer.
-
-This is expressed as a capability path, not a hardcoded platform check.
+Use shared primary storage on devices with `MAPPABLE_PRIMARY_BUFFERS`. Map at creation and stream subsequent edits through `queue.write_buffer()` so frames reading this storage never need to drain for a new CPU mapping. Use reusable staging buffers on other devices and for ordered writes during growth.
 
 ## Level of detail (LOD) via S64 hierarchy
 
@@ -84,7 +75,7 @@ The S64 tree is inherently a multi-level LOD structure. The rendering system exp
 | 0-8 chunks (≤ 256 m) | ~2 200 | L2 (full leaf) | ~8–16 KB (avg sparse/surface) | ~30 MB (140 MB CPU flat pool) | Full 1 m voxel precision + dynamic `VoxelBody` instances |
 | 8-32 chunks (≤ 1 km) | ~30 000 | L1 (`4³` summary + dominant `MaterialId`) | ~2.5 KB | ~75 MB | 4 m macro-voxels shaded with real material optical properties |
 | 32-128 chunks (≤ 4 km) | ~200 000 | L0 (`16³`/chunk mask + dominant `MaterialId`) | ~96 B | ~20 MB | 16–32 m mountain/biome silhouettes shaded with real surface albedo under aerial perspective |
-| 128+ chunks | — | Analytic sphere impostor | 0 | a few MB | Distant planets and moons rendered as spheres with phase lighting and Bruneton atmosphere rim |
+| 128+ chunks | — | Analytic sphere impostor | 0 | a few MB | Terrain and canopy map, phase lighting and atmospheric rim |
 
 **Total**: well under **220 MB** of GPU voxel residency provides a 4 km all-directional shaded horizon with continuous terrain from feet to orbit.
 
@@ -92,7 +83,7 @@ The S64 tree is inherently a multi-level LOD structure. The rendering system exp
 
 **Atmospheric scattering covers LOD transitions.** The aerial perspective system physically correctly overlays blue haze on distant objects — real mountains kilometres away appear bluish too. This naturally masks precision loss at LOD boundaries. Players see "distance naturally blending into atmosphere," not "suddenly getting blurry."
 
-**Planetary curvature helps.** With finite planet radius (starter planet: 5 km, see spec 03), the horizon falls at ≈ √(2 · h · r) for camera height h. A 2 m-tall observer sees a 4.5 km horizon — close to the L0 boundary. The only scenario requiring extreme distance is viewing planets from space — but a planet from orbit is just a sphere with atmosphere and procedural surface colouring, not per-voxel rendering.
+For an observer at height `h` above a spherical surface of radius `R`, the distance to the tangent point is `sqrt(h * (2R + h))`. At 2 m above the starter planet (R = 5 km) the level horizon is about 141 m away. Peaks rise above that horizon. Beyond resident voxels a six-face map (192 × 192 samples per face) stores albedo and relief sampled from the terrain, sea, ice and projected canopy. A 1024 × 1024 tangent-plane map at 1 m spacing resolves terrain and separate branch and leaf occupancy above it, using the same climate, roots and growth stages as chunk generation. The maps blend in linear albedo and metres across the outer 128 m. Both renderers begin this search beyond the resident voxel scene and account for slope, terrain shadows, clouds and atmospheric transmission.
 
 ### LOD transition: no pop-in
 
@@ -119,7 +110,7 @@ Ray March (primary world S64 + dynamic VoxelBody instances, sub-pixel jitter)
     → G-buffer (position_depth rgba32float, normal_material rgba32uint, motion rg16float)
         → Water Surface & Refraction Trace (radial Gerstner waves, Fresnel + secondary Snell ray to seabed)
             → ReSTIR DI & Shadow Visibility (sun + emissive voxel reservoirs, S64 visibility ray)
-                → ReSTIR GI (half-res 1-ray bounce evaluating direct light + shadow + emission, reservoir reuse)
+                → ReSTIR GI (half-resolution diffuse paths, light visibility and reservoir reuse)
                     → Temporal-Spatial Denoise (motion-vector reprojection + disocclusion clamp + à-trous)
                         → Reflections (half-res STBN GGX importance sampling + Kulla-Conty LUT)
                             → Subsurface Scattering (inward -N S64 thickness + wrap diffuse)
@@ -139,7 +130,7 @@ All 3D passes are compute shaders composed at compile time.
 ### Primary ray march — `raymarch.wgsl`
 
 - `@compute @workgroup_size(8, 8, 1)` — 64 pixels per workgroup.
-- Uniform buffer: camera position (`vec3f`), rotation (`mat3x3f`), FOV, resolution.
+- Parallel-transport the walking frame as the radial vertical changes. Compose yaw and pitch in that frame. Camera rays, interaction rays, the HUD and reference images share the resulting axes. Motion vectors project against the previous eye position and axes.
 - Storage buffer: chunk S64 tree data (bindless index table).
 - Storage buffer: material optical properties table.
 - **S64-accelerated traversal**: ray enters chunk → check L0 bitmask → empty chunk skipped entirely → L1 4×4×4 blocks skip large empty regions → leaf level does per-voxel DDA.
@@ -182,10 +173,9 @@ The shade pass uses **ReSTIR DI** for direct lighting in scenes with many emissi
 - Each pixel maintains a reservoir over candidate light samples (sun + N point lights).
 - Initial candidates are drawn proportional to light power.
 - Temporal reuse pulls reservoirs from the previous frame via motion vectors.
-- Spatial reuse resamples from neighbours (3-5 candidates) before the visibility test.
-- A single shadow ray per pixel evaluates the chosen sample (rather than one shadow ray per light, which would not scale).
+- Reject fully occluded winners before reuse. Spatial reuse samples 3–5 neighbours and checks the final connection against the current scene.
 
-This handles the case that motivates ReSTIR — a scene with thousands of small lights — without ever emitting more than one shadow ray per pixel per light category.
+Sample the exposed square of the emitter and integrate RGB extinction along the segment to the receiver. Water contributes only its occupied length. Glass, ice and foliage filter the light by wavelength. Apply transmission once to the selected direct or secondary light sample, including shadows from moving bodies.
 
 ### Shadows — `shadow.wgsl`
 
@@ -193,15 +183,9 @@ Per G-buffer pixel: cast ray toward the ReSTIR-chosen light direction using S64-
 
 ### Global illumination — `gi.wgsl` (ReSTIR GI)
 
-Replaces brute-force multi-ray sampling:
+Trace one cosine-weighted diffuse path per sampled half-resolution pixel. At the first surface evaluate direct sunlight, emissive lights and a second cosine-weighted direction. A continuation can reach the sky above the local horizon through clouds or strike another sunlit surface. This lets skylight reach vertical walls even when the sun is hidden and lets bright ground illuminate overhangs. The sky term excludes the solar disc.
 
-- Each pixel fires **1 GI ray** (STBN-driven direction sampling).
-- **Default half resolution**: GI and reservoir operate at half-res, upsampled via motion vectors + denoise.
-- Per-pixel reservoir maintains candidate sample + weight + M count.
-- **Temporal reuse**: motion vectors fetch history samples from previous frame's reservoir.
-- **Spatial reuse**: resample 3-5 candidates from neighbouring pixel reservoirs.
-- Output: indirect light colour + confidence texture.
-- Result: ≈ 4× performance over traditional 4-ray approaches at equivalent quality.
+Reproject each reservoir with the motion vector and validate the previous surface before reusing the weight and sample count. Reject secondary hits on moving parts across frames. Resample neighbouring reservoirs with a change of solid angle and verify visibility against the scene. Resolve indirect irradiance against the full-resolution geometry.
 
 ### Temporal-spatial denoise — `denoise.wgsl`
 
@@ -212,7 +196,7 @@ Replaces brute-force multi-ray sampling:
 
 ### Reflections — `reflect.wgsl`
 
-- Trigger: `metallic > 0.0 || roughness < 0.5`.
+- Trace when `metallic > 0.0 || roughness < 0.5`. Both tracing and reconstruction use the resolved surface roughness, including the water film on a damp bank.
 - **Default half resolution** (including Ultra preset).
 - **GGX importance sampling**: STBN-driven random values sample microfacet normal H → reflection direction `R = reflect(-V, H)`. Naturally produces sharp reflections on smooth surfaces, blurry on rough surfaces.
 - **Fresnel weighting**: `F_Schlick(VdotH, F0)` controls reflection intensity. Dielectrics (glass, water) reflect strongly at grazing angles.
@@ -220,37 +204,51 @@ Replaces brute-force multi-ray sampling:
 - Reflection hits on emissive surfaces contribute indirect lighting (unified with the ReSTIR reservoir).
 - Shared utilities: `assets/shaders/common/importance_sample.wgsl` (GGX importance sampling + PDF).
 
+### Glass and ice — `water.wgsl`
+
+Keep the front face in the primary depth, motion and interaction buffers. For transparent crystal terrain, resolve the specular surface separately from transmission. An opaque backing such as a solar panel retains its ordinary surface response. Follow the refracted ray through connected cells to the next material change, bending at each interface by Snell’s law. Compute unpolarized Fresnel weights and retain the incident medium on total internal reflection. The real-time pass allows two crossings per reflection bounce plus a pair for internal reflection. The reference renderer independently samples the two lobes up to its path depth. Paths through transparent interfaces retain the solar disc unless a reflected glint already accounts for it.
+
+Use the same rotating 2×2 sampling pattern as water for secondary paths on smooth sheets. At the high tier’s lowest adaptive sampling budget, rotate one path pair through 2×3 pixels and interpolate by distance between the sampled rows. Gather independent boundary paths into dense workgroup batches. Surface frost and colour remain per pixel. Share only across matching materials, planes and sides of the critical angle at entry and at a parallel exit. Trace the projected critical rim and unjittered frames independently. Compute the entry Fresnel split and the water segment to the eye per pixel.
+
+Integrate RGB absorption over the actual distance in each medium. Model ice inclusions with scattering coefficient `-ln(1 - opacity) × subsurface` per metre and a tinted, isotropic single-scattering source. Steep faces integrate the outward half of the sky with two-point Gauss quadrature in both azimuth and sine of elevation so a snow cap can shade the top while admitting light through the side. Bilinearly interpolate the diffuse visibility at the four corners of the metre face, sampling just inside the cell. Use the excess roughness of frost and fractures above the clear finish to partition the transmitted lobe between a diffuse surface layer and the ice volume. Clear glass has neither kind of scattering. For a water column under ice, transmit the solar beam through both interfaces and account for the lid’s extinction. Use the crystal volume integral in place of the surface scattering approximation.
+
 ### Subsurface scattering — `sss.wgsl`
 
-For ice, wax, leaves, thin stone, and other translucent materials:
+For wax, leaves, thin stone, and other diffusely scattering materials:
 
 - Triggered when `OpticalProps.subsurface > 0`.
 - Cast short ray along `-N` (inward) using S64 traversal, count same-material voxels traversed → thickness estimate.
 - `sss = subsurface_color · exp(-thickness · absorption) · wrap_diffuse(N, L, subsurface)`.
 - `wrap_diffuse(N, L, w) = max(0, (dot(N,L) + w) / (1 + w))²` — light wrapping around object edges.
 - Additive to shade pass output.
-- Visual effect: ice glows blue-white when backlit, leaves transmit sunlight, thin stone subtly translucent.
+- Leaves transmit sunlight and thin stone appears subtly translucent.
 
 ### Atmosphere — Bruneton/Hillaire precomputed LUT model
 
 **Precomputation** (`atmosphere_lut.wgsl`):
 
 - Per-planet, generated once (regenerated on atmosphere parameter changes).
-- **Transmittance LUT**: 256×64 `rg16float`, indexed by (altitude, sun_zenith_cos) → Rayleigh + Mie optical depth.
-- **Multi-scattering LUT**: 32×32 `rg16float`, 2nd+ order multiple scattering.
+- **Transmittance LUT**: 256×64 `rgba16float`, indexed by altitude and solar zenith cosine, stores RGB transmission through gas, aerosols and trace absorbers.
+- **Multi-scattering LUT**: 32×32 `rgba16float`, second and higher orders of scattering.
 - Parameters derived from `PlanetDef`: `atmosphere_height_voxels` → Rayleigh/Mie scale heights, `surface_pressure_pa` → optical depth normalisation, atmospheric composition (mostly nitrogen vs CO₂ vs methane) → Rayleigh coefficients per RGB channel. Earth-like planets get the canonical (5.802, 13.558, 33.1) × 10⁻⁶ m⁻¹.
 
 **Runtime rendering** (`atmosphere.wgsl` + `aerial_perspective.wgsl`):
 
-- **Sky**: rays that miss geometry → 16-32 sample steps along view ray using LUT lookups (far cheaper than raw integration).
-- **Aerial perspective**: rays that hit geometry → accumulate inscattered light + transmittance between camera and hit point. Stored in 3D froxel volume (160×90×64 `rgba16float`, ≈ 7.4 MB). Froxels update at reduced frequency (every 2 frames or on wind/sun change), stabilised with temporal reprojection.
-- **Sun disk**: limb darkening + transmittance LUT provides correct reddening at sunset.
+Sky rays use quadratically spaced samples along the atmospheric segment. Aerial perspective integrates scattering and RGB transmission to the hit distance. Sample the 160×90×64 volumes at slice centres using distance along a unit camera ray. Reproject only the scattered light. Refresh both volumes on camera motion or projection changes and at half rate for a fixed view. Both paths and the reference integrator share Rayleigh and Mie densities, solar transmission and multiple scattering. Within the first 96 m, transfer the near direct component to the shadowed light-shaft pass in proportion to its angular contribution. Count it once even for a sample spanning the split.
+
+Use a solar angular radius of 0.00465 radians for disc coverage and penumbrae. Integrate coverage over the pixel footprint. Transport the stellar spectrum in full precision through air and water, applying each medium once. At half-precision storage boundaries, scale all channels together if the peak exceeds the finite range.
 
 ### Water rendering — `water.wgsl`
 
-Water surface height + radial Gerstner wave normals (oriented tangent to `r_hat`) + Fresnel + secondary Snell refraction ray march (`trace_scene` from water entry point to submerged seabed geometry, shading the refracted hit and attenuating along water path length via Beer-Lambert `exp(-d_water · OpticalProps.absorption)`). Wind speed from `cosmos-simulate` modulates Gerstner wave amplitude, while spherical radial equipotentials keep planetary oceans curved smoothly without flat-plane horizon seams.
+The rendering snapshot resolves liquid fill levels into per-session palette entries. A full cell retains its optical material id. A partially filled cell records the same id and the occupied fraction of a metre along the local radial cardinal axis. Clip primary, bounce, shadow, particle and interaction rays to this interval. Use the eye position to decide whether the camera is in water. Changes of level dirty only the affected leaf, and gases do not form surfaces.
 
-**Underwater rendering**: when the camera is submerged, the pipeline switches to an underwater mode:
+Sediment faces touching water darken through the reduced escape cone of saturated grains. Estimate wetting in the adjoining metre with Jurin’s law using the local gravitational acceleration and the material’s effective pore radius. Blend asymmetric wind deposits into intersecting, nearly symmetric ripple trains as sand saturates. Anchor their crests to the bed, vary surface normals with the height gradient and filter each harmonic by its projected wavelength. Reveal sediment beds on the bank. Shrinkage cracks in clay close as its pores fill. Distinguish a damp bank with an air–water film from submerged sediment where water contacts the grains directly.
+
+Real-time and reference rendering share the wave field, dielectric interface, absorption coefficients and submerged light path. Six wave bands anchored to the planet propagate with deep-water angular frequency `sqrt(g * k)` for local gravity `g` and wavenumber `k`. Wind controls energy while phase stays continuous. Four short bands centred between 24 cm and 2.4 cm each spread their energy over four directions and include surface tension with `ω² = g k + σ k³ / ρ`. Filter projected wavelengths between four and two pixels. Transfer unresolved mean-square ripple slope into the GGX width for the solar reflection. The reference renderer samples the solar disc separately from the reflected sky. Long waves focus sunlight onto the bed. Use the distance from the bed to the free surface along the refracted solar beam for the focusing Jacobian. A solid cover transmits light without free-surface wave focusing. Trace direct solar visibility separately from diffuse sky access so an object shadow does not extinguish skylight. Refraction follows the water volume until a solid, a dynamic body or another interface. Integrate wavelength-dependent extinction and in-scattering over the actual distance in water. The reference renderer samples reflection and transmission over multiple bounces. Compare shallow and deep pools in linear light before display mapping.
+
+Share rays only across matching interface orientations, heights and optical paths. Reconstruct reflected and transmitted light with slope weights from the local GGX width. Keep internal reflection separate from transmission. Reuse bed visibility on matching materials and resolve sediment colour, caustics and water extinction for each eye ray. Trace independent paths at discontinuities and in unjittered views. Spatial samples from the current frame remain valid when the temporal history is reset. When the projected pixel width on water is below one eighth of the shortest capillary wavelength, one sample per 2×2 quad resolves at least four samples per wavelength. Increase diagonal sampling smoothly up to the available budget as the width reaches one quarter of that wavelength.
+
+**Underwater rendering**. A submerged eye traces to the first solid, moving body or exit interface. Store its actual depth, normal, material, body slot and motion in the primary G-buffer. Cache the procedural colour, roughness and normal of the first solid, including moving bodies. Use the hit in water shading and temporal reconstruction. Evaluate refracted and internally reflected bed materials along the actual path, scaling the ray cone by the refractive index ratio at each crossing. Resolve GGX reflectance relative to the incident medium. Apply corner occlusion to indirect light without counting liquid extinction again. Trace the light reaching the eye once per submerged frame. Invalidate history on crossing the surface. Underwater transport replaces the opaque surface and aerial passes, retaining cloud illumination, particles and post-processing.
 
 - **Volumetric absorption**: exponential colour attenuation along the view ray using `OpticalProps.absorption` per metre (red light absorbed first, producing the characteristic blue-green tint at depth).
 - **Underwater god rays**: volumetric light shafts cast through the water surface, modulated by wave normal refraction (sunlight caustic patterns on the seabed).
@@ -258,6 +256,10 @@ Water surface height + radial Gerstner wave normals (oriented tangent to `r_hat`
 - **Surface seen from below**: total internal reflection at steep angles (Snell's law, IOR 1.33), Fresnel-weighted sky visibility at shallow angles.
 
 ### Procedural material textures — `procedural_tex.wgsl`
+
+Resolve the face against radial gravity. Turf grows on the outer face, roots transition into soil on the sides and the underside exposes earth. Wood grain follows the trunk, with transverse markings on birch and growth rings on cut ends. The camera, shadow and reference rays share moving leaf clusters and near-field grass blades. Their previous position contributes to the motion vector.
+
+Articulated animals carry a local coat direction. Guard hairs follow the back towards the tail and lie down the limbs. Filter clumps and finer bundles by their projected size, round normals only at exposed edges and shade tear film and the moist snout as aqueous interfaces. Primary and reflected light share each animal’s colour variation.
 
 - GPU-side 3D noise with triplanar projection → albedo/roughness modulation.
 - **Normal mapping**: noise function partial derivatives (finite differences or analytical) generate surface normal perturbation, adding micro-detail to flat voxel faces.
@@ -274,7 +276,9 @@ Water surface height + radial Gerstner wave normals (oriented tangent to `r_hat`
 - **Lighting**: per sample point, march 6 steps toward the sun to estimate inscatter using the transmittance LUT.
 - **Multi-scattering approximation**: octave summation of 3 scattering bounces with decreasing extinction and phase coefficients (Wrenninge 2015 / Hillaire 2016 method) — produces the bright billows interior of cumulus clouds without true multi-bounce path tracing cost.
 - **Scattering**: dual-lobe Henyey-Greenstein phase function (forward + backward scattering → silver lining).
-- **Performance**: half resolution + temporal-spatial reprojection + 4-frame checkerboard.
+- March visible cloud intervals at the internal resolution with blue-noise jitter. Skip empty space and resolve the leading edge when a coarse sample detects water. Apply the near air column to the opacity-weighted cloud radiance.
+- Project premultiplied cloud radiance and opacity onto a 160² Lambert equal-area map. Look up secondary reflections by direction and direct sun visibility from the receiver projected into the cloud layer. Terrain, bounced light, leaf transmission, water, shafts and particles share that field. Diffuse sky access remains independent.
+- Reference captures use the same weather, star catalogue and moving cloud density with 128 samples along primary rays and 64 along receiver-to-sun rays, without the directional cache or empty-space skipping.
 - **Wind & authoritative weather coupling**: cloud coverage and water-column density are sampled directly from the authoritative CPU weather snapshot produced by `cosmos-simulate` (spec 04) — never fed back from GPU to server, preserving headless server authority and cross-client determinism.
 
 ### Spatiotemporal Blue Noise (STBN)
@@ -318,12 +322,12 @@ Particle {
 | Fire | Orange-yellow flickering points, upward drift, fade | Burning voxels |
 | Smoke | Gray-dark billowing, upward drift, slow fade | Fire, furnace, exhaust |
 | Sparks | Bright points, ballistic + bounce | Welding, metal impact |
-| Rain | Vertical streaks, wind-drifted | Weather system precipitation event |
+| Rain | Projected velocity streaks, radial gravity and wind drag | Weather system precipitation event |
 | Snow | Slow-falling white flakes, wind-drifted | Weather system precipitation event |
 | Thruster exhaust | Bright cone, high velocity | Ship thruster active |
 | Explosion | Radial burst + debris + smoke | TNT, projectile impact |
 | Water splash | Upward spray, short life | Entity enters water |
-| Leaf rustle | Green specks drifting downward | Wind through tree canopy |
+| Leaf rustle | Two-sided tumbling leaves with local foliage albedo | Wind through exposed canopy |
 | Lava bubble | Orange-red, upward pop, short life | Lava surface |
 
 **Performance**: particle update and render are compute dispatches — no CPU per-particle work after emission. The fixed buffer size caps GPU cost. DRS reduces particle render resolution along with the main pipeline.
@@ -340,25 +344,18 @@ The sky beyond the atmosphere contains stars, distant planets, and the sun disk:
 
 The star cubemap is sampled for rays that miss all geometry and atmosphere. Stars are visible through the atmosphere with atmospheric extinction applied (dimming near horizon).
 
-**Sun**: the sun is a directional light source. Its position is determined by world time:
-
-```
-Day/night cycle:
-- One full cycle = 24 000 ticks (20 minutes real time at 20 Hz)
-- Sun angle = 2π · (world_tick mod 24 000) / 24 000
-- Sun direction = (cos(angle), sin(angle), 0) rotated by planet axial tilt
-```
+The sun, power grid and animal light probes share the planet's rotation period and spin pole. Resolve the day length in simulation ticks and reduce whole days before conversion to floating point. At the prime meridian phase zero is midnight, one quarter is sunrise and one half is noon. A fresh local world starts at 35% of a rotation.
 
 The sun disk is rendered in the atmosphere shader with limb darkening and transmittance-based reddening at sunset. Bloom produces the sun's visible corona.
 
 **Planets in sky**: other planets visible from a planet's surface or from space are rendered as spheres with:
 
-- Albedo based on planet surface material (blue-green for temperate, red for volcanic, white for frozen).
-- Atmospheric rim glow (reusing atmosphere LUT with the target planet's parameters).
+- Albedo and relief from the surface map for terrain and the registered material for a satellite.
+- Atmospheric rim from the target planet’s density, scale height and scattering tint.
 - Phase illumination (crescent/gibbous based on sun-planet-viewer angle).
 - Angular size computed from actual distance and radius.
 
-**Moon/satellite rendering**: planets can define satellites in `planets.toml`. Satellites orbit their parent and are rendered as smaller planetary spheres with the same pipeline.
+Each satellite follows its parent-centred orbit with the registered period, inclination and initial phase. Rotate the orbit into the planet frame before subtracting the camera position. The satellite's radius and surface material determine apparent size and reflectance. Illumination follows the actual sun, surface normal and viewing direction.
 
 **Space background**: in deep space (no nearby planet), the full star cubemap is visible in all directions. The atmospheric layer only applies when within a planet's `atmosphere_height_voxels`.
 
@@ -391,18 +388,17 @@ shade (direct light + ReSTIR DI, BRDF) → HDR buffer
 
 Not camera exposure — a pupil model:
 
-- Compute current frame luminance histogram (64 bins, compute parallel reduction).
+- Pool each 2×2 area in linear radiance, weight by its actual pixel count and position, then reduce a 64-bin histogram. Reserve bin zero for black and use 63 equal intervals in log luminance. Odd edges stop at the active resolution.
+- Pause retains the adapted state. A reference screenshot uses the displayed frame’s adaptation when exporting to PNG. The reference radiance stays linear.
 - Pupil contraction model: `target_adaptation = log2(avg_luminance)`.
   - Bright → dark: slow (~5 s), modelling pupil dilation + rhodopsin resynthesis.
   - Dark → bright: fast (~1 s), modelling pupil contraction.
   - `adaptation = lerp(adaptation, target, speed · dt)`.
 - Output: `exposure` uniform for tone mapping.
 
-**Tone mapping**: AgX (better highlight colour preservation than ACES — flames and lava do not shift orange). WGSL implementation is approximately 20 lines (matrix transform + 1D curve).
+The CPU reference image writer and WGSL display path use the same neutral AgX transform with the same exposure bounds, colour transforms, contrast curve and output transfer function.
 
-**HDR display output**: when surface format is `Rgba16Float`, bypass LDR `[0, 1]` AgX clamping and emit linear scRGB HDR radiance scaled by physical exposure (without spurious `enable f16;` directives when `SHADER_F16` is absent). When surface format is `Bgra8UnormSrgb` or `Rgba8UnormSrgb`, apply AgX tone mapping + sRGB encoding with channel order matching the negotiated swapchain format (`BGRA` vs `RGBA`).
-
-**HDR surface format negotiation**: `render/src/context.rs` queries `surface.get_capabilities(adapter)` at initialisation, preferring `TextureFormat::Rgba16Float` when HDR output is enabled, with distinct handling for `Bgra8UnormSrgb` and `Rgba8UnormSrgb`.
+Prefer an available linear scRGB float surface. Keep scene lighting and temporal reconstruction in linear HDR on that surface. With HDR output enabled, present the exposed radiance. With it disabled, apply AgX after reconstruction and undo the display transfer for linear compositing. Changing the display range retains temporal history and resident GPU resources. Eight-bit sRGB surfaces always use the display-referred AgX result.
 
 ## Path-traced reference mode
 
@@ -416,7 +412,9 @@ A second compute entry point reuses the exact same scene buffer, dynamic `VoxelB
 This mode serves two roles:
 
 - **CI physical transport ground truth** (spec 10): real-time passes (after temporal warmup) compare their pre-post-process linear HDR radiance against the reference linear HDR radiance within tolerance; screen-space post-processing passes (Bloom, Eye Adaptation, DRS/`ComputeTAAU`) have dedicated unit/integration assertions rather than being conflated with path-traced transport.
-- **In-game Screenshot Mode**: pause-menu action that pauses simulation and renders a clean high-spp reference frame to PNG.
+- **In-game Screenshot Mode** uses the displayed scene, resident terrain, weather, camera and moving bodies at the pause point. It leaves the real-time scene intact.
+
+Bound each dispatch to 65,536 primary paths, partitioning in screen space and then sample space. Count completed samples in each pixel. An incomplete image returns a typed error before normalisation or PNG export.
 
 The reference mode shares WGSL modules with the real-time pipeline through compile-time shader specialization (`REFERENCE_MODE`).
 
@@ -442,7 +440,7 @@ This is a deliberate departure from traditional PC quality presets that toggle f
 | Denoise | Temporal + spatial 3-pass à-trous | Temporal + spatial 5-pass à-trous |
 | Bloom | Half-res 4-mip 13-tap chain | Full-res 6-mip 13-tap chain |
 
-Features that are **always on at full quality** regardless of tier: ReSTIR DI, ReSTIR GI (1 ray at ½ res), atmosphere (LUT sky + aerial perspective + froxels), SSS (thickness model), multi-scattered clouds.
+Features that are **always on at full quality** regardless of tier: ReSTIR DI, ReSTIR GI (half-resolution paths), atmosphere (LUT sky + aerial perspective + froxels), SSS (thickness model), multi-scattered clouds.
 
 **Default**: High. DRS automatically adapts internal resolution to maintain frame budget.
 
@@ -520,7 +518,7 @@ TemporalUpscaler trait
 
 All backends consume the same semantic inputs: `hdr_color`, `depth`, `motion`, `normal`, `exposure`, `reactive_mask`, `transparency_mask`, `jitter_offset`.
 
-On macOS the MetalFX temporal scaler consumes the active colour rectangle, reverse-Z depth and unjittered previous-minus-current motion in input pixels. The renderer encodes it on the same Metal queue after the scene command buffer and resets its history on camera cuts and resize. The portable path remains available when the native scaler is unavailable.
+On macOS the MetalFX temporal scaler consumes the active colour rectangle, reverse-Z depth and unjittered previous-minus-current motion in input pixels. Pass the negative of the camera ray sample offset on both axes as the projection jitter. The renderer encodes it on the same Metal queue after the scene command buffer and resets its history on camera cuts and resize. The portable path remains available when the native scaler is unavailable.
 
 Backend selection priority:
 
@@ -561,7 +559,7 @@ InferenceEngine trait
 
 | Optimisation | Mechanism | Requires hal escape | Impact |
 |---|---|---|---|
-| UMA zero-copy | `MAPPABLE_PRIMARY_BUFFERS`, `MAP_WRITE \| STORAGE` | No (pure wgpu) | Eliminate staging copy for dirty chunks |
+| Shared primary storage | `MAPPABLE_PRIMARY_BUFFERS`, `MAP_WRITE \| STORAGE` | No (pure wgpu) | Map at creation, stream edits without a mapping wait |
 | MetalFX temporal upscaling | Low-res render → MetalFX upscale | Yes | Significant render cost reduction |
 | MetalFX denoise+upscale | Few rays + noisy image → simultaneous denoise and upscale | Yes | Can replace custom denoise pass |
 | MetalFX frame interpolation | Generate intermediate frame every 2 frames | Yes | Increase perceived framerate |

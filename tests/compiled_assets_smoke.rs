@@ -21,6 +21,25 @@ fn proc_macro_expands_item_entries() {
     let registry = ItemRegistry::from_static_items(cosmos_asset!("items", "assets/items.toml"));
     assert!(registry.get_by_name("furnace_block").is_some());
     assert!(registry.get_by_name("service_robot_unit").is_some());
+    let materials = compiled_assets::materials();
+    let parsed = ItemRegistry::from_toml_str(include_str!("../assets/items.toml")).unwrap();
+    for (id, item) in registry.iter() {
+        assert_eq!(Some(item), parsed.get(id));
+        for &source in item.harvest_from.iter() {
+            assert!(materials.get(source).is_some());
+            assert_eq!(registry.item_for_material(source), Some(id));
+        }
+    }
+    for (variant, original) in [
+        ("birch_wood", "wood"),
+        ("frost_needles", "leaves"),
+        ("mangrove_leaves", "leaves"),
+        ("cactus", "cactus"),
+    ] {
+        let source = materials.id_of(variant).unwrap();
+        let item = registry.item_for_material(source).unwrap();
+        assert_eq!(registry.material_of(item), materials.id_of(original));
+    }
 }
 
 #[test]
@@ -49,6 +68,17 @@ fn compiled_asset_bundle_covers_default_runtime_registries() {
     let achievements = compiled_assets::achievements();
     let biomes = compiled_assets::biomes();
     let planets = compiled_assets::planets();
+    let authored = cosmos_planet::PlanetRegistry::from_toml_str(
+        include_str!("../assets/planets.toml"),
+        &materials,
+    )
+    .expect("load planetary cold seasons");
+    for planet in planets.iter() {
+        assert_eq!(
+            planet.sea_ice,
+            authored.get_by_name(&planet.name).unwrap().sea_ice
+        );
+    }
     let vegetation = compiled_assets::vegetation();
     let pois = compiled_assets::pois();
     let creatures = compiled_assets::creatures();
@@ -87,28 +117,20 @@ fn compiled_asset_bundle_covers_default_runtime_registries() {
     assert!(biome.tree_species.iter().any(|species| species == "oak"));
 
     for (_id, biome) in biomes.iter() {
-        let surface = materials
-            .get(biome.surface_material)
-            .expect("biome surface material must exist");
-        let subsurface = materials
-            .get(biome.subsurface_material)
-            .expect("biome subsurface material must exist");
-        assert_eq!(
-            surface.phase_at_293k,
-            cosmos_core::material::Phase::Solid,
-            "biome {} surface_material ({}) must be solid, not {:?}",
-            biome.name,
-            surface.display_name_key,
-            surface.phase_at_293k,
-        );
-        assert_eq!(
-            subsurface.phase_at_293k,
-            cosmos_core::material::Phase::Solid,
-            "biome {} subsurface_material ({}) must be solid, not {:?}",
-            biome.name,
-            subsurface.display_name_key,
-            subsurface.phase_at_293k,
-        );
+        for id in [
+            biome.surface_material,
+            biome.subsurface_material,
+            biome.shore_material,
+            biome.seabed_material,
+        ] {
+            let material = materials.get(id).expect("registered terrain material");
+            assert_eq!(
+                material.phase_at_293k,
+                cosmos_core::material::Phase::Solid,
+                "biome {} has non-solid terrain material {id}",
+                biome.name
+            );
+        }
     }
 
     let start = planets

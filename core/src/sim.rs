@@ -36,6 +36,8 @@ pub enum SimSalt {
     PhaseChange = 0x000D,
     /// Chemical reaction tie-breaking.
     Chemistry = 0x000E,
+    /// Material yields from a creature in its death tick.
+    CreatureDrops = 0x000F,
 }
 
 impl SimSalt {

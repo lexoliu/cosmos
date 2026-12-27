@@ -38,6 +38,13 @@ struct AtmosphereParams {
     /// `x` = cloud base altitude (m), `y` = cloud top altitude (m),
     /// `z` = cloud coverage bias, `w` = cloud density multiplier.
     cloud_shell: vec4<f32>,
+    // Geographic spin pole and acceleration at the surface in m/s².
+    spin_gravity: vec4<f32>,
+    // Integrated wind displacement (xyz, m) and surface relief range (w, m).
+    cloud_drift: vec4<f32>,
+    // Planet tangent axes, projection scale and local relief in metres.
+    region_u: vec4<f32>,
+    region_v: vec4<f32>,
 }
 
 fn henyey_greenstein(cos_theta: f32, g: f32) -> f32 {
@@ -131,7 +138,10 @@ fn atmo_density_at(altitude_m: f32, atmo: AtmosphereParams) -> vec3<f32> {
 
 /// Extinction coefficient (m^-1) at `altitude_m`.
 fn atmo_extinction_at(altitude_m: f32, atmo: AtmosphereParams) -> vec3<f32> {
-    let d = atmo_density_at(altitude_m, atmo);
+    return atmo_extinction_from_density(atmo_density_at(altitude_m, atmo), atmo);
+}
+
+fn atmo_extinction_from_density(d: vec3<f32>, atmo: AtmosphereParams) -> vec3<f32> {
     let beta_r = atmo.rayleigh_scattering.rgb * d.x;
     let beta_m = vec3<f32>(atmo.mie_scattering_extinction.w) * d.y;
     let beta_o = atmo.ozone_absorption_ground.rgb * d.z;
@@ -142,22 +152,65 @@ fn atmo_extinction_at(altitude_m: f32, atmo: AtmosphereParams) -> vec3<f32> {
 const FROXEL_NEAR_M: f32 = 1.0;
 const FROXEL_FAR_M: f32 = 4096.0;
 
-fn froxel_slice_to_depth(slice_frac: f32) -> f32 {
-    let f = clamp(slice_frac, 0.0, 1.0);
+// The near and far planes sit at the centres of the first and last
+// texels. History reprojection and live surface shading use the same inverse.
+fn froxel_slice_to_depth(index: u32, count: u32) -> f32 {
+    let f = f32(index) / f32(count - 1u);
     return FROXEL_NEAR_M + (FROXEL_FAR_M - FROXEL_NEAR_M) * f * f;
 }
 
-fn froxel_depth_to_slice(depth_m: f32) -> f32 {
+fn froxel_depth_to_slice(depth_m: f32, count: u32) -> f32 {
     let norm = clamp((depth_m - FROXEL_NEAR_M) / (FROXEL_FAR_M - FROXEL_NEAR_M), 0.0, 1.0);
-    return sqrt(norm);
+    return (sqrt(norm) * f32(count - 1u) + 0.5) / f32(count);
 }
 
-/// Analytical sky radiance along a view direction, including the sun disc.
-/// Used by secondary passes (`gi.wgsl`, `reflect.wgsl`, `shade.wgsl`) that do
-/// not bind the full Bruneton LUTs.
-fn sky_radiance_ex(view_dir: vec3<f32>, include_sun_disc: bool) -> vec3<f32> {
+// Integrate a limb-darkened solar disc over the projected square pixel.
+// A sub-pixel sun can straddle four pixels without covering their centres.
+fn solar_disc(view: vec3<f32>, sun: vec3<f32>, irradiance: vec3<f32>) -> vec3<f32> {
+    let pixel = tan(0.5 * radians(params.camera_fov_degrees)) / f32(params.height);
+    let r = SUN_DISC_ANGULAR_RADIUS;
+    let separation = view - sun;
+    let outside = r + 1.41421356 * pixel;
+    if (dot(separation, separation) > outside * outside) {
+        return vec3<f32>(0.0);
+    }
+    let basis = camera_basis();
+    let f = dot(view, basis[2]);
+    // Reflected and transmitted rays can point behind the camera. Project
+    // those onto a local tangent plane with the same pixel solid angle.
+    var half_width = pixel;
+    var p = vec2<f32>(length(separation), 0.0);
+    if (f > r) {
+        let d = view - sun * (f / dot(sun, basis[2]));
+        p = vec2<f32>(dot(d, basis[0]), dot(d, basis[1]));
+        half_width *= f;
+    }
+    let lo = max(p - half_width, vec2<f32>(-r));
+    let hi = min(p + half_width, vec2<f32>(r));
+    if (any(hi <= lo)) {
+        return vec3<f32>(0.0);
+    }
+    // Integrate eight chords only for pixels touching the disc. Integrating
+    // in disc space keeps even a tiny sun visible. Mean limb factor = 0.8.
+    let dx = (hi.x - lo.x) * 0.125;
+    var flux = 0.0;
+    for (var i = 0u; i < 8u; i++) {
+        let x = lo.x + (f32(i) + 0.5) * dx;
+        let y = sqrt(max(r*r - x*x, 0.0));
+        let low = max(-y, lo.y);
+        let high = min(y, hi.y);
+        let mid = 0.5 * (low + high);
+        let mu = sqrt(max(y*y - mid*mid, 0.0)) / r;
+        let edge = (sqrt(max(y*y - low*low, 0.0)) + sqrt(max(y*y - high*high, 0.0))) / r;
+        flux += max(high - low, 0.0) * (0.4 + 0.1 * (4.0 * mu + edge));
+    }
+    let mean = flux * dx / (4.0 * half_width * half_width);
+    return irradiance * (mean / (0.8 * SKY_PI * r*r));
+}
+
+fn sky_at(view_dir: vec3<f32>, up: vec3<f32>) -> vec3<f32> {
     let sun = sun_dir();
-    let elevation = dot(view_dir, params.local_up);
+    let elevation = dot(view_dir, up);
     let height = clamp(elevation * 0.5 + 0.5, 0.0, 1.0);
     let zenith = mix(HORIZON_TINT, ZENITH_TINT, smoothstep(0.05, 0.85, height));
     let cos_theta = clamp(dot(view_dir, sun), -1.0, 1.0);
@@ -167,44 +220,31 @@ fn sky_radiance_ex(view_dir: vec3<f32>, include_sun_disc: bool) -> vec3<f32> {
     color += SUN_TINT * henyey_greenstein(cos_theta, 0.78) * MIE_BETA * 6.0;
     color *= SKY_INTENSITY;
 
-    if (include_sun_disc) {
-        if (cos_theta > 0.9995) {
-            color += SUN_TINT * 25.0;
-        } else if (cos_theta > 0.9985) {
-            let t = (cos_theta - 0.9985) / 0.0010;
-            color += SUN_TINT * (4.0 + t * 12.0);
-        }
-    }
-
     if (elevation < 0.0) {
         let depth = clamp(-elevation, 0.0, 1.0);
         color = mix(color, GROUND_TINT, depth * 0.85);
     }
 
-    let day_factor = clamp(dot(sun, params.local_up) * 1.5 + 0.15, 0.04, 1.0);
-    color = mix(NIGHT_TINT, color * day_factor, day_factor);
-
+    let day_factor = clamp(dot(sun, up) * 1.5 + 0.15, 0.0, 1.0);
+    color = mix(NIGHT_TINT, color, day_factor) * params.sky_filter;
     return max(color, vec3<f32>(0.0));
 }
 
-fn sky_radiance(view_dir: vec3<f32>) -> vec3<f32> {
-    return sky_radiance_ex(view_dir, true);
-}
-
-/// Sky for indirect rays: same sky, no sun disc.
 fn sky_radiance_indirect(view_dir: vec3<f32>) -> vec3<f32> {
-    return sky_radiance_ex(view_dir, false);
+    return sky_at(view_dir, params.local_up);
 }
 
-const ATMOSPHERE_DENSITY: f32 = 0.014;
+// The near volume resolves voxel shadows along the first 96 m of
+// forward-scattered light. Split this part out of the unshadowed integral
+// so a clear ray has the same energy with and without visibility sampling.
+const SHAFT_RANGE_M = 96.0;
+const SHAFT_SHADOW_M = 48.0;
 
-fn extinction_factor(distance: f32) -> vec3<f32> {
-    return exp(-distance * (RAYLEIGH_BETA + vec3<f32>(MIE_BETA)) * ATMOSPHERE_DENSITY);
+fn shaft_share(mie_phase: f32, sun_mu: f32) -> f32 {
+    return smoothstep(0.012, 0.024, mie_phase * smoothstep(-0.08, 0.12, sun_mu));
 }
 
-fn aerial_perspective(distance: f32, view_dir: vec3<f32>) -> vec3<f32> {
-    let cos_theta = clamp(dot(view_dir, sun_dir()), -1.0, 1.0);
-    let scatter =
-        ZENITH_TINT * SKY_INTENSITY * (0.65 + 0.35 * smoothstep(-0.2, 1.0, cos_theta));
-    return scatter * (vec3<f32>(1.0) - extinction_factor(distance));
+fn unshadowed_share(mid_t: f32, dt: f32, shaft: f32) -> vec3<f32> {
+    let fraction = clamp((SHAFT_RANGE_M - mid_t) / dt + 0.5, 0.0, 1.0);
+    return vec3<f32>(1.0 - shaft * fraction);
 }

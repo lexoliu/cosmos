@@ -20,7 +20,7 @@ use cosmos_core::material::{MaterialRegistry, Phase};
 use cosmos_core::sim::{SimSalt, chunk_rng, next_unit_f32};
 use cosmos_core::voxel::{
     MAX_ENCODABLE_PRESSURE_PASCAL, MaterialId, STANDARD_ATMOSPHERE_PASCAL, VACUUM_MATERIAL_ID,
-    Voxel,
+    Voxel, decode_liquid_fraction,
 };
 use cosmos_voxel::{ChunkData, VoxelWorld};
 
@@ -172,7 +172,7 @@ pub fn local_gravity_m_s2(pos: WorldPos, gravity: GravityField) -> f32 {
 /// Computes radial hydrostatic potential `Φ(pos) = radial_altitude(pos) + (fluid_level / 255.0) * L`.
 #[must_use]
 pub fn hydrostatic_potential_m(pos: WorldPos, fluid_level: u8, gravity: GravityField) -> f64 {
-    (f64::from(fluid_level) / 255.0).mul_add(VOXEL_LENGTH_M, radial_altitude_m(pos, gravity))
+    decode_liquid_fraction(fluid_level).mul_add(VOXEL_LENGTH_M, radial_altitude_m(pos, gravity))
 }
 
 /// Evaluates ideal-gas pressure `P = n * R * T / V` (Pa) for a 1 m³ voxel.
@@ -760,7 +760,7 @@ fn collect_lateral_liquid_equalizations(
                 }
 
                 let r_self = radial_altitude_m(pos, config.gravity);
-                let phi_self = (f64::from(level) / 255.0).mul_add(VOXEL_LENGTH_M, r_self);
+                let phi_self = decode_liquid_fraction(level).mul_add(VOXEL_LENGTH_M, r_self);
                 let mut targets: Vec<(WorldPos, f64, usize)> = Vec::new();
                 let mut sum_phi_neighbors = 0.0f64;
                 let mut total_free_cap = 0usize;
@@ -791,7 +791,7 @@ fn collect_lateral_liquid_equalizations(
                     } else {
                         0
                     };
-                    let phi_n = (f64::from(n_level) / 255.0).mul_add(VOXEL_LENGTH_M, r_n);
+                    let phi_n = decode_liquid_fraction(n_level).mul_add(VOXEL_LENGTH_M, r_n);
                     let delta_phi = phi_self - phi_n;
                     if delta_phi <= 1e-6 {
                         continue;

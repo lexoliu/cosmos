@@ -3,9 +3,9 @@
 /// Upload strategy for streaming S64 chunk data into GPU storage buffers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BufferUploadPath {
-    /// Copy through a pre-allocated staging ring buffer via `queue.write_buffer`.
+    /// Copy through reusable staging buffers.
     StagingWriteBuffer,
-    /// Write directly into `MAP_WRITE | STORAGE` shared UMA buffers.
+    /// Use `MAP_WRITE | STORAGE` shared UMA buffers.
     SharedMappablePrimary,
 }
 

@@ -31,21 +31,19 @@ struct ReferenceParams {
     seed: u32,
     /// Non-zero applies aerial perspective extinction + in-scatter on primary hits.
     enable_aerial_perspective: u32,
-    _pad0: u32,
-    _pad1: u32,
-}
-
-struct PlanetImpostor {
-    rel_center_radius: vec4<f32>,
-    albedo_atmosphere: vec4<f32>,
-    atmo_tint_density: vec4<f32>,
+    first_group: u32,
+    groups_per_row: u32,
 }
 
 @group(0) @binding(0) var<uniform> params: Params;
 //!include "common/scene.wgsl"
 @group(0) @binding(2) var<uniform> ref_params: ReferenceParams;
-/// Progressive linear-HDR accumulation buffer: rgb = radiance sum, a = sample count.
-@group(0) @binding(3) var<storage, read_write> accum_radiance: array<vec4<f32>>;
+struct PixelSum {
+    radiance: vec3<f32>,
+    samples: u32,
+}
+
+@group(0) @binding(3) var<storage, read_write> accum_radiance: array<PixelSum>;
 @group(0) @binding(4) var<storage, read> planet_impostors: array<PlanetImpostor>;
 
 //!include "common/camera.wgsl"
@@ -54,10 +52,15 @@ struct PlanetImpostor {
 @group(0) @binding(6) var transmittance_lut: texture_2d<f32>;
 @group(0) @binding(7) var multiscatter_lut: texture_2d<f32>;
 @group(0) @binding(8) var linear_sampler: sampler;
+@group(0) @binding(10) var weather_map: texture_2d<f32>;
+@group(0) @binding(12) var cloud_base_noise: texture_3d<f32>;
+@group(0) @binding(13) var cloud_detail_noise: texture_3d<f32>;
+@group(0) @binding(14) var repeat_sampler: sampler;
 //!include "common/material.wgsl"
 //!include "common/noise.wgsl"
 //!include "common/brdf.wgsl"
 //!include "common/sss.wgsl"
+//!include "common/water.wgsl"
 //!include "procedural_tex.wgsl"
 
 const PRIMARY_MAX_DISTANCE: f32 = 4096.0;
@@ -83,83 +86,6 @@ fn seed_rng(pixel: vec2<u32>, sample_idx: u32, user_seed: u32) -> u32 {
     var s = pixel.x * 1973u ^ pixel.y * 9277u ^ sample_idx * 26699u ^ user_seed * 911u ^ 0xA511E9B3u;
     let _warm = pcg_next(&s);
     return s;
-}
-
-fn intersect_sphere_ref(dir: vec3<f32>, center: vec3<f32>, radius: f32) -> vec2<f32> {
-    let b = dot(dir, center);
-    let c = dot(center, center) - radius * radius;
-    let disc = b * b - c;
-    if (disc < 0.0) {
-        return vec2<f32>(-1.0, -1.0);
-    }
-    let root = sqrt(disc);
-    return vec2<f32>(b - root, b + root);
-}
-
-fn composite_planet_impostors_ref(view: vec3<f32>, bg_sky: vec3<f32>) -> vec3<f32> {
-    let count = arrayLength(&planet_impostors);
-    let sun = sun_dir();
-
-    var nearest_t = 1e30;
-    var planet_color = bg_sky;
-    var hit_planet = false;
-    var halo_accum = vec3<f32>(0.0);
-
-    for (var i = 0u; i < count; i += 1u) {
-        let impostor = planet_impostors[i];
-        let radius = impostor.rel_center_radius.w;
-        if (radius <= 0.0) {
-            continue;
-        }
-        let center = impostor.rel_center_radius.xyz;
-        let atmo_height = impostor.albedo_atmosphere.w;
-        let outer_radius = radius + atmo_height;
-
-        let outer_hit = intersect_sphere_ref(view, center, outer_radius);
-        if (outer_hit.y <= 0.0) {
-            continue;
-        }
-
-        let solid_hit = intersect_sphere_ref(view, center, radius);
-        if (solid_hit.x > 0.0 && solid_hit.x < nearest_t) {
-            nearest_t = solid_hit.x;
-            hit_planet = true;
-
-            let hit_pos = view * solid_hit.x;
-            let normal = normalize(hit_pos - center);
-            let sun_cos = dot(normal, sun);
-            let phase = max(sun_cos, 0.0);
-            let terminator = smoothstep(-0.15, 0.25, sun_cos);
-
-            let albedo = impostor.albedo_atmosphere.rgb;
-            let lit_surface = albedo * (SUN_TINT * 0.9 * phase + vec3<f32>(0.015));
-
-            let view_cos = max(dot(normal, -view), 0.0);
-            let fresnel = pow(1.0 - view_cos, 3.0);
-            let atmo_tint = impostor.atmo_tint_density.rgb;
-            let atmo_intensity = impostor.atmo_tint_density.w;
-            let rim = atmo_tint * atmo_intensity * fresnel * (0.15 + 0.85 * terminator);
-
-            planet_color = lit_surface + rim;
-        } else if (atmo_height > 0.0 && outer_hit.y > 0.0) {
-            let t_closest = max(dot(view, center), 0.0);
-            let closest = view * t_closest - center;
-            let dist = length(closest);
-            if (dist >= radius && dist < outer_radius && t_closest < nearest_t) {
-                let norm = normalize(closest);
-                let frac = 1.0 - clamp((dist - radius) / atmo_height, 0.0, 1.0);
-                let sun_phase = smoothstep(-0.3, 0.4, dot(norm, sun));
-                let atmo_tint = impostor.atmo_tint_density.rgb;
-                let atmo_intensity = impostor.atmo_tint_density.w;
-                halo_accum += atmo_tint * atmo_intensity * (frac * frac) * (0.15 + 0.85 * sun_phase);
-            }
-        }
-    }
-
-    if (hit_planet) {
-        return planet_color + halo_accum;
-    }
-    return bg_sky + halo_accum;
 }
 
 /// Uniform direction sample inside the solar disc cone around `sun`.
@@ -216,112 +142,70 @@ fn sanitize_radiance(c: vec3<f32>) -> vec3<f32> {
     return vec3<f32>(rx, ry, rz);
 }
 
-const REF_SKY_MARCH_STEPS: u32 = 24u;
+// Integrate the same scene at finer angular and aerial resolution.
+const SKY_MARCH_STEPS: u32 = 48u;
+const HORIZON_STEPS: u32 = 48u;
+const SEPARATE_SHAFTS = false;
+//!include "common/air.wgsl"
+//!include "common/celestial.wgsl"
+const CLOUD_SKIP_EMPTY = false;
+//!include "common/cloud.wgsl"
 
-fn evaluate_sun_disc_ref(view: vec3<f32>, sun: vec3<f32>) -> vec3<f32> {
-    let cos_theta = clamp(dot(view, sun), -1.0, 1.0);
-    let cos_outer = 0.9985;
-    let cos_inner = 0.9994;
-    if (cos_theta <= cos_outer) {
-        return vec3<f32>(0.0);
+// Independent shadow integral from the actual receiver. Unlike the live
+// directional cache this resolves parallax and fine erosion at every step.
+fn cloud_visibility(world: vec3<f32>, sun: vec3<f32>) -> f32 {
+    if (atmo.cloud_shell.w <= 1e-4 || atmo.wind_and_flags.w < 0.5) {
+        return 1.0;
     }
-    let solar = atmo.solar_irradiance_alt.rgb;
-    if (cos_theta >= cos_inner) {
-        let r_frac = sqrt(clamp((1.0 - cos_theta) / (1.0 - cos_inner), 0.0, 1.0));
-        let mu_limb = sqrt(max(1.0 - r_frac * r_frac, 0.0));
-        let limb = 0.4 + 0.6 * mu_limb;
-        return solar * (18.0 * limb);
+    let origin = (world - camera_origin()) - atmo.planet_center_radius.xyz;
+    let path = cloud_interval(origin, sun, 0.0);
+    if (path.y <= path.x) {
+        return 1.0;
     }
-    let t = (cos_theta - cos_outer) / (cos_inner - cos_outer);
-    return solar * (t * t * 4.5);
+    let dt = (path.y - path.x) / 64.0;
+    var tau = 0.0;
+    for (var i = 0u; i < 64u; i++) {
+        let t = path.x + (f32(i) + 0.5) * dt;
+        tau += sample_cloud_density_ex(origin + sun * t, true) * dt;
+    }
+    return exp(-tau * CLOUD_EXTINCTION);
 }
 
-fn evaluate_atmosphere_sky_ref(view: vec3<f32>, bright_celestials: vec3<f32>) -> vec3<f32> {
+// March the primary ray independently from the temporal perspective volume.
+// Additional visibility rays integrate local shadows through the atmosphere.
+fn reference_surface_air(view: vec3<f32>, distance: f32, surface: vec3<f32>) -> vec3<f32> {
     if (atmo.wind_and_flags.w < 0.5 || atmo.rayleigh_scattering.w <= 1e-6) {
-        return bright_celestials;
+        return surface;
     }
-
-    let planet_center = atmo.planet_center_radius.xyz;
-    let bottom_r = max(atmo.planet_center_radius.w, 1.0);
-    let top_r = max(atmo.atmo_radii_scales.x, bottom_r + 1.0);
-    var origin_p = -planet_center;
-    let raw_r = length(origin_p);
-    let cam_up = select(vec3<f32>(0.0, 1.0, 0.0), origin_p / raw_r, raw_r > 1e-4);
-    let cam_r = max(raw_r, bottom_r + 1.0);
-    origin_p = cam_up * cam_r;
-
-    let atmo_hit = atmo_intersect_sphere(origin_p, view, vec3<f32>(0.0), top_r);
-    if (atmo_hit.y <= 0.0) {
-        return bright_celestials;
+    let origin = -atmo.planet_center_radius.xyz;
+    let shell = atmo_intersect_sphere(origin, view, vec3<f32>(0.0), atmo.atmo_radii_scales.x);
+    let start = max(0.0, shell.x);
+    let end = min(shell.y, distance);
+    if (end <= start) {
+        return surface;
     }
-
-    let t_start = max(atmo_hit.x, 0.0);
-    let ground_hit = atmo_intersect_sphere(origin_p, view, vec3<f32>(0.0), bottom_r);
-    let hits_ground = ground_hit.x > 0.0;
-    let t_end = select(atmo_hit.y, min(atmo_hit.y, ground_hit.x), hits_ground);
-    if (t_end <= t_start) {
-        return bright_celestials;
-    }
-
     let sun = sun_dir();
-    let cos_theta = clamp(dot(view, sun), -1.0, 1.0);
-    let phase_r = rayleigh_phase(cos_theta);
-    let phase_m = henyey_greenstein(cos_theta, atmo.atmo_radii_scales.w);
-    let solar = atmo.solar_irradiance_alt.rgb;
-
-    let dt = (t_end - t_start) / f32(REF_SKY_MARCH_STEPS);
-    var inscatter = vec3<f32>(0.0);
-    var transmittance = vec3<f32>(1.0);
-
-    for (var i = 0u; i < REF_SKY_MARCH_STEPS; i += 1u) {
-        let t = t_start + (f32(i) + 0.5) * dt;
-        let p = origin_p + view * t;
-        let r = length(p);
-        let alt = max(r - bottom_r, 0.0);
-        let up = p / max(r, 1e-4);
-        let sun_mu = dot(up, sun);
-
-        let dens = atmo_density_at(alt, atmo);
-        let sigma_r = atmo.rayleigh_scattering.rgb * dens.x;
-        let sigma_m = atmo.mie_scattering_extinction.rgb * dens.y;
-        let sigma_t = max(atmo_extinction_at(alt, atmo), vec3<f32>(1e-7));
-
-        let t_uv = transmittance_lut_uv(r, sun_mu, bottom_r, top_r);
-        let sun_trans = textureSampleLevel(transmittance_lut, linear_sampler, t_uv, 0.0).rgb;
-        let sun_ground = atmo_intersect_sphere(p, sun, vec3<f32>(0.0), bottom_r);
-        let sun_vis = select(1.0, 0.0, sun_ground.x > 0.0);
-
-        let ms_uv = multiscatter_lut_uv(r, sun_mu, bottom_r, top_r);
-        let psi_ms = textureSampleLevel(multiscatter_lut, linear_sampler, ms_uv, 0.0).rgb;
-
-        let scatter = (sigma_r * phase_r + sigma_m * phase_m) * sun_trans * sun_vis
-            + (sigma_r + sigma_m) * psi_ms;
-        let step_trans = exp(-sigma_t * dt);
-        let integ = (vec3<f32>(1.0) - step_trans) / sigma_t;
-
-        inscatter += transmittance * scatter * solar * integ;
-        transmittance *= step_trans;
+    let mu = clamp(dot(view, sun), -1.0, 1.0);
+    let phase = vec2<f32>(rayleigh_phase(mu), henyey_greenstein(mu, atmo.atmo_radii_scales.w));
+    // Resolve at most 8 m per sample near the camera. Longer segments
+    // use the same integration budget as the sky.
+    let steps = min(u32(ceil((end - start) / 8.0)), SKY_MARCH_STEPS);
+    let dt = (end - start) / f32(steps);
+    var light = vec3<f32>(0.0);
+    var transmission = vec3<f32>(1.0);
+    for (var i = 0u; i < steps; i++) {
+        let t = start + (f32(i) + 0.5) * dt;
+        let offset = view * t;
+        var visibility = vec3<f32>(1.0);
+        if (t < SHAFT_RANGE_M) {
+            let receiver = camera_origin() + offset;
+            visibility = trace_shadow_transmittance(receiver, sun, SHAFT_SHADOW_M) * cloud_visibility(receiver, sun);
+        }
+        let layer = air_segment(origin + offset, dt, sun, phase, visibility);
+        light += transmission * layer.scatter;
+        transmission *= layer.transmission;
     }
-
-    var bg_contrib = vec3<f32>(0.0);
-    if (!hits_ground) {
-        bg_contrib = bright_celestials * transmittance;
-    } else {
-        let hit_p = origin_p + view * t_end;
-        let hit_up = normalize(hit_p);
-        let sun_mu = dot(hit_up, sun);
-        let t_uv = transmittance_lut_uv(bottom_r, sun_mu, bottom_r, top_r);
-        let sun_trans = textureSampleLevel(transmittance_lut, linear_sampler, t_uv, 0.0).rgb;
-        let ground_bounce = vec3<f32>(atmo.ozone_absorption_ground.w / SKY_PI)
-            * max(sun_mu, 0.0)
-            * sun_trans
-            * solar
-            * 0.25;
-        bg_contrib = ground_bounce * transmittance;
-    }
-
-    let night_airglow = select(vec3<f32>(0.0), vec3<f32>(0.002, 0.003, 0.006), cam_r < top_r);
-    return max(inscatter + bg_contrib + night_airglow, vec3<f32>(0.0));
+    return surface * transmission + light;
 }
 
 fn trace_path(pixel: vec2<u32>, sample_idx: u32) -> vec3<f32> {
@@ -335,7 +219,7 @@ fn trace_path(pixel: vec2<u32>, sample_idx: u32) -> vec3<f32> {
     );
 
     let sun = sun_dir();
-    let sun_irradiance = SUN_RADIANCE * sun_strength();
+    let sun_irradiance = params.solar;
     let cos_sun_max = cos(SUN_DISC_ANGULAR_RADIUS);
     let sun_solid_angle = max(TAU_BRDF * (1.0 - cos_sun_max), 1e-6);
     let pdf_sun = 1.0 / sun_solid_angle;
@@ -348,33 +232,76 @@ fn trace_path(pixel: vec2<u32>, sample_idx: u32) -> vec3<f32> {
     var radiance = vec3<f32>(0.0);
     var primary_distance = -1.0;
     var prev_bsdf_pdf = 0.0;
+    // Along a chain of ideal boundaries there is no continuous BSDF
+    // density or competing light sample for the transmitted solar disc.
+    var eye_delta = true;
+    let submerged_camera = is_liquid_water(material_at_point(ray_origin));
+    var medium = select(0u, params.water_material_id, submerged_camera);
+    var footprint_distance = 0.0;
+    var spread = 1.0;
+    var water_access: WaterLightAccess;
+    var ice_outward: vec3<f32>;
+    var ice_layer: vec4<f32>;
+    if (submerged_camera) {
+        water_access = water_light_access(ray_origin, radial_up_at(ray_origin), sun);
+    }
 
     let max_bounces = select(0u, ref_params.max_bounces, REFERENCE_MODE);
 
     for (var bounce = 0u; bounce <= max_bounces; bounce += 1u) {
         let max_dist = select(SECONDARY_MAX_DISTANCE, PRIMARY_MAX_DISTANCE, bounce == 0u);
-        let hit = trace_scene(ray_origin, ray_dir, max_dist);
+        let submerged = is_liquid_water(medium);
+        var hit: RayHit;
+        if (submerged) {
+            hit = trace_water_medium(ray_origin, ray_dir, min(MAX_WATER_TRACE_DIST, max_dist));
+            let up = radial_up_at(ray_origin);
+            let segment = water_segment(hit.distance, ray_dir, up, refracted_sun(up, sun), water_access);
+            radiance += throughput * segment.scatter;
+            throughput *= segment.transmission;
+            if (!hit.hit) {
+                break;
+            }
+        } else if (medium != 0u) {
+            hit = trace_medium(ray_origin, ray_dir, max_dist, medium);
+            let up = radial_up_at(ray_origin);
+            let access = medium_light_access(medium, ray_origin, up, ice_outward);
+            let segment = crystal_segment(medium, hit.distance, ice_illumination(up, access), ice_layer);
+            radiance += throughput * segment.scatter;
+            throughput *= segment.transmission;
+            if (!hit.hit) {
+                break;
+            }
+        } else {
+            hit = trace_scene(ray_origin, ray_dir, max_dist);
+        }
 
         if (!hit.hit) {
             if (bounce == 0u) {
                 if (atmo.planet_center_radius.w > 0.0) {
-                    let sun_disc = evaluate_sun_disc_ref(ray_dir, sun);
-                    let bright_celestials = composite_planet_impostors_ref(ray_dir, sun_disc);
-                    radiance += throughput * evaluate_atmosphere_sky_ref(ray_dir, bright_celestials);
+                    let sun_disc = solar_disc(ray_dir, sun, atmo.solar_irradiance_alt.rgb);
+                    let bright_celestials = composite_planet_impostors(ray_dir, sun_disc);
+                    radiance += throughput * evaluate_atmosphere_sky(ray_dir, sample_stars(ray_dir), bright_celestials, hit.distance);
                 } else {
-                    let sky = sky_radiance(ray_dir);
-                    radiance += throughput * composite_planet_impostors_ref(ray_dir, sky);
+                    let sky = sky_radiance_indirect(ray_dir) + solar_disc(ray_dir, sun, params.solar);
+                    radiance += throughput * composite_planet_impostors(ray_dir, sky).color;
                 }
             } else {
                 // Diffuse/Rayleigh/Mie sky dome is sampled via BSDF directly.
-                radiance += throughput * sky_radiance_indirect(ray_dir);
+                let sky = sky_radiance_indirect(ray_dir);
+                var cloud = vec4<f32>(0.0);
+                if (atmo.cloud_shell.w > 1e-4) {
+                    cloud = cloud_transport(ray_dir, 0.0, 64u, rand_f32(&rng));
+                }
+                radiance += throughput * (sky * (1.0 - cloud.a) + cloud.rgb);
                 // If the BSDF-sampled ray lands inside the solar disc, combine with
                 // NEE using Veach MIS to keep glossy sun reflections unbiased and
                 // free of double-counting.
-                if (dot(ray_dir, sun) >= cos_sun_max && prev_bsdf_pdf > 0.0) {
+                if (eye_delta) {
+                    radiance += throughput * solar_disc(ray_dir, sun, sun_irradiance) * (1.0 - cloud.a);
+                } else if (dot(ray_dir, sun) >= cos_sun_max && prev_bsdf_pdf > 0.0) {
                     let mis_bsdf = power_heuristic(prev_bsdf_pdf, pdf_sun);
                     let sun_disc_radiance = sun_irradiance / sun_solid_angle;
-                    radiance += throughput * sun_disc_radiance * mis_bsdf;
+                    radiance += throughput * sun_disc_radiance * mis_bsdf * (1.0 - cloud.a);
                 }
             }
             break;
@@ -391,15 +318,65 @@ fn trace_path(pixel: vec2<u32>, sample_idx: u32) -> vec3<f32> {
             primary_distance = hit.distance;
         }
 
+        footprint_distance += spread * hit.distance;
         let hit_pos = ray_origin + ray_dir * hit.distance;
         let material = hit.material;
+        let entering_crystal = terrain_crystal(hit);
+        let entering_water = is_liquid_water(material);
+        if (entering_crystal || entering_water || (medium != 0u && material == 0u)) {
+            // Sample the two delta lobes in proportion to their Fresnel weights.
+            // A solid boundary constrains the water underneath it to that face.
+            let up = radial_up_at(hit_pos);
+            var face = geometric;
+            if (entering_crystal) {
+                let finish = evaluate_hit(material, hit_pos - camera_origin(), geometric, -ray_dir,
+                                          footprint_distance, hit.body_index, submerged);
+                face = crystal_normal(ray_dir, geometric, finish.normal);
+                ice_layer = ice_frost(material, finish.albedo, finish.roughness);
+            } else if (submerged || medium == 0u) {
+                let wave = water_interface(hit_pos - camera_origin(), geometric, up, ray_dir);
+                face = wave.normal;
+                if (entering_water) {
+                    water_access = water_light_access(offset_interface(hit_pos, geometric), up, sun);
+                    let disc = sample_sun_cone(sun, cos_sun_max, rand_vec2(&rng));
+                    radiance += throughput * water_glint(wave, ray_dir, disc, water_access.sun);
+                }
+            } else if (entering_water) {
+                water_access = water_light_access(offset_interface(hit_pos, -geometric), up, sun);
+            }
+            let n1 = medium_ior(medium);
+            let n2 = medium_ior(material);
+            let f = fresnel_dielectric_exact(dot(-ray_dir, face), n1, n2);
+            let transmit = f < 1.0 && rand_f32(&rng) >= f;
+            // Only reflection from the free surface already sampled
+            // the solar disc in water_glint. Refraction did not.
+            if (!transmit && entering_water && medium == 0u) {
+                eye_delta = false;
+            }
+            var outgoing = reflect(ray_dir, face);
+            if (transmit) {
+                outgoing = refract(ray_dir, face, n1 / n2);
+                spread *= n1 / n2;
+                medium = material;
+            }
+            // The geometric face locates the boundary even when the wave slope
+            // differs from the grid normal. Never start in the previous cell.
+            ice_outward = select(-geometric, geometric, transmit);
+            if (!transmit) {
+                ice_layer = vec4<f32>(0.0);
+            }
+            ray_origin = offset_interface(hit_pos, -ice_outward);
+            ray_dir = normalize(outgoing);
+            prev_bsdf_pdf = 0.0;
+            continue;
+        }
         let metallic = material_metallic_of(material);
         let v = -ray_dir;
-        let surface = evaluate_hit(material, hit_pos - scene_camera_origin(), geometric, v, hit.distance, hit.body_index, true);
+        let surface = evaluate_hit(material, hit_pos - scene_camera_origin(), geometric, v, footprint_distance, hit.body_index, submerged);
         let albedo = surface.albedo;
         let roughness = surface.roughness;
         let n = surface.normal;
-        let f0 = surface_f0(material, albedo);
+        let f0 = interface_f0(material, albedo, medium_ior(medium));
 
         // Self-emission at every bounce illuminates neighbouring voxels via path transport.
         let emission = albedo * material_emission_of(material);
@@ -413,23 +390,35 @@ fn trace_path(pixel: vec2<u32>, sample_idx: u32) -> vec3<f32> {
 
         // Next Event Estimation (NEE) toward the solar disc with Veach MIS.
         let spec_prob = specular_lobe_probability(n, v, albedo, metallic, f0);
-        let sun_sample_dir = sample_sun_cone(sun, cos_sun_max, rand_vec2(&rng));
+        let air_sun = sample_sun_cone(sun, cos_sun_max, rand_vec2(&rng));
+        var sun_sample_dir = air_sun;
+        var irradiance = sun_irradiance;
+        if (submerged) {
+            let beam = refracted_sun(radial_up_at(hit_pos), air_sun);
+            sun_sample_dir = beam.direction;
+            irradiance = beam.irradiance;
+        }
         let n_dot_sun = max(dot(n, sun_sample_dir), 0.0);
         if (n_dot_sun > 0.0 && dot(geometric, sun_sample_dir) > 0.0 && any(sun_irradiance > vec3<f32>(0.0))) {
             let shadow_origin = hit_pos + geometric * 2e-3;
-            let sun_vis = trace_shadow_transmittance_impl(
-                shadow_origin,
-                sun_sample_dir,
-                SECONDARY_MAX_DISTANCE,
-                bounce == 0u,
-                bounce > 0u,
-            );
+            var sun_vis: vec3<f32>;
+            if (submerged) {
+                let sunlight = bed_sun_visibility(shadow_origin, sun_sample_dir, air_sun);
+                sun_vis = sunlight.rgb;
+                if (any(sun_vis > vec3<f32>(0.0))) {
+                    sun_vis *= caustic_gain(hit_pos, radial_up_at(hit_pos), sun_sample_dir, sunlight.w);
+                }
+            } else {
+                sun_vis = trace_shadow_transmittance_impl(
+                    shadow_origin, sun_sample_dir, SECONDARY_MAX_DISTANCE, bounce == 0u, bounce > 0u,
+                ) * cloud_visibility(shadow_origin, sun_sample_dir);
+            }
             if (any(sun_vis > vec3<f32>(0.0))) {
                 let brdf = cook_torrance_brdf(n, v, sun_sample_dir, albedo, roughness, metallic, f0);
                 let pdf_bsdf_sun = eval_bsdf_pdf(n, v, sun_sample_dir, roughness, spec_prob);
                 let mis_nee = power_heuristic(pdf_sun, pdf_bsdf_sun);
                 // sun_irradiance = L_sun * sun_solid_angle = L_sun / pdf_sun.
-                radiance += throughput * brdf * sun_irradiance * sun_vis * n_dot_sun * mis_nee;
+                radiance += throughput * brdf * irradiance * sun_vis * n_dot_sun * mis_nee;
             }
         }
 
@@ -476,31 +465,42 @@ fn trace_path(pixel: vec2<u32>, sample_idx: u32) -> vec3<f32> {
 
         ray_origin = hit_pos + geometric * 2e-3;
         ray_dir = next_dir;
+        eye_delta = false;
         prev_bsdf_pdf = pdf;
     }
 
     var result = sanitize_radiance(radiance);
-    if (ref_params.enable_aerial_perspective != 0u && primary_distance > 0.0) {
-        let attenuated = result * extinction_factor(primary_distance);
-        let inscatter = aerial_perspective(primary_distance, primary_dir);
-        result = sanitize_radiance(attenuated + inscatter);
+    if (!submerged_camera && ref_params.enable_aerial_perspective != 0u && primary_distance > 0.0) {
+        result = sanitize_radiance(reference_surface_air(primary_dir, primary_distance, result));
+    }
+    if (!submerged_camera && atmo.cloud_shell.w > 1e-4) {
+        // Twice the finest live sampling rate with no empty-space skipping.
+        result = cloud_view(primary_dir, result, primary_distance, 128u, rand_f32(&rng));
     }
     return result;
 }
 
 @compute @workgroup_size(8, 8, 1)
-fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
-    if (gid.x >= params.width || gid.y >= params.height) {
+fn main(@builtin(workgroup_id) group_id: vec3<u32>,
+        @builtin(local_invocation_id) lane: vec3<u32>) {
+    // The RNG, projection and accumulation always use absolute pixel coordinates.
+    let index = ref_params.first_group + group_id.x;
+    let tile = vec2<u32>(index % ref_params.groups_per_row, index / ref_params.groups_per_row);
+    let pixel = 8u * tile + lane.xy;
+    if (pixel.x >= params.width || pixel.y >= params.height) {
         return;
     }
 
-    let pixel_idx = gid.y * params.width + gid.x;
-    var acc = select(accum_radiance[pixel_idx], vec4<f32>(0.0), ref_params.sample_index == 0u);
-
+    let pixel_idx = pixel.y * params.width + pixel.x;
+    var acc: PixelSum;
+    if (ref_params.sample_index != 0u) {
+        acc = accum_radiance[pixel_idx];
+    }
     let count = max(ref_params.samples_per_dispatch, 1u);
     for (var s = 0u; s < count; s += 1u) {
-        let sample_radiance = trace_path(gid.xy, ref_params.sample_index + s);
-        acc = vec4<f32>(acc.rgb + sample_radiance, acc.a + 1.0);
+        let sample_radiance = trace_path(pixel, ref_params.sample_index + s);
+        acc.radiance += sample_radiance;
+        acc.samples += 1u;
     }
 
     accum_radiance[pixel_idx] = acc;

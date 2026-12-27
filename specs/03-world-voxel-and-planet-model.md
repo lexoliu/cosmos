@@ -247,6 +247,7 @@ PlanetDef {
     surface_temperature_k: f32,         // mean equatorial surface temperature (K)
     sea_level_voxels: Option<i64>,      // radial distance from planet.center (None = dry planet)
     sea_material: MaterialId,
+    sea_ice: Option<SeaIce>,            // ice material and m²/K growth coefficient
     axial_tilt_rad: f32,
     rotation_period_seconds: f32,
     noise_params: NoiseParams,
@@ -257,7 +258,7 @@ PlanetDef {
 }
 ```
 
-`PlanetRegistry` loads definitions from `assets/planets.toml`.
+`PlanetRegistry` resolves `assets/planets.toml` against the loaded materials. A freshwater planet can specify `initial_ice` with a solid material and a positive cold-season duration in seconds. The compiled asset and runtime loaders use the same thermal conductivity `k`, solid density `ρ` and specific latent heat of fusion `L`. Resolve `2 k t / (ρ L)` once per planet.
 
 The world model is a **single shared voxel space**. A planet is not a special scene type — it is a region with particular density, terrain, atmosphere, ocean, and resource parameters. Travelling between planets means flying through the same coordinate space.
 
@@ -284,9 +285,9 @@ For each voxel:
 2. Evaluate 3D domain-warped simplex noise on the radial unit sphere `r_hat * planet.radius_voxels` → terrain height offset `h` (`surface_radius = radius + h`).
 3. Fill solid and fluid layers solely from radial distance `d`:
    - `d < 0.30 · radius + h_core` → `material = core_material`
-   - `d < surface_radius − 5.0` → `material = biome.subsurface_material`
-   - `d <= surface_radius` → `material = biome.surface_material`
-   - `sea_level_voxels.is_some_and(|sea_r| d <= sea_r as f64 && d > surface_radius)` → `material = 0`, `fluid_type = sea_material`, `fluid_level = 255`
+   - Below the outer metre, use the local subsoil and the seeded ore distribution.
+   - The outer metre uses the biome surface cover. From one metre above sea level through three metres below it, use the local shore deposit. Deeper basins use the seabed deposit.
+   - Between the terrain and sea level, fill liquid cells with `sea_material` at full capacity. At generation, conductively grown ice reaches a radial depth `h = sqrt(2 k t max(Tm − T, 0) / (ρ L))`. Solid ice has zero liquid fill and a linear temperature profile from the surface to its melting point. Below the ice, fresh water warms toward its maximum density at 277.13 K at the bed. Shallow basins can freeze through. Use the same surface phase in the distant map. The phase solver takes over after generation.
    - `has_atmosphere && d < (radius + atmosphere_height_voxels) as f64` → `material = 0`, `fluid_type = atmosphere_gas`, `pressure` from step 4, `fluid_level` from ideal-gas density
    - else → true vacuum (`material = 0, fluid_type = 0, fluid_level = 0, pressure = 0`)
 4. Set atmospheric pressure via radial barometric formula: `P = surface_pressure_pa · exp(-max(d - radius, 0) / scale_height_m)`.
@@ -317,30 +318,31 @@ BiomeDef {
     name: String,
     surface_material: MaterialId,
     subsurface_material: MaterialId,
+    shore_material: MaterialId,
+    seabed_material: MaterialId,
     vegetation_density: f32,            // 0..1
     tree_species: Vec<String>,
     creature_species: Vec<String>,
     ore_weights: Vec<(MaterialId, f32)>,
-    base_temperature_k: f32,
+    base_temperature: f32,              // K
     precipitation: f32,                 // 0 (arid) .. 1 (rain forest)
 }
 ```
 
-**Biome noise**: two independent 2D noise layers evaluated at the surface position:
-
-1. **Temperature noise** (`fastnoise_lite::Simplex`, scale ≈ 500 m), combined with latitude gradient
-2. **Moisture noise** (`fastnoise_lite::Simplex`, scale ≈ 300 m), combined with distance-to-ocean
+Sample the 3D temperature and moisture fields on the radial unit sphere scaled to the planetary radius. Latitude uses the same spin pole as circulation. Insolation, coastal humidity, the subtropical dry belt and the lapse rate shape local conditions. `surface_habitat` and the batch surface sampler resolve these fields with the same noise seeds and biome table as chunk generation.
 
 The (temperature, moisture) pair maps to a biome via a Whittaker-style classification grid:
 
 | | Dry | Moderate | Wet |
 |---|---|---|---|
 | **Hot** | Desert | Savanna | Tropical forest |
-| **Temperate** | Grassland | Temperate forest | Swamp |
-| **Cold** | Tundra | Boreal forest | Snow forest |
-| **Frozen** | Ice desert | Taiga | Glacier |
+| **Temperate** | Grassland | Temperate forest | Swamp at the water table, temperate forest on higher ground |
+| **Cold** | Tundra | Boreal forest, thinning to taiga below 265 K | Snow forest |
+| **Frozen** | Ice desert | Ice desert | Glacier |
 
-Each planet type overrides the biome table. A frozen planet has only cold/frozen rows. A desert planet has only hot/dry cells. The starter planet uses the full grid.
+At the cold forest margin, sites too dark or too cold for frost pine seedlings become tundra. Below 245 K only wet regions accumulate glaciers. The mangrove root zone extends two metres above sea level. Local moisture relative to the biome’s usual precipitation limits tree establishment and projected canopy cover alike.
+
+Each planet resolves classes against its own biome table. Relief changes continuously with the geological province. Sand settles in asymmetric dunes in desert basins, ice sheets smooth lowlands around exposed peaks, and rocky worlds distinguish collapsed vents, eroded caps and impact rims. Mineral biomes have their own deposits and no unregistered vegetation or animals.
 
 `assets/biomes.toml` defines all biome types.
 
@@ -419,7 +421,7 @@ After terrain layer fill, the chunk generator places mature vegetation oriented 
 
 1. Enumerate deterministic spherical Poisson-disk tree anchor candidates across `coord` and its 26 neighbouring chunks (any neighbour within maximum canopy radius `R_max = 32 m`), seeded by `(planet.seed, anchor_chunk_coord, "trees")` so `min_spacing_m` holds seamlessly across chunk boundaries.
 2. Confirm each anchor lies on the true exterior planetary surface (`|d - surface_radius| <= 1.5 m`, solid below along `-r_hat`, open atmosphere above along `+r_hat` — never inside underground caves).
-3. Select biome and tree species from `BiomeDef`, evaluate the deterministic L-system + space-colonization skeleton in a local tangent frame aligned to `r_hat`, voxelise, and stamp only the voxels intersecting `coord` into `ChunkData`.
+3. Select biome and tree species from `BiomeDef`, evaluate the deterministic L-system + space-colonization skeleton in a local tangent frame aligned to `r_hat`, trace a face-connected spine along each segment and retain the full branch radius. Resolve corner crossings before clipping to the destination chunk so that branches meet across boundaries.
 4. Grass/flowers: probabilistic single-voxel placement on exterior soil-type surface voxels (`+r_hat` cell).
 
 This is part of the pure deterministic `generate_chunk` function. Trees produced this way are **mature**: no `ActiveChunks.vegetation` registration. Only player-planted saplings go through the growth simulation in spec 04b. The boundary is therefore: terrain generation produces fully-grown forests; player agriculture produces growing saplings.

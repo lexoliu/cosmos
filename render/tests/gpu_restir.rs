@@ -349,10 +349,10 @@ fn sky_radiance_indirect_cpu(view_dir: [f32; 3], sun_dir: [f32; 3]) -> [f32; 3] 
             color[c] = color[c] * (1.0 - depth) + ground[c] * depth;
         }
     }
-    let day_factor = (sun[1] * 1.5 + 0.15).clamp(0.04, 1.0);
+    let day_factor = (sun[1] * 1.5 + 0.15).clamp(0.0, 1.0);
     let night = [0.012f32, 0.018, 0.04];
     for c in 0..3 {
-        color[c] = (night[c] * (1.0 - day_factor) + (color[c] * day_factor) * day_factor).max(0.0);
+        color[c] = (night[c] * (1.0 - day_factor) + color[c] * day_factor).max(0.0);
     }
     color
 }
@@ -662,7 +662,15 @@ fn trace_reference_pixel(
     (direct, gi_irr, total)
 }
 
-fn patch_mean(buf: &[[f32; 4]], width: u32, x0: u32, x1: u32, y0: u32, y1: u32) -> [f32; 3] {
+fn patch_mean<const N: usize>(
+    buf: &[[f32; N]],
+    width: u32,
+    x0: u32,
+    x1: u32,
+    y0: u32,
+    y1: u32,
+) -> [f32; 3] {
+    assert!(x0 < x1 && y0 < y1);
     let mut sum = [0.0f64; 3];
     let mut count = 0.0f64;
     for y in y0..y1 {
@@ -944,6 +952,75 @@ fn shade_emission_illuminates_room_directly_and_indirectly_with_dynamic_removal(
         max_di_after < 1e-4,
         "removing the emissive block must immediately zero DI with no stale reservoir light: {max_di_after}"
     );
+}
+
+#[test]
+fn emissive_shadows_integrate_the_length_of_each_colour_filter() {
+    let gpu = shared_test_gpu();
+    let mut palette = restir_palette();
+    let absorption = [0.9, 0.4, 0.08, 0.0];
+    let filter = u16::try_from(palette.len()).unwrap();
+    palette.push(MaterialGpu {
+        albedo_roughness: [0.5, 0.75, 0.9, 0.04],
+        metallic_emission_opacity_ior: [0.0, 0.0, 0.12, 1.52],
+        absorption_subsurface: absorption,
+        subsurface_color_pad: [0.0, 0.0, 0.0, 10.0],
+    });
+
+    // Keep the emitter and filter behind the camera. The same white patch
+    // remains visible even when the partition becomes completely opaque.
+    let mut room = build_sealed_room(4, 4, 4, 4, 4, 4);
+    room[LocalPos::new(16, 12, 21).to_index()] = 6;
+    let mut builder = S64Builder::new();
+    let mut presenter = setup_presenter(
+        &gpu,
+        &palette,
+        &builder.build_for_chunk_material(&room),
+        wgpu::TextureFormat::Rgba16Float,
+        32,
+        32,
+    );
+    presenter.set_camera_origin(16, 12, 16);
+    presenter.set_camera_offset(0.5, 0.5, 0.5);
+    presenter.set_camera_angles(0.0, 0.0);
+    presenter.set_sun_direction(0.0, -1.0, 0.0);
+
+    let [clear, thin, thick, dark] =
+        [(0, 0), (filter, 0), (filter, filter), (filter, 1)].map(|(first, second)| {
+            fill_box(&mut room, 9..=23, 7..=19, 18..=18, first);
+            fill_box(&mut room, 9..=23, 7..=19, 19..=19, second);
+            presenter
+                .upsert_chunk_s64(
+                    ChunkCoord { x: 0, y: 0, z: 0 },
+                    &builder.build_for_chunk_material(&room),
+                )
+                .unwrap();
+            presenter.flush_scene_arena(&gpu.device, &gpu.queue);
+            // Compare the same light and pixel samples with no reused reservoirs.
+            presenter.reset_temporal_history();
+            presenter.set_frame_index(0);
+            let (width, _, di) = presenter.render_and_readback_di(&gpu.device, &gpu.queue);
+            patch_mean(&di, width, 14, 18, 14, 18)
+        });
+    for channel in 0..3 {
+        assert!(
+            clear[channel] > 0.01,
+            "lamp must illuminate the wall: {clear:?}"
+        );
+        assert!(
+            dark[channel] < 1e-5,
+            "opaque partition leaked light: {dark:?}"
+        );
+        for (sample, metres) in [(thin, 1.0), (thick, 2.0)] {
+            let ratio = sample[channel] / clear[channel];
+            let expected = (-absorption[channel] * metres).exp();
+            // The finite emitter and patch subtend a small cone about normal incidence.
+            assert!(
+                (ratio - expected).abs() < 0.015,
+                "channel {channel} at {metres} m: {ratio} vs {expected}"
+            );
+        }
+    }
 }
 
 #[test]
@@ -1346,7 +1423,7 @@ fn gi_cornell_box_color_bleeding_matches_reference() {
         dim,
     );
     if gpu.is_cpu_adapter {
-        presenter.set_quality(QualityTier::STANDARD, &gpu.queue);
+        presenter.set_quality(QualityTier::STANDARD);
     }
     presenter.set_camera_origin(16, 13, 23);
     presenter.set_camera_offset(0.5, 0.5, 0.5);
@@ -1397,6 +1474,70 @@ fn gi_cornell_box_color_bleeding_matches_reference() {
         left_err < 0.35 && right_err < 0.35,
         "gi_cornell_box colour bleed magnitude must match path-traced reference: gpu_left={gi_left:?}, ref_left={ref_gi_left:?}, gpu_right={gi_right:?}, ref_right={ref_gi_right:?}"
     );
+}
+
+#[test]
+fn skylight_reflected_by_an_upright_wall_tints_the_sheltered_floor() {
+    use cosmos_render::{ReferenceConfig, ReferenceRenderer};
+    let gpu = shared_test_gpu();
+    let reference = ReferenceRenderer::new(&gpu.device);
+    let palette = restir_palette();
+    let mut builder = S64Builder::new();
+    let mut measure = |wall| {
+        // A three-metre skylight beside the east wall. The sun is directly
+        // overhead, so the vertical face receives only diffuse sky light.
+        let mut voxels = build_sealed_room(1, wall, 4, 1, 1, 1);
+        fill_box(&mut voxels, 7..=25, 13..=21, 7..=26, 0);
+        fill_box(&mut voxels, 7..=20, 11..=12, 7..=26, 1);
+        let room = builder.build_for_chunk_material(&voxels);
+        let mut p = setup_presenter(
+            &gpu,
+            &palette,
+            &room,
+            wgpu::TextureFormat::Rgba16Float,
+            48,
+            48,
+        );
+        p.set_camera_origin(20, 9, 16);
+        p.set_camera_offset(0.0, 0.5, 0.5);
+        p.set_camera_angles(0.0, -1.45);
+        p.set_sun_direction(0.0, 1.0, 0.0);
+        let mut mean = [0.0; 3];
+        for frame in 0..32 {
+            p.set_frame_index(frame);
+            let (w, _, hdr) = p.render_and_readback_hdr_lit(&gpu.device, &gpu.queue);
+            if frame >= 16 {
+                let patch = patch_mean(&hdr, w, 14, 34, 14, 34);
+                for (total, component) in mean.iter_mut().zip(patch) {
+                    *total += component / 16.0;
+                }
+            }
+        }
+        let image = reference
+            .render_presenter_scene(
+                &gpu.device,
+                &gpu.queue,
+                &p,
+                &ReferenceConfig::default()
+                    .with_resolution(48, 48)
+                    .with_spp(64)
+                    .with_max_bounces(2),
+            )
+            .expect("complete skylight paths");
+        let traced = patch_mean(&image.pixels, image.width, 14, 34, 14, 34);
+        (mean, traced)
+    };
+    let (red, red_path) = measure(2);
+    let (green, green_path) = measure(3);
+    for (transferred, traced) in [
+        (red[0] - green[0], red_path[0] - green_path[0]),
+        (green[1] - red[1], green_path[1] - red_path[1]),
+    ] {
+        assert!(
+            traced > 0.0 && transferred > 0.0 && (transferred / traced - 1.0).abs() < 0.5,
+            "wall tint {transferred} vs {traced}, red {red:?} vs {red_path:?}, green {green:?} vs {green_path:?}"
+        );
+    }
 }
 
 #[test]

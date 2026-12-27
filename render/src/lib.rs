@@ -40,8 +40,8 @@ pub use atmosphere::{
     AtmosphereComposition, AtmosphereGpu, AtmosphereSystem, CLOUD_BASE_NOISE_SIZE,
     CLOUD_DETAIL_NOISE_SIZE, DEFAULT_STARFIELD_SEED, DEFAULT_WEATHER_MAP_SIZE,
     EARTH_RAYLEIGH_BETA_M1, EARTH_SURFACE_PRESSURE_PA, FROXEL_DEPTH, FROXEL_HEIGHT, FROXEL_WIDTH,
-    MULTISCATTER_LUT_SIZE, PlanetAtmosphereConfig, STARFIELD_FACE_SIZE, TRANSMITTANCE_LUT_HEIGHT,
-    TRANSMITTANCE_LUT_WIDTH, WeatherTexel,
+    MULTISCATTER_LUT_SIZE, PlanetAtmosphereConfig, PlanetSurfaceMap, PlanetSurfaceRegion,
+    STARFIELD_FACE_SIZE, TRANSMITTANCE_LUT_HEIGHT, TRANSMITTANCE_LUT_WIDTH, WeatherTexel,
 };
 pub use chunk_gpu::{ChunkGpu, ChunkGpuManager, ChunkUpload};
 pub use context::{RenderContext, SurfaceConfig};
@@ -89,9 +89,9 @@ pub use quality::{DynamicResolutionController, QualityTier, RenderScale};
 pub use reference::{
     DEFAULT_REFERENCE_MAX_BOUNCES, DEFAULT_REFERENCE_SPP, DEFAULT_WARMUP_FRAMES, LinearHdrImage,
     LinearHdrMetrics, LinearHdrTolerance, ReferenceAtmosphereBuffers, ReferenceCamera,
-    ReferenceConfig, ReferenceRenderer, ReferenceSceneBuffers, ReferenceSceneData, SnapshotTest,
-    SnapshotVerdict, agx_tonemap_rgb, compare_linear_hdr, encode_diff_heatmap_png, encode_rgb8_png,
-    luminance,
+    ReferenceConfig, ReferenceError, ReferenceRenderer, ReferenceSceneBuffers, ReferenceSceneData,
+    ReferenceScreenshot, SnapshotTest, SnapshotVerdict, agx_tonemap_rgb, compare_linear_hdr,
+    encode_diff_heatmap_png, encode_rgb8_png, luminance,
 };
 pub use restir::{
     DEFAULT_DI_INITIAL_CANDIDATES, DEFAULT_DI_MAX_TEMPORAL_M, DEFAULT_GI_MAX_TEMPORAL_M,

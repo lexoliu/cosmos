@@ -203,18 +203,22 @@ fn reference_pathtracer_exhibits_multibounce_cornell_color_bleeding_and_png_expo
         enable_aerial_perspective: false,
         ..ReferenceConfig::default().with_resolution(96, 96)
     };
-    let direct_only = reference.render_presenter_scene(
-        &gpu.device,
-        &gpu.queue,
-        &presenter,
-        &indoor_cfg.with_spp(32).with_max_bounces(0),
-    );
-    let multibounce = reference.render_presenter_scene(
-        &gpu.device,
-        &gpu.queue,
-        &presenter,
-        &indoor_cfg.with_spp(64).with_max_bounces(6),
-    );
+    let direct_only = reference
+        .render_presenter_scene(
+            &gpu.device,
+            &gpu.queue,
+            &presenter,
+            &indoor_cfg.with_spp(32).with_max_bounces(0),
+        )
+        .expect("complete reference frame");
+    let multibounce = reference
+        .render_presenter_scene(
+            &gpu.device,
+            &gpu.queue,
+            &presenter,
+            &indoor_cfg.with_spp(64).with_max_bounces(6),
+        )
+        .expect("complete reference frame");
 
     assert!(direct_only.all_finite());
     assert!(multibounce.all_finite());
@@ -267,9 +271,7 @@ fn reference_pathtracer_exhibits_multibounce_cornell_color_bleeding_and_png_expo
     assert!(png.len() > 96 * 96 * 3);
 }
 
-#[test]
-fn reference_pathtracer_is_deterministic_and_reduces_variance_with_spp() {
-    let gpu = create_test_gpu();
+fn outdoor_presenter(gpu: &TestGpu) -> ComputePresenter {
     let mut builder = S64Builder::new();
     let scene = build_outdoor_shadow_s64(&mut builder);
 
@@ -285,51 +287,116 @@ fn reference_pathtracer_is_deterministic_and_reduces_variance_with_spp() {
     presenter.set_camera_angles(0.0, -0.35);
     presenter.set_sun_direction(0.65, 0.55, 0.50);
 
+    presenter
+}
+
+#[test]
+fn reference_batches_preserve_radiance_and_partial_tiles() {
+    let gpu = create_test_gpu();
+    let presenter = outdoor_presenter(&gpu);
+    let reference = ReferenceRenderer::new(&gpu.device);
+    // Leave a partial tile on each edge. Vary the number of paths per
+    // invocation while preserving each pixel's sample order.
+    let odd = ReferenceConfig {
+        width: 129,
+        height: 129,
+        spp: 9,
+        max_bounces: 4,
+        ..ReferenceConfig::default()
+    };
+    let trace = |samples_per_dispatch| {
+        reference
+            .render_presenter_scene(
+                &gpu.device,
+                &gpu.queue,
+                &presenter,
+                &ReferenceConfig {
+                    samples_per_dispatch,
+                    ..odd
+                },
+            )
+            .expect("complete odd-sized reference")
+    };
+    let wide = trace(8);
+    let narrow = trace(1);
+    let difference = compare_linear_hdr(&wide, &narrow);
+    assert!(
+        difference.max_abs_diff < 1e-6,
+        "tile batches changed radiance: {difference:?}"
+    );
+
+    // Cross the submission boundary with one more tile in both axes.
+    // Readback checks every sample count, including the corner pixel.
+    let tiled = reference
+        .render_presenter_scene(
+            &gpu.device,
+            &gpu.queue,
+            &presenter,
+            &odd.with_resolution(257, 257).with_spp(2),
+        )
+        .expect("complete spatial batches");
+    assert!(tiled.pixel(256, 256).into_iter().all(f32::is_finite));
+}
+
+#[test]
+fn reference_pathtracer_is_deterministic_and_reduces_variance_with_spp() {
+    let gpu = create_test_gpu();
+    let presenter = outdoor_presenter(&gpu);
     let reference = ReferenceRenderer::new(&gpu.device);
     let cfg16 = ReferenceConfig::default()
         .with_resolution(64, 64)
         .with_spp(16)
         .with_max_bounces(4);
-    let run_a = reference.render_presenter_scene(&gpu.device, &gpu.queue, &presenter, &cfg16);
-    let run_b = reference.render_presenter_scene(&gpu.device, &gpu.queue, &presenter, &cfg16);
+    let run_a = reference
+        .render_presenter_scene(&gpu.device, &gpu.queue, &presenter, &cfg16)
+        .expect("complete reference frame");
+    let run_b = reference
+        .render_presenter_scene(&gpu.device, &gpu.queue, &presenter, &cfg16)
+        .expect("complete reference frame");
     assert_eq!(
         run_a.pixels, run_b.pixels,
         "REFERENCE_MODE path tracer must be bitwise deterministic for identical seed and inputs"
     );
 
-    let ground = reference.render_presenter_scene(
-        &gpu.device,
-        &gpu.queue,
-        &presenter,
-        &ReferenceConfig {
-            width: 64,
-            height: 64,
-            spp: 128,
-            max_bounces: 4,
-            samples_per_dispatch: 8,
-            seed: 42,
-            enable_aerial_perspective: true,
-            exposure: 1.0,
-        },
-    );
-    let spp1 = reference.render_presenter_scene(
-        &gpu.device,
-        &gpu.queue,
-        &presenter,
-        &ReferenceConfig::default()
-            .with_resolution(64, 64)
-            .with_spp(1)
-            .with_max_bounces(4),
-    );
-    let spp32 = reference.render_presenter_scene(
-        &gpu.device,
-        &gpu.queue,
-        &presenter,
-        &ReferenceConfig::default()
-            .with_resolution(64, 64)
-            .with_spp(32)
-            .with_max_bounces(4),
-    );
+    let ground = reference
+        .render_presenter_scene(
+            &gpu.device,
+            &gpu.queue,
+            &presenter,
+            &ReferenceConfig {
+                width: 64,
+                height: 64,
+                spp: 128,
+                max_bounces: 4,
+                samples_per_dispatch: 8,
+                seed: 42,
+                enable_aerial_perspective: true,
+                exposure: 1.0,
+            },
+        )
+        .expect("complete reference frame");
+    let spp1 = reference
+        .render_presenter_scene(
+            &gpu.device,
+            &gpu.queue,
+            &presenter,
+            &ReferenceConfig::default()
+                .with_resolution(64, 64)
+                .with_spp(1)
+                .with_max_bounces(4),
+        )
+        .expect("complete reference frame");
+    let spp32 = reference
+        .render_presenter_scene(
+            &gpu.device,
+            &gpu.queue,
+            &presenter,
+            &ReferenceConfig::default()
+                .with_resolution(64, 64)
+                .with_spp(32)
+                .with_max_bounces(4),
+        )
+        .expect("complete reference frame");
     let err_1 = compare_linear_hdr(&ground, &spp1);
     let err_32 = compare_linear_hdr(&ground, &spp32);
     assert!(
@@ -401,15 +468,17 @@ fn realtime_and_reference_match_on_emission_and_metallic_reflection() {
     presenter.set_sun_direction(0.0, 1.0, 0.0);
 
     let rt_hdr = presenter.render_to_linear_hdr(&gpu.device, &gpu.queue, 1);
-    let ref_hdr = reference.render_presenter_scene(
-        &gpu.device,
-        &gpu.queue,
-        &presenter,
-        &ReferenceConfig::default()
-            .with_resolution(64, 64)
-            .with_spp(32)
-            .with_max_bounces(4),
-    );
+    let ref_hdr = reference
+        .render_presenter_scene(
+            &gpu.device,
+            &gpu.queue,
+            &presenter,
+            &ReferenceConfig::default()
+                .with_resolution(64, 64)
+                .with_spp(32)
+                .with_max_bounces(4),
+        )
+        .expect("complete reference frame");
     let rt_center = luminance(rt_hdr.pixel(32, 32));
     let ref_center = luminance(ref_hdr.pixel(32, 32));
     assert!(
@@ -431,15 +500,17 @@ fn realtime_and_reference_match_on_emission_and_metallic_reflection() {
     presenter.set_camera_angles(0.0, -0.35);
     presenter.set_sun_direction(0.0, 0.35, -0.94);
 
-    let metal_hdr = reference.render_presenter_scene(
-        &gpu.device,
-        &gpu.queue,
-        &presenter,
-        &ReferenceConfig::default()
-            .with_resolution(64, 64)
-            .with_spp(32)
-            .with_max_bounces(4),
-    );
+    let metal_hdr = reference
+        .render_presenter_scene(
+            &gpu.device,
+            &gpu.queue,
+            &presenter,
+            &ReferenceConfig::default()
+                .with_resolution(64, 64)
+                .with_spp(32)
+                .with_max_bounces(4),
+        )
+        .expect("complete reference frame");
     assert!(metal_hdr.all_finite());
     assert!(
         metal_hdr.mean_luminance() > 0.05,
@@ -571,7 +642,7 @@ fn post_processing_eye_adaptation_and_upscaling_behave_cleanly() {
         RenderScale::new(0.5),
         RenderScale::new(2.0),
     ] {
-        upscale_presenter.set_render_scale(&gpu.device, &gpu.queue, scale);
+        upscale_presenter.set_render_scale(&gpu.device, scale);
         let frame = upscale_presenter.render_to_rgb(&gpu.device, &gpu.queue, 1);
         assert_eq!((frame.width, frame.height), (128, 72));
         let right_edge_idx = (36 * 128 + 127) * 3;
@@ -595,17 +666,19 @@ fn reference_renderer_supports_standalone_scene_words_api() {
         .with_resolution(32, 32)
         .with_spp(4)
         .with_max_bounces(2);
-    let img = reference.render_scene_words(
-        &gpu.device,
-        &gpu.queue,
-        &cfg,
-        &ReferenceCamera::default(),
-        ReferenceSceneData {
-            scene_words: &[],
-            palette: &palette,
-            impostors: &[],
-        },
-    );
+    let img = reference
+        .render_scene_words(
+            &gpu.device,
+            &gpu.queue,
+            &cfg,
+            &ReferenceCamera::default(),
+            ReferenceSceneData {
+                scene_words: &[],
+                palette: &palette,
+                impostors: &[],
+            },
+        )
+        .expect("complete reference frame");
     assert_eq!((img.width, img.height), (32, 32));
     assert!(img.all_finite());
     assert!(

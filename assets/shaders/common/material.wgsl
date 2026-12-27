@@ -16,7 +16,8 @@ struct MaterialGpu {
     metallic_emission_opacity_ior: vec4<f32>,
     // rgb = volumetric absorption (m^-1), w = subsurface scattering factor [0, 1]
     absorption_subsurface: vec4<f32>,
-    // rgb = subsurface scattering color, w = optical flags (1.0 = porous foliage)
+    // rgb = subsurface scattering color, w = optical flags (1.0 = porous foliage).
+    // Negative w denotes a render-only liquid layer (x = optical id, w = -fill).
     subsurface_color_pad: vec4<f32>,
 }
 
@@ -85,28 +86,87 @@ fn material_surface_class(id: u32) -> u32 {
     return u32(max(round(material_of(id).subsurface_color_pad.w), 0.0));
 }
 
+const CRYSTAL = 10u;
+
+// A solar panel has the same polished finish but an opaque backing.
+fn is_crystal(id: u32) -> bool {
+    return material_surface_class(id) == CRYSTAL && material_opacity_of(id) < 0.99;
+}
+
+// Terrain voxels form connected optical volumes. The body slot denotes
+// an independent local grid, outside that volume.
+fn crystal_boundary(packed: u32) -> bool {
+    return unpack_gbuffer_body_slot(packed) == 0u && is_crystal(unpack_gbuffer_material(packed));
+}
+
+// Evaluate the finish seen by the camera, including a film on wet
+// sediment. The reflection pass and its full-resolution resolve must agree.
+fn traces_reflection(metallic: f32, roughness: f32) -> bool {
+    return metallic > 0.0 || roughness < 0.5;
+}
+
+fn surface_diffuse(packed: u32, albedo: vec3<f32>, metallic: f32) -> vec3<f32> {
+    return select(albedo * (1.0 - metallic), vec3<f32>(0.0), crystal_boundary(packed));
+}
+
+// Treat opacity as the one-metre loss of unscattered light. The
+// subsurface fraction sets how much is redistributed by inclusions.
+// Clear glass has no inclusions and retains only its measured absorption.
+fn crystal_scattering(id: u32) -> f32 {
+    return -log(1.0 - material_opacity_of(id)) * material_subsurface_of(id);
+}
+
+fn crystal_extinction(id: u32) -> vec3<f32> {
+    return material_absorption_of(id) + crystal_scattering(id);
+}
+
+const COAT = 14u;
+const BIRCH_BARK = 15u;
+const CACTUS_STEM = 16u;
+const PINE_NEEDLES = 17u;
+const COAL = 18u;
+const WET_TISSUE = 19u;
+const TILLED_SOIL = 20u;
+const CLAY = 21u;
+const ASH = 22u;
+
+// Preserve individual colour through animation, BVH reordering and reflections.
+fn coat_color(material: u32, color: vec3<f32>, flags: u32) -> vec3<f32> {
+    if (material_surface_class(material) != COAT) {
+        return color;
+    }
+    return min(color * (vec3<f32>(1.0) + unpack4x8snorm(flags).yzw), vec3<f32>(1.0));
+}
+
 /// True for rough, translucent foliage materials (e.g. leaves) that trace a
 /// deterministic 3D porous sub-voxel cluster structure with open air gaps.
 fn material_is_porous_foliage(id: u32) -> bool {
-    return material_surface_class(id) == 1u;
+    let kind = material_surface_class(id);
+    return kind == 1u || kind == PINE_NEEDLES;
 }
 
 /// True for woody tree-trunk / timber materials that shade with anisotropic
 /// vertical bark ridges on side faces and concentric growth rings on end grain.
 fn material_is_wood_bark(id: u32) -> bool {
-    return material_surface_class(id) == 2u;
+    let kind = material_surface_class(id);
+    return kind == 2u || kind == BIRCH_BARK;
 }
 
 /// Normal-incidence reflectance. Dielectrics derive F0 from the index of
 /// refraction; metals reflect their albedo instead.
-fn surface_f0(id: u32, color: vec3<f32>) -> vec3<f32> {
+fn interface_f0(id: u32, color: vec3<f32>, incident_ior: f32) -> vec3<f32> {
     let ior = material_ior_of(id);
-    let dielectric = pow((ior - 1.0) / (ior + 1.0), 2.0);
+    let amplitude = (ior - incident_ior) / (ior + incident_ior);
+    let dielectric = amplitude * amplitude;
     // Bound conductor tint variation by the available reflectance range.
     // A lossless channel stays lossless under surface detail modulation.
     let base = material_albedo_of(id);
     let tint = base + (color - base) * (1.0 - base);
     return mix(vec3<f32>(dielectric), clamp(tint, vec3<f32>(0.0), vec3<f32>(1.0)), material_metallic_of(id));
+}
+
+fn surface_f0(id: u32, color: vec3<f32>) -> vec3<f32> {
+    return interface_f0(id, color, 1.0);
 }
 
 fn material_f0(id: u32) -> vec3<f32> {
@@ -134,4 +194,13 @@ fn unpack_surface(bits: vec2<u32>) -> Surface {
     let z = 1.0 - abs(xy.x) - abs(xy.y);
     let correction = select(vec2<f32>(-1.0), vec2<f32>(1.0), xy >= vec2<f32>(0.0)) * min(z, 0.0);
     return Surface(ar.rgb * ar.rgb * 4.0, ar.a, normalize(vec3<f32>(xy + correction, z)));
+}
+
+// Fresh water at 20 °C, 0.0728 N/m divided by 998.2 kg/m³.
+const CAPILLARY_DISPERSION = 0.0728 / 998.2;
+
+fn is_liquid_water(material: u32) -> bool {
+    return material != 0u
+        && material == params.water_material_id
+        && material_opacity_of(material) < 0.95;
 }

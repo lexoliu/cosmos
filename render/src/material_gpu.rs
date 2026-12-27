@@ -10,7 +10,7 @@
 
 use bytemuck::{Pod, Zeroable};
 use cosmos_core::material::{MaterialRegistry, OpticalProps, Phase};
-use cosmos_core::voxel::MaterialId;
+use cosmos_core::voxel::{MaterialId, decode_liquid_fraction};
 
 /// Optical flag marking rough, translucent foliage materials (such as leaves).
 ///
@@ -59,6 +59,15 @@ pub const MATERIAL_FLAG_ORGANIC_BIO: f32 = 12.0;
 /// Optical flag marking refractory masonry brickwork (`material.furnace`).
 pub const MATERIAL_FLAG_MASONRY_BRICK: f32 = 13.0;
 
+// Surface classes shared with common/material.wgsl. Class 14 is animal fur.
+const BIRCH_BARK: f32 = 15.0;
+const CACTUS_STEM: f32 = 16.0;
+const PINE_NEEDLES: f32 = 17.0;
+const COAL: f32 = 18.0;
+const TILLED_SOIL: f32 = 20.0;
+const CLAY: f32 = 21.0;
+const ASH: f32 = 22.0;
+
 /// One palette entry carrying every field of [`OpticalProps`].
 ///
 /// Field packing is dictated by WGSL alignment rules: four `vec4<f32>`s
@@ -80,7 +89,62 @@ pub struct MaterialGpu {
     pub subsurface_color_pad: [f32; 4],
 }
 
+/// Palette indices for one liquid species. Full cells keep their registry
+/// material. Intermediate levels are private to the render snapshot.
+#[derive(Debug, Clone, Copy)]
+pub struct LiquidLayers {
+    full: MaterialId,
+    first: MaterialId,
+}
+
+impl LiquidLayers {
+    /// Append the partial levels after the session's optical materials.
+    ///
+    /// # Panics
+    /// The base material must be in the palette, with room for 254 new
+    /// entries in the 16-bit S64 material index space.
+    #[must_use]
+    pub fn append(palette: &mut Vec<MaterialGpu>, full: MaterialId) -> Self {
+        let optical = palette[usize::from(full)];
+        let first = MaterialId::try_from(palette.len()).expect("liquid palette is full");
+        let count = u16::from(u8::MAX) - 1;
+        first
+            .checked_add(count - 1)
+            .expect("liquid levels exceed S64 material capacity");
+        palette.extend((1..u8::MAX).map(|level| {
+            let mut layer = optical;
+            // A negative class marks a partial volume. The shader restores
+            // the original optical record before evaluating any surface.
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "an 8-bit fill is resolved to f32 for the GPU"
+            )]
+            let height = decode_liquid_fraction(level) as f32;
+            layer.subsurface_color_pad = [f32::from(full), 0.0, 0.0, -height];
+            layer
+        }));
+        Self { full, first }
+    }
+
+    /// Return the S64 entry for an authoritative fill level.
+    #[must_use]
+    pub fn material(self, level: u8) -> MaterialId {
+        match level {
+            0 => 0,
+            u8::MAX => self.full,
+            _ => self.first + (u16::from(level) - 1),
+        }
+    }
+}
+
 impl MaterialGpu {
+    /// Mirror the class tag and opaque-panel exception in `is_crystal`.
+    pub(crate) fn is_transparent_crystal(&self) -> bool {
+        self.subsurface_color_pad[3].round_ties_even().to_bits()
+            == MATERIAL_FLAG_CRYSTAL_ICE.to_bits()
+            && self.metallic_emission_opacity_ior[2] < 0.99
+    }
+
     /// The reserved empty material (vacuum): absorbs nothing, emits nothing,
     /// reflects nothing.
     #[must_use]
@@ -149,13 +213,20 @@ pub fn build_material_palette(registry: &MaterialRegistry) -> Vec<MaterialGpu> {
             "material.wood" | "material.workbench" | "material.bed_block" => {
                 gpu.subsurface_color_pad[3] = MATERIAL_FLAG_WOOD_BARK;
             }
+            "material.birch_wood" => gpu.subsurface_color_pad[3] = BIRCH_BARK,
+            "material.cactus" => gpu.subsurface_color_pad[3] = CACTUS_STEM,
+            "material.frost_needles" => gpu.subsurface_color_pad[3] = PINE_NEEDLES,
             "material.grass" => {
                 gpu.subsurface_color_pad[3] = MATERIAL_FLAG_GRASS_TURF;
             }
             "material.snow" => {
                 gpu.subsurface_color_pad[3] = MATERIAL_FLAG_SNOW_DRIFT;
             }
-            "material.dirt" | "material.clay" | "material.farmland" | "material.ash" => {
+            "material.coal" => gpu.subsurface_color_pad[3] = COAL,
+            "material.clay" => gpu.subsurface_color_pad[3] = CLAY,
+            "material.farmland" => gpu.subsurface_color_pad[3] = TILLED_SOIL,
+            "material.ash" => gpu.subsurface_color_pad[3] = ASH,
+            "material.dirt" => {
                 gpu.subsurface_color_pad[3] = MATERIAL_FLAG_GRANULAR_SOIL;
             }
             "material.lava" | "material.campfire" => {
@@ -271,7 +342,16 @@ mod tests {
         let registry = bundled();
         let palette = build_material_palette(&registry);
 
-        for name in ["stone", "iron", "water", "wood"] {
+        for name in [
+            "stone",
+            "iron",
+            "water",
+            "wood",
+            "birch_wood",
+            "cactus",
+            "frost_needles",
+            "mangrove_leaves",
+        ] {
             let id = registry.id_of(name).expect("bundled registry has material");
             let def = registry.get(id).expect("material id resolves");
             let entry = palette[usize::from(id)];
@@ -308,6 +388,10 @@ mod tests {
             );
             let expected_flag = match name {
                 "wood" => super::MATERIAL_FLAG_WOOD_BARK,
+                "birch_wood" => super::BIRCH_BARK,
+                "cactus" => super::CACTUS_STEM,
+                "frost_needles" => super::PINE_NEEDLES,
+                "mangrove_leaves" => super::MATERIAL_FLAG_POROUS_FOLIAGE,
                 "iron" => super::MATERIAL_FLAG_ENGINEERED_METAL,
                 _ => 0.0,
             };
@@ -341,6 +425,10 @@ mod tests {
         // Smooth translucent media (ice, glass) use crystal-ice surface class (never porous foliage).
         let ice_id = registry.id_of("ice").expect("ice exists");
         let glass_id = registry.id_of("glass").expect("glass exists");
+        let panel_id = registry.id_of("solar_panel").expect("solar panel exists");
+        assert!(palette[usize::from(ice_id)].is_transparent_crystal());
+        assert!(palette[usize::from(glass_id)].is_transparent_crystal());
+        assert!(!palette[usize::from(panel_id)].is_transparent_crystal());
         assert_eq!(
             palette[usize::from(ice_id)].subsurface_color_pad[3],
             super::MATERIAL_FLAG_CRYSTAL_ICE
@@ -391,6 +479,10 @@ mod tests {
         let registry = bundled();
         let palette = build_material_palette(&registry);
         for (name, expected_flag) in [
+            ("coal", super::COAL),
+            ("farmland", super::TILLED_SOIL),
+            ("clay", super::CLAY),
+            ("ash", super::ASH),
             ("workbench", super::MATERIAL_FLAG_WOOD_BARK),
             ("bed_block", super::MATERIAL_FLAG_WOOD_BARK),
             ("stone_mill", super::MATERIAL_FLAG_MASONRY_BRICK),

@@ -10,6 +10,7 @@
 //      gating to eliminate disocclusion ghosting on camera or body motion.
 //   5. Subtle energy-preserving sharpening scaled by DRS ratio.
 
+//!include "common/radiance.wgsl"
 struct TaauParams {
     render_width: u32,
     render_height: u32,
@@ -47,8 +48,6 @@ struct ExposureState {
 @group(0) @binding(8) var history_out: texture_storage_2d<rgba16float, write>;
 @group(0) @binding(9) var<storage, read> exposure: ExposureState;
 @group(0) @binding(10) var linear_sampler: sampler;
-
-const MAX_F16_COLOR: f32 = 65504.0;
 
 fn clamp_render(c: vec2<i32>) -> vec2<i32> {
     return vec2<i32>(
@@ -98,7 +97,7 @@ fn decompress_color(c: vec3<f32>) -> vec3<f32> {
         return clamp(safe, vec3<f32>(0.0), vec3<f32>(1.0));
     }
     let luma = min(dot(safe, vec3<f32>(0.2126, 0.7152, 0.0722)), 0.9999);
-    return clamp(safe / (1.0 - luma), vec3<f32>(0.0), vec3<f32>(MAX_F16_COLOR));
+    return half_radiance(safe / (1.0 - luma));
 }
 
 fn rgb_to_ycocg(rgb: vec3<f32>) -> vec3<f32> {

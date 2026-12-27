@@ -1,5 +1,5 @@
 // Final composite for sRGB-encoded swap chains (rgba8unorm view of a
-// Bgra8UnormSrgb / Rgba8UnormSrgb surface). Reads hdr_b, applies AgX
+// Bgra8UnormSrgb / Rgba8UnormSrgb surface). Reads scene radiance, applies AgX
 // tone-mapping and a soft vignette, and writes the display-referred result.
 //
 // The HDR variant lives in composite_rgba16f.wgsl.

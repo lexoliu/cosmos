@@ -8,6 +8,8 @@
 
 //!include "common/types.wgsl"
 
+override SUBMERGED: bool = false;
+
 @group(0) @binding(0) var<uniform> params: Params;
 //!include "common/material.wgsl"
 //!include "common/scene.wgsl"
@@ -40,6 +42,8 @@ fn clear_interaction_probe() {
     interaction_probe.hit_offset_x = 0.0;
     interaction_probe.hit_offset_y = 0.0;
     interaction_probe.hit_offset_z = 0.0;
+    interaction_probe.body_id_low = 0u;
+    interaction_probe.body_id_high = 0u;
 }
 
 /// Trace down the unjittered view axis and record what the player is looking at,
@@ -51,8 +55,20 @@ fn update_interaction_probe() {
     if (!hit.hit) {
         return;
     }
-    let hit_voxel = vec3<i32>(hit.voxel.x, hit.voxel.y, hit.voxel.z);
-    let hit_normal = vec3<i32>(hit.local_normal.x, hit.local_normal.y, hit.local_normal.z);
+    let base = vec3<i32>(params.camera_x, params.camera_y, params.camera_z);
+    let eye = vec3<f32>(params.camera_frac_x, params.camera_frac_y, params.camera_frac_z);
+    let point = eye + forward_dir() * hit.distance;
+    var hit_voxel = hit.voxel;
+    var hit_normal = hit.local_normal;
+    if (hit.body_index != SCENE_NO_BODY) {
+        // Dynamic hits use scaled, rotated model coordinates. Return the
+        // actual world contact and stable identity even if the BVH is rebuilt.
+        let body = dynamic_bodies[hit.body_index];
+        interaction_probe.body_id_low = bitcast<u32>(body.chunk_min_id.w);
+        interaction_probe.body_id_high = body.payload_meta.z;
+        hit_voxel = base + vec3<i32>(floor(point));
+        hit_normal = -default_face_normal(hit.normal, vec3<i32>(sign(hit.normal)));
+    }
     let place = hit_voxel + hit_normal;
     interaction_probe.hit_x = hit_voxel.x;
     interaction_probe.hit_y = hit_voxel.y;
@@ -62,16 +78,11 @@ fn update_interaction_probe() {
     interaction_probe.place_z = place.z;
     interaction_probe.face = face_id(hit_normal);
     interaction_probe.material = hit.material;
-    // Subtract integer coordinates before adding sub-voxel offsets so
-    // the contact stays on the selected face even far from the origin.
-    let base = vec3<i32>(params.camera_x, params.camera_y, params.camera_z);
-    let eye = vec3<f32>(params.camera_frac_x, params.camera_frac_y, params.camera_frac_z);
-    let contact = clamp(vec3<f32>(base - hit_voxel) + eye + forward_dir() * hit.distance,
-                        vec3<f32>(0.0), vec3<f32>(1.0));
+    let contact = clamp(vec3<f32>(base - hit_voxel) + point, vec3<f32>(0.0), vec3<f32>(1.0));
     interaction_probe.hit_offset_x = contact.x;
     interaction_probe.hit_offset_y = contact.y;
     interaction_probe.hit_offset_z = contact.z;
-    interaction_probe.has_hit = 1u;
+    interaction_probe.has_hit = select(1u, 2u, hit.body_index != SCENE_NO_BODY);
 }
 
 /// Query dynamic `VoxelBody` world-space displacement `(curr - prev)` in metres
@@ -108,7 +119,17 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let uv = jittered_screen_uv(gid.xy);
     let ray_dir = view_ray(uv);
     let origin = camera_origin();
-    let hit = trace_scene(origin, ray_dir, RAY_MAX_DISTANCE);
+    // An eye inside a liquid sees the bed, a moving body or the exit
+    // interface. A zero-length hit on the eye's own water voxel would
+    // give every pixel sky depth and invalidate translational motion.
+    var hit: RayHit;
+    if (SUBMERGED) {
+        hit = trace_water_medium(origin, ray_dir, MAX_WATER_TRACE_DIST);
+    } else {
+        hit = trace_scene(origin, ray_dir, RAY_MAX_DISTANCE);
+        // On a miss, x carries the resident scene exit to the sky pass.
+        pos_depth.x = hit.distance;
+    }
 
     var motion = vec2<f32>(0.0, 0.0);
     if (hit.hit) {
@@ -128,10 +149,19 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             if (hit.body_index != SCENE_NO_BODY) {
                 body_disp = dynamic_body_world_displacement(hit.body_index, surf_rel_curr);
             } else if (material_is_porous_foliage(hit.material) && params.time_s > 0.0 && params.wind_strength > 1e-4) {
-                let world_hit = origin + surf_rel_curr;
                 let prev_t = max(params.time_s - params.delta_time_s, 0.0);
-                body_disp = foliage_wind_offset_at(world_hit, params.time_s)
-                    - foliage_wind_offset_at(world_hit, prev_t);
+                body_disp = foliage_wind_offset_at(hit.voxel, params.time_s)
+                    - foliage_wind_offset_at(hit.voxel, prev_t);
+            } else if (material_surface_class(hit.material) == 3u && params.wind_strength > 0.0
+                       && params.time_s > 0.0 && hit.distance < MEADOW_RANGE) {
+                let up = growth_frame(voxel_radial(hit.voxel))[1];
+                let h = blade_height(dot(origin + surf_rel_curr, up));
+                if (h > 0.0 && dot(world_normal, up) > 0.5) {
+                    let prev_t = max(params.time_s - params.delta_time_s, 0.0);
+                    let delta = foliage_wind_offset_at(hit.voxel, params.time_s)
+                        - foliage_wind_offset_at(hit.voxel, prev_t);
+                    body_disp = (delta - up * dot(up, delta)) * meadow_flex(h);
+                }
             } else {
                 body_disp = body_displacement_at(origin + surf_rel_curr);
             }

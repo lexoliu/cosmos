@@ -41,8 +41,23 @@ pub mod sources {
         pub const CAMERA_WGSL: &str = shader_source!("common/camera.wgsl");
         /// Analytical Rayleigh/Mie sky and aerial perspective functions.
         pub const SKY_WGSL: &str = shader_source!("common/sky.wgsl");
+        pub(in crate::shader) const RADIANCE_WGSL: &str = shader_source!("common/radiance.wgsl");
+        /// Homogeneous air integration shared by primary and reference views.
+        pub const AIR_WGSL: &str = shader_source!("common/air.wgsl");
+        /// Shared planetary horizon, celestial bodies and sky integration.
+        pub const CELESTIAL_WGSL: &str = shader_source!("common/celestial.wgsl");
+        /// Weather-driven, wind-advected cloud density and light transport.
+        pub const CLOUD_WGSL: &str = shader_source!("common/cloud.wgsl");
+        /// Equal-area directions for the reflected sky and sun visibility.
+        pub const CLOUD_PROJECTION_WGSL: &str = shader_source!("common/cloud_projection.wgsl");
+        /// Filtered cloud illumination sampled by surface and volume passes.
+        pub const CLOUD_LIGHT_WGSL: &str = shader_source!("common/cloud_light.wgsl");
+        /// Dispersive water interfaces, surface waves and submerged scene traversal.
+        pub const WATER_WGSL: &str = shader_source!("common/water.wgsl");
         /// `AgX` tone-mapping matrices, curve, and vignette.
         pub const TONEMAP_WGSL: &str = shader_source!("common/tonemap.wgsl");
+        /// Corner visibility for opaque and submerged surfaces.
+        pub(in crate::shader) const VOXEL_AO_WGSL: &str = shader_source!("common/voxel_ao.wgsl");
         /// Shared Cook-Torrance GGX BRDF, solar irradiance, and MIS helpers.
         pub const BRDF_WGSL: &str = shader_source!("common/brdf.wgsl");
         /// Kulla-Conty 32x32 `R16Float` multi-scattering LUT bindings and lookup helpers.
@@ -136,8 +151,19 @@ const INCLUDES: &[(&str, &str)] = &[
     ("common/material.wgsl", sources::common::MATERIAL_WGSL),
     ("common/camera.wgsl", sources::common::CAMERA_WGSL),
     ("common/sky.wgsl", sources::common::SKY_WGSL),
+    ("common/radiance.wgsl", sources::common::RADIANCE_WGSL),
+    ("common/air.wgsl", sources::common::AIR_WGSL),
+    ("common/celestial.wgsl", sources::common::CELESTIAL_WGSL),
+    ("common/cloud.wgsl", sources::common::CLOUD_WGSL),
+    (
+        "common/cloud_projection.wgsl",
+        sources::common::CLOUD_PROJECTION_WGSL,
+    ),
+    ("common/cloud_light.wgsl", sources::common::CLOUD_LIGHT_WGSL),
+    ("common/water.wgsl", sources::common::WATER_WGSL),
     ("common/tonemap.wgsl", sources::common::TONEMAP_WGSL),
     ("common/brdf.wgsl", sources::common::BRDF_WGSL),
+    ("common/voxel_ao.wgsl", sources::common::VOXEL_AO_WGSL),
     ("common/kulla_conty.wgsl", sources::common::KULLA_CONTY_WGSL),
     (
         "common/importance_sample.wgsl",

@@ -13,6 +13,9 @@ use crate::error::EngineError;
 
 /// Canonical authoritative simulation tick rate in hertz.
 pub const TICK_RATE_HZ: u32 = 20;
+/// Fixed simulation rate for systems operating on the local world clock.
+pub const TICK_RATE: std::num::NonZeroU32 =
+    std::num::NonZeroU32::new(TICK_RATE_HZ).expect("positive simulation rate");
 
 /// Canonical authoritative simulation tick interval in milliseconds (`50 ms`).
 pub const TICK_INTERVAL_MILLIS: u64 = 50;

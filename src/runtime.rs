@@ -1,3 +1,5 @@
+mod weather;
+
 use egui::TextureHandle;
 use egui_wgpu::{Renderer, RendererOptions, ScreenDescriptor};
 use egui_winit::State as EguiState;
@@ -52,6 +54,7 @@ fn apply_camera(
     );
     let [x, y, z] = camera.eye_offset;
     presenter.set_camera_offset(x, y, z);
+    presenter.set_camera_frame(camera.frame.to_array());
     presenter.set_camera_angles(camera.yaw_radians, camera.pitch_radians);
     Ok(())
 }
@@ -76,6 +79,7 @@ fn publish_body(
     let (voxel, eye) = body.eye();
     let view = camera.get_or_insert_with(|| CameraState::from_spawn(voxel));
     view.set_position(voxel);
+    view.frame = body.frame();
     view.set_eye_offset(eye.x, eye.y, eye.z);
 }
 
@@ -116,6 +120,13 @@ struct SaveThumbnailTexture {
 fn fps_cap_interval(fps_cap: Option<u16>) -> Option<Duration> {
     let fps = fps_cap?;
     Some(Duration::from_secs_f64(1.0 / f64::from(fps)))
+}
+
+/// Keep small wake-up delays from accumulating into a slower cadence.
+/// An unsolicited early redraw or a missed interval starts a fresh cadence.
+fn frame_deadline(requested: Option<Instant>, started: Instant, interval: Duration) -> Instant {
+    let anchor = requested.filter(|at| *at <= started && started.duration_since(*at) < interval);
+    anchor.unwrap_or(started) + interval
 }
 
 /// Simulation rate, independent of how fast frames are drawn.
@@ -168,6 +179,7 @@ pub struct ClientRuntime {
     gpu: Option<GpuContext>,
     egui: Option<EguiRuntime>,
     render_bridge: RenderBridge,
+    weather: weather::WeatherVisuals,
     ship_render_bridge: ShipRenderBridge,
     engine_mode: Option<ServerMode>,
     engine_consumers: Option<EngineConsumers>,
@@ -179,8 +191,10 @@ pub struct ClientRuntime {
     /// Generation of the scene the presenter currently holds; `None` means it
     /// holds nothing yet, so the next frame must upload whatever the bridge has.
     uploaded_scene_generation: Option<u64>,
-    /// When the last simulation tick was accounted for; `None` outside a session.
+    /// Last active frame. Pauses clear this anchor without consuming a partial tick.
     world_tick_clock: Option<Instant>,
+    /// Simulated time short of the next world tick.
+    world_tick_remainder: Duration,
     /// Continuous player body. Local sessions only; a remote session's
     /// position is the server's.
     player_body: Option<PlayerBody>,
@@ -516,6 +530,7 @@ impl ClientRuntime {
             gpu: None,
             egui: None,
             render_bridge: RenderBridge::new(),
+            weather: weather::WeatherVisuals::default(),
             ship_render_bridge: ShipRenderBridge::new(),
             engine_mode: None,
             engine_consumers: None,
@@ -526,6 +541,7 @@ impl ClientRuntime {
             scene_uploaded: false,
             uploaded_scene_generation: None,
             world_tick_clock: None,
+            world_tick_remainder: Duration::ZERO,
             player_body: None,
             held_movement: HeldMovement::default(),
             held_flight: HeldFlightInput::default(),
@@ -993,8 +1009,7 @@ impl ClientRuntime {
                 |camera| camera.direction(movement),
             );
             let _ = session.move_player(direction);
-            self.render_bridge
-                .sync_world(session.world_mut().voxels_mut());
+            self.render_bridge.sync_session(session);
         }
         if let (Some(camera), AppScreen::InGame(session)) = (&mut self.camera, &self.app.screen) {
             camera.set_position(session.player_position());
@@ -1086,10 +1101,8 @@ impl ClientRuntime {
             return;
         };
         if let Some(frame_interval) = self.frame_interval() {
-            // Anchor deadline to frame start rather than frame end so a 60 FPS
-            // cap holds 60 FPS instead of adding render time to the sleep period.
-            let anchor = self.last_frame_started_at.unwrap_or_else(Instant::now);
-            let next_redraw_at = anchor + frame_interval;
+            let started = self.last_frame_started_at.expect("redraw follows a frame");
+            let next_redraw_at = frame_deadline(self.next_redraw_at, started, frame_interval);
             if next_redraw_at > Instant::now() {
                 self.next_redraw_at = Some(next_redraw_at);
                 event_loop.set_control_flow(ControlFlow::WaitUntil(next_redraw_at));
@@ -1182,6 +1195,7 @@ impl ClientRuntime {
     fn reset_scene_upload(&mut self) {
         self.shutdown_local_engine();
         self.render_bridge = RenderBridge::new();
+        self.weather = weather::WeatherVisuals::default();
         self.ship_render_bridge = ShipRenderBridge::new();
         self.camera = None;
         self.save_thumbnail = None;
@@ -1221,8 +1235,7 @@ impl ClientRuntime {
             session.apply_server_packet(&routed.packet);
         }
         session.finalize_remote_frame();
-        self.render_bridge
-            .sync_world(session.world_mut().voxels_mut());
+        self.render_bridge.sync_session(session);
         let position = session.player_position();
         if let Some(camera) = &mut self.camera {
             camera.set_position(position);
@@ -1340,8 +1353,7 @@ impl ClientRuntime {
             return;
         }
         if let AppScreen::InGame(session) = &mut self.app.screen {
-            self.render_bridge
-                .sync_world(session.world_mut().voxels_mut());
+            self.render_bridge.sync_session(session);
             self.camera = Some(CameraState::from_spawn(session.player_position()));
             self.scene_uploaded = true;
         }
@@ -1366,6 +1378,22 @@ impl ClientRuntime {
         );
         presenter.set_frame_index(self.frame_index);
         apply_camera(&mut presenter, camera).ok()?;
+        self.weather
+            .sync_thumbnail(session, &gpu.device, &gpu.queue, &mut presenter);
+        presenter.set_time_s(self.render_time_s);
+        let origin = [camera.position.x, camera.position.y, camera.position.z];
+        let impostors = Self::build_planet_impostors(
+            self.chunk_streamer.as_ref(),
+            session,
+            origin,
+            camera.eye_offset,
+        );
+        presenter.upload_planet_impostors(&gpu.device, &gpu.queue, &impostors);
+        presenter.upload_material_palette(
+            &gpu.device,
+            &gpu.queue,
+            self.render_bridge.material_palette(),
+        );
         presenter.set_camera_fov_degrees(self.app.settings.gameplay.camera_fov_degrees);
         presenter.upload_scene_words(&gpu.device, &gpu.queue, self.render_bridge.payload_words());
         let preset = u32::from(
@@ -1407,24 +1435,24 @@ impl ClientRuntime {
         }
     }
 
-    fn capture_reference_screenshot_png(&mut self) -> Result<std::path::PathBuf, String> {
-        let Some(gpu) = &mut self.gpu else {
+    fn capture_reference_screenshot_png(&self) -> Result<std::path::PathBuf, String> {
+        let Some(gpu) = &self.gpu else {
             return Err("GPU context unavailable".to_owned());
         };
-        let Some(camera) = self.camera else {
+        if self.camera.is_none() {
             return Err("camera unavailable".to_owned());
-        };
-        let presenter = &mut gpu.presenter;
-        apply_camera(presenter, camera).map_err(|e| e.to_string())?;
-        presenter.set_camera_fov_degrees(self.app.settings.gameplay.camera_fov_degrees);
-        presenter.upload_scene_words(&gpu.device, &gpu.queue, self.render_bridge.payload_words());
+        }
+        // The displayed frame already owns the camera, dynamic bodies and
+        // resident terrain. A screenshot must not replace its scene buffer.
         let (width, height) = self.window.as_ref().map_or((640, 360), |window| {
             let size = window.inner_size();
             (size.width.max(1), size.height.max(1))
         });
         let config = cosmos_render::reference::ReferenceConfig::default()
             .with_resolution(width.min(1280), height.min(720));
-        let linear_hdr = gpu.capture_reference_screenshot(&config);
+        let capture = gpu
+            .capture_reference_screenshot(&config)
+            .map_err(|e| e.to_string())?;
         let dir = dirs::data_dir()
             .ok_or_else(|| "data directory unavailable".to_owned())?
             .join("cosmos")
@@ -1434,8 +1462,9 @@ impl ClientRuntime {
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| d.as_secs());
         let path = dir.join(format!("cosmos_ref_{ts}.png"));
-        linear_hdr
-            .write_agx_png(&path, config.exposure)
+        capture
+            .image
+            .write_agx_png(&path, capture.exposure)
             .map_err(|e| e.to_string())?;
         Ok(path)
     }
@@ -1672,8 +1701,7 @@ impl ClientRuntime {
                 publish_body(session, &mut self.camera, &body);
                 self.player_body = Some(body);
                 self.held_flight = HeldFlightInput::default();
-                self.render_bridge
-                    .sync_world(session.world_mut().voxels_mut());
+                self.render_bridge.sync_session(session);
             }
             true
         } else if !piloting
@@ -1840,6 +1868,7 @@ impl ClientRuntime {
                     .camera
                     .get_or_insert_with(|| CameraState::from_spawn(seat_voxel));
                 camera.set_position(seat_voxel);
+                camera.frame = glam::Quat::IDENTITY;
                 camera.set_eye_offset(seat_offset[0], seat_offset[1], seat_offset[2]);
                 self.player_body = Some(PlayerBody::spawn_at(seat_voxel));
             }
@@ -1866,6 +1895,7 @@ impl ClientRuntime {
                 .camera
                 .get_or_insert_with(|| CameraState::from_spawn(voxel));
             camera.set_position(voxel);
+            camera.frame = body.frame();
             camera.set_eye_offset(collapsed.x, collapsed.y, collapsed.z);
             camera.pitch_radians = (frame_seconds * 0.42)
                 .mul_add(1.0 - t, camera.pitch_radians)
@@ -1905,14 +1935,15 @@ impl ClientRuntime {
     /// the controller lowers the internal resolution when frames run long and
     /// hands it back when they do not — which is what lets a machine that
     /// cannot hold the target stay responsive instead of just running slow.
-    fn resolve_render_scale(&mut self) -> RenderScale {
+    fn update_render_scale(&mut self) {
         let ceiling = self.app.settings.render_scale;
         if !self.app.settings.dynamic_resolution {
             self.dynamic_resolution = None;
             if let Some(gpu) = &mut self.gpu {
                 let _ = gpu.presenter.poll_gpu_frame_ms(&gpu.device, &gpu.queue);
+                gpu.set_render_scale(ceiling);
             }
-            return ceiling;
+            return;
         }
         // Aim at the frame cap when there is one, otherwise at 60 Hz.
         let target_ms = self
@@ -1949,8 +1980,9 @@ impl ClientRuntime {
             } else {
                 controller.update_from_frame_time(cpu_ms);
             }
+        } else if let Some(gpu) = &mut self.gpu {
+            gpu.set_render_scale(controller.render_scale());
         }
-        controller.render_scale()
     }
 
     /// Keep terrain generated around the player.
@@ -1986,8 +2018,7 @@ impl ClientRuntime {
         if streamer.update(session.world_mut(), centre) {
             // Newly resident or evicted chunks are dirty, so the incremental
             // sync picks up exactly what changed.
-            self.render_bridge
-                .sync_world(session.world_mut().voxels_mut());
+            self.render_bridge.sync_session(session);
         }
     }
 
@@ -1998,20 +2029,28 @@ impl ClientRuntime {
     /// machine throughput and creature behaviour all sped up on a fast machine
     /// and crawled on a slow one. Ticks are now metered against wall time.
     fn advance_world_simulation(&mut self, now: Instant) {
-        if !matches!(self.app.screen, AppScreen::InGame(_)) || self.is_local_singleplayer_paused() {
+        if !matches!(self.app.screen, AppScreen::InGame(_)) {
+            self.world_tick_clock = None;
+            self.world_tick_remainder = Duration::ZERO;
+            return;
+        }
+        if self.is_local_singleplayer_paused() {
             self.world_tick_clock = None;
             return;
         }
-        let last = *self.world_tick_clock.get_or_insert(now);
-        let elapsed = now
-            .saturating_duration_since(last)
-            .min(MAX_WORLD_TICK_CATCH_UP);
+        // Keep the sub-tick phase through pause/resume, but never repay
+        // the part of a long stall beyond the catch-up interval.
+        let last = self.world_tick_clock.replace(now).unwrap_or(now);
+        let elapsed = self.world_tick_remainder
+            + now
+                .saturating_duration_since(last)
+                .min(MAX_WORLD_TICK_CATCH_UP);
         let ticks = u32::try_from(elapsed.as_nanos() / WORLD_TICK_INTERVAL.as_nanos())
             .expect("world tick backlog is bounded by MAX_WORLD_TICK_CATCH_UP");
+        self.world_tick_remainder = elapsed.checked_sub(WORLD_TICK_INTERVAL * ticks).unwrap();
         if ticks == 0 {
             return;
         }
-        self.world_tick_clock = Some(last + WORLD_TICK_INTERVAL * ticks);
 
         let AppScreen::InGame(session) = &mut self.app.screen else {
             unreachable!("screen checked above");
@@ -2028,8 +2067,7 @@ impl ClientRuntime {
         // Unconditional: the world's dirty set decides whether there is any
         // work, and it catches voxel edits from agriculture, machines and
         // scripts that `tick_world`'s return value never reported.
-        self.render_bridge
-            .sync_world(session.world_mut().voxels_mut());
+        self.render_bridge.sync_session(session);
     }
 
     fn render_frame(&mut self, event_loop: &ActiveEventLoop) {
@@ -2050,6 +2088,15 @@ impl ClientRuntime {
             self.app.screen,
             AppScreen::Loading(_) | AppScreen::RemoteLoading(_)
         ) {
+            if let AppScreen::Loading(loading) = &self.app.screen {
+                self.weather.prepare_surface(
+                    &loading.active_planet,
+                    &self.app.biomes,
+                    &self.app.vegetation,
+                    &self.app.materials,
+                    loading.active_planet.spawn_point,
+                );
+            }
             let _ = self.app.render_preset();
             self.sync_ingame_state();
             self.update_window_title();
@@ -2089,7 +2136,7 @@ impl ClientRuntime {
             .expect("gpu checked above")
             .render_compute_to_surface(&frame, preset);
         if let AppScreen::InGame(session) = &mut self.app.screen {
-            session.apply_probe_at(self.render_bridge.decode_probe(probe), probe.hit_offset);
+            self.render_bridge.apply_probe(session, probe);
         }
 
         let pause_action = self.render_egui_overlay(&frame.texture, frame_started_at);
@@ -2144,18 +2191,18 @@ impl ClientRuntime {
         };
 
         let in_game = matches!(self.app.screen, AppScreen::InGame(_));
-        let render_scale = self.resolve_render_scale();
+        self.update_render_scale();
         let paused = self.is_local_singleplayer_paused();
         let Some(gpu) = &mut self.gpu else {
             return preset;
         };
         gpu.set_vsync_enabled(self.app.settings.vsync_enabled)
             .expect("reconfigure present mode from app settings");
-        gpu.set_render_scale(render_scale);
         gpu.set_quality(self.app.settings.graphics_quality.tier());
+        gpu.presenter.set_hdr_output(self.app.settings.hdr_enabled);
         gpu.presenter.set_frame_index(self.frame_index);
         let frame_dt = if paused {
-            1e-4
+            0.0
         } else if self.last_frame_seconds > 0.0 {
             self.last_frame_seconds.clamp(1.0 / 240.0, 0.1)
         } else {
@@ -2179,27 +2226,16 @@ impl ClientRuntime {
         }
         gpu.presenter
             .set_camera_fov_degrees(self.app.settings.gameplay.camera_fov_degrees);
-        let world_tick = match &self.app.screen {
-            AppScreen::InGame(session) => session.world_tick(),
-            _ => 0,
-        };
-        let sun_dir = crate::world_time::sun_direction(world_tick);
-        gpu.presenter
-            .set_sun_direction(sun_dir[0], sun_dir[1], sun_dir[2]);
-        let (cam_origin, cam_offset) = self.camera.map_or(([0, 0, 0], [0.5, 1.62, 0.5]), |c| {
-            ([c.position.x, c.position.y, c.position.z], c.eye_offset)
-        });
-        let impostors = Self::build_planet_impostors(
-            self.chunk_streamer.as_ref(),
-            world_tick,
-            cam_origin,
-            cam_offset,
-        );
-        gpu.presenter
-            .upload_planet_impostors(&gpu.device, &gpu.queue, &impostors);
         if let AppScreen::InGame(session) = &self.app.screen {
+            self.weather
+                .sync(session, &gpu.device, &gpu.queue, &mut gpu.presenter);
+            let (origin, offset) = self.camera.map_or(([0; 3], [0.5, 1.62, 0.5]), |c| {
+                ([c.position.x, c.position.y, c.position.z], c.eye_offset)
+            });
+            let impostors =
+                Self::build_planet_impostors(self.chunk_streamer.as_ref(), session, origin, offset);
             gpu.presenter
-                .set_atmosphere(Self::planet_atmosphere_config(session.active_planet()));
+                .upload_planet_impostors(&gpu.device, &gpu.queue, &impostors);
             let target_voxel = if !paused && session.script_editor().is_none() {
                 session.target().map(|target| {
                     [
@@ -2213,6 +2249,8 @@ impl ClientRuntime {
             };
             gpu.presenter.set_target_voxel(target_voxel);
         } else {
+            gpu.presenter
+                .upload_planet_impostors(&gpu.device, &gpu.queue, &[]);
             gpu.presenter.set_target_voxel(None);
         }
         self.sync_creatures_and_scene_arena(in_game, frame_dt);
@@ -2221,13 +2259,20 @@ impl ClientRuntime {
 
     fn build_planet_impostors(
         chunk_streamer: Option<&ChunkStreamer>,
-        world_tick: u64,
+        session: &crate::ingame::InGameSession,
         cam_origin: [i64; 3],
         cam_offset: [f32; 3],
     ) -> Vec<PlanetImpostorGpu> {
-        let mut impostors = vec![crate::world_time::moon_impostor(
-            world_tick, cam_origin, cam_offset,
-        )];
+        let mut impostors = Vec::new();
+        for planet in session.planets().iter() {
+            impostors.extend(crate::world_time::satellite_impostors(
+                planet,
+                session.materials(),
+                session.world_tick(),
+                cam_origin,
+                cam_offset,
+            ));
+        }
         if let Some(streamer) = chunk_streamer {
             #[allow(clippy::cast_precision_loss)]
             let viewer_pos = DVec3::new(
@@ -2280,8 +2325,7 @@ impl ClientRuntime {
                 session.step_mining_target(frame_seconds),
                 MineOutcome::Harvested { .. }
             ) {
-                self.render_bridge
-                    .sync_world(session.world_mut().voxels_mut());
+                self.render_bridge.sync_session(session);
             }
         } else if self.primary_held {
             self.primary_held = false;
@@ -2289,8 +2333,7 @@ impl ClientRuntime {
         }
         let falling_stats = session.step_falling_blocks(frame_seconds);
         if falling_stats.landed_count > 0 {
-            self.render_bridge
-                .sync_world(session.world_mut().voxels_mut());
+            self.render_bridge.sync_session(session);
         }
     }
 
@@ -2302,10 +2345,7 @@ impl ClientRuntime {
             for burst in session.take_break_effects() {
                 gpu.presenter.queue_particle_emitter(burst);
             }
-            let creature_snapshots = session.creature_render_snapshots();
             self.render_bridge.sync_creatures(
-                &creature_snapshots,
-                session.world().voxels(),
                 &mut gpu.presenter,
                 &gpu.device,
                 &gpu.queue,
@@ -2373,14 +2413,22 @@ impl ClientRuntime {
             clippy::cast_precision_loss,
             reason = "planet radius and atmosphere height fit within f32 visual precision"
         )]
-        PlanetAtmosphereConfig::from_planet_params(
+        let mut config = PlanetAtmosphereConfig::from_planet_params(
             [planet.center.x, planet.center.y, planet.center.z],
             planet.radius as f32,
             planet.has_atmosphere,
             planet.atmosphere_height as f32,
             planet.surface_pressure_pa,
             composition,
-        )
+        );
+        config.spin_axis = DVec3::from_array(planet.spin_axis()).as_vec3().to_array();
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "GPU particle integration uses f32 m/s²"
+        )]
+        let gravity = planet.surface_gravity_m_s2() as f32;
+        config.surface_gravity_m_s2 = gravity;
+        config
     }
 
     fn render_egui_overlay(
@@ -2630,15 +2678,11 @@ impl ApplicationHandler for ClientRuntime {
             .block_on(GpuContext::new(window))
             .expect("failed to initialize gpu context");
 
-        // The material palette is fixed for the session, so it is uploaded once
-        // here. Nothing uploaded it at all before, which left every shading
-        // pass reading an all-zero entry for every material: the world rendered
-        // pure black and the only thing visible in frame was atmospheric haze
-        // over the top of it.
+        // Geometry and its per-session palette share the same liquid layer indices.
         gpu.presenter.upload_material_palette(
             &gpu.device,
             &gpu.queue,
-            &crate::creature_render::client_palette(&self.app.materials),
+            self.render_bridge.material_palette(),
         );
 
         let egui_ctx = egui::Context::default();
@@ -2710,7 +2754,9 @@ impl ApplicationHandler for ClientRuntime {
             false
         } else if let (Some(window), Some(egui_runtime)) = (&self.window, &mut self.egui) {
             let response = egui_runtime.state.on_window_event(window, &event);
-            if response.repaint {
+            // A capped frame is already scheduled. Input repeats must not
+            // interleave extra frames with it.
+            if response.repaint && self.next_redraw_at.is_none() {
                 window.request_redraw();
             }
             response.consumed
@@ -2772,7 +2818,8 @@ impl ApplicationHandler for ClientRuntime {
         if Instant::now() < next_redraw_at {
             return;
         }
-        self.next_redraw_at = None;
+        // Retain the intended start until the redraw is delivered. Scheduling
+        // the following frame from the actual wake-up would accumulate jitter.
         if let Some(window) = &self.window {
             window.request_redraw();
         }
@@ -2850,8 +2897,7 @@ impl ClientRuntime {
             // before the first frame's asynchronous probe is available.
             self.primary_held = true;
         } else if session.break_target() {
-            self.render_bridge
-                .sync_world(session.world_mut().voxels_mut());
+            self.render_bridge.sync_session(session);
         }
     }
 
@@ -2868,8 +2914,7 @@ impl ClientRuntime {
             && session.input_focus() == InputFocus::PlayerMovement
             && session.interact_target()
         {
-            self.render_bridge
-                .sync_world(session.world_mut().voxels_mut());
+            self.render_bridge.sync_session(session);
         }
     }
 }
@@ -2884,6 +2929,47 @@ mod tests {
     use crate::settings::InputBindings;
     use std::time::Instant;
     use winit::keyboard::{Key, KeyCode, NamedKey, PhysicalKey};
+
+    #[test]
+    fn an_overdue_frame_does_not_leave_a_backlog_on_the_following_walk_frames() {
+        use crate::app::{
+            AppScreen,
+            tests::{test_app, test_session},
+        };
+        let tmp = tempfile::tempdir().unwrap();
+        let mut app = test_app(tmp.path());
+        let session = test_session(&app);
+        let start = session.world_tick();
+        app.screen = AppScreen::InGame(session);
+        let mut client = super::ClientRuntime::new(app);
+        let now = Instant::now();
+        client.advance_world_simulation(now);
+        let half = super::WORLD_TICK_INTERVAL / 2;
+        client.advance_world_simulation(now + half);
+        let late = now + half + 4 * super::MAX_WORLD_TICK_CATCH_UP;
+        client.advance_world_simulation(late);
+        let tick = |client: &super::ClientRuntime| {
+            let AppScreen::InGame(session) = &client.app.screen else {
+                panic!()
+            };
+            session.world_tick()
+        };
+        let cap = super::MAX_WORLD_TICK_CATCH_UP.as_nanos() / super::WORLD_TICK_INTERVAL.as_nanos();
+        let caught_up = start + u64::try_from(cap).unwrap();
+        assert_eq!(tick(&client), caught_up);
+        assert_eq!(client.world_tick_remainder, half);
+        client.advance_world_simulation(late + half / 2);
+        assert_eq!(tick(&client), caught_up);
+        client.pause_menu_visible = true;
+        client.advance_world_simulation(late + half);
+        let resume = late + super::MAX_WORLD_TICK_CATCH_UP;
+        client.pause_menu_visible = false;
+        client.advance_world_simulation(resume);
+        assert_eq!(tick(&client), caught_up);
+        client.advance_world_simulation(resume + half / 2);
+        assert_eq!(tick(&client), caught_up + 1);
+        assert_eq!(client.world_tick_remainder, std::time::Duration::ZERO);
+    }
 
     #[test]
     fn walking_and_jumping_publish_one_eye_across_world_ticks() {
@@ -2909,6 +2995,9 @@ mod tests {
             let dt = [1.0 / 120.0, 1.0 / 40.0][frame % 2];
             client.held_movement.forward = frame >= 10;
             client.held_movement.jump = frame >= 20;
+            // Strafe past the trunk beyond the spawn clearing during ascent.
+            // Keep forward and jump held through the seam and the landing.
+            client.held_movement.left = (28..=56).contains(&frame);
             client.advance_player_body(dt);
             clock += Duration::from_secs_f32(dt);
             client.advance_world_simulation(clock);
@@ -2920,6 +3009,8 @@ mod tests {
             };
             assert_eq!(voxel, session.player_position());
             assert_eq!(camera.position, voxel);
+            assert_eq!(camera.frame, body.frame());
+            assert!((camera.frame * Vec3::Y - body.local_up()).length() < 1e-5);
             assert!(Vec3::from_array(camera.eye_offset).abs_diff_eq(offset, f32::EPSILON));
             assert!(session.eye_offset().abs_diff_eq(offset, f32::EPSILON));
             crossed |= voxel.to_chunk_and_local().0 != spawn.to_chunk_and_local().0;
@@ -3379,6 +3470,30 @@ mod tests {
     }
 
     use std::time::Duration;
+
+    #[test]
+    fn capped_redraws_absorb_wakeup_latency_and_skip_missed_intervals() {
+        use std::time::{Duration, Instant};
+        let interval = fps_cap_interval(Some(60)).unwrap();
+        let start = Instant::now();
+        let mut due = super::frame_deadline(None, start, interval);
+        for frame in 1..=120 {
+            // Vary wake-up latency over a two-second 60 Hz sequence.
+            let actual = due + Duration::from_micros(100 * u64::from(frame % 7));
+            due = super::frame_deadline(Some(due), actual, interval);
+            assert_eq!(due, start + interval * (frame + 1));
+        }
+        let delayed = due + interval * 3;
+        assert_eq!(
+            super::frame_deadline(Some(due), delayed, interval),
+            delayed + interval
+        );
+        let early = due.checked_sub(Duration::from_millis(1)).unwrap();
+        assert_eq!(
+            super::frame_deadline(Some(due), early, interval),
+            early + interval
+        );
+    }
 
     #[test]
     fn fps_cap_interval_is_none_when_uncapped() {

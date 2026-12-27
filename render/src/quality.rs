@@ -222,6 +222,9 @@ impl DynamicResolutionController {
 
     pub(crate) const fn set_reconstruction_limit(&mut self, minimum: f32) {
         self.floor = minimum.clamp(RenderScale::ADAPTIVE_MIN, RenderScale::MIN);
+        // A replacement upscaler can have a smaller reconstruction range.
+        // Its limit applies even when no new GPU timing is ready this frame.
+        self.current = RenderScale(self.current.get().max(self.floor));
     }
 
     /// Current active internal render scale.
@@ -333,14 +336,17 @@ impl DynamicResolutionController {
                 0.0
             };
         self.update_from_frame_time(measured_ms + reserve);
-        let reset_history = (self.current.get() - prev_scale).abs() > 0.25;
+        self.frame_control(frame_index, (self.current.get() - prev_scale).abs() > 0.25)
+    }
+
+    pub(crate) fn frame_control(&self, frame_index: u32, reset_history: bool) -> DrsFrameControl {
         DrsFrameControl {
             render_scale: self.current,
             jitter_offset: halton_jitter(frame_index, self.current),
             sharpen_strength: sharpen_for_scale(self.current),
             reset_history,
             sampling_budget_scale: self.sampling_budget_scale,
-            timing_source,
+            timing_source: self.last_timing_source,
         }
     }
 }
@@ -417,8 +423,15 @@ mod tests {
         run(&mut drs, 30.0, 60);
         drs.retarget(16.0, ceiling);
         assert_eq!(drs.render_scale().get(), RenderScale::ADAPTIVE_MIN);
+        let mut portable = drs;
+        portable.set_reconstruction_limit(RenderScale::MIN);
+        assert_eq!(
+            portable.frame_control(0, false).render_scale.get(),
+            RenderScale::MIN
+        );
         run(&mut drs, 5.0, 160);
         assert_eq!(drs.render_scale(), ceiling);
+        assert_eq!(drs.sampling_budget_scale(), 1.0);
     }
 
     #[test]

@@ -172,6 +172,71 @@ fn centered_transform(
 }
 
 #[test]
+fn coat_grain_turns_with_the_flank() {
+    let gpu = create_test_gpu();
+    let mut palette = test_palette();
+    // Same keratin, roughness and surface class as the grey coat.
+    palette[1] = MaterialGpu {
+        albedo_roughness: [0.19, 0.172, 0.15, 0.81],
+        metallic_emission_opacity_ior: [0.0, 0.0, 1.0, 1.55],
+        absorption_subsurface: [0.0; 4],
+        subsurface_color_pad: [0.19, 0.172, 0.15, 14.0],
+    };
+    let mut p = ComputePresenter::new(&gpu.device, wgpu::TextureFormat::Rgba16Float, 256, 160);
+    p.set_temporal_upscaling_enabled(false);
+    p.upload_material_palette(&gpu.device, &gpu.queue, &palette);
+    p.set_camera_origin(0, 0, 0);
+    p.set_camera_offset(0.0, 0.0, 0.0);
+    p.set_camera_angles(0.0, 0.0);
+    p.set_camera_fov_degrees(60.0);
+    p.set_sun_direction(0.0, 0.25, 1.0);
+    let flank = box_chunk(0, 4, 0, 16, 0, 30, 1);
+    // A 1.5 m by 0.8 m patch with the visible side 60 cm from the eye.
+    let frames = [1.0, -1.0].map(|sign| {
+        let turn = quat_from_axis_angle([0.0, 1.0, 0.0], sign * std::f32::consts::FRAC_PI_2);
+        let pose = centered_transform([0.0, 0.0, -0.7], [0.1, 0.4, 0.75], turn).with_scale(0.05);
+        p.upsert_dynamic_body_chunks(
+            1,
+            pose,
+            DYNAMIC_BODY_DEFAULT_FLAGS,
+            [(ChunkCoord { x: 0, y: 0, z: 0 }, &*flank)],
+        )
+        .expect("insert flank");
+        p.flush_dynamic_bodies(&gpu.device, &gpu.queue);
+        p.reset_temporal_history();
+        (sign, p.render_and_readback_di(&gpu.device, &gpu.queue))
+    });
+    drop(gpu);
+    for (sign, (width, _, image)) in frames {
+        // Hair slopes down towards the tail roughly one pixel for two.
+        // Compare equal-length diagonals so that a fixed axial pattern
+        // cannot pass in either orientation.
+        let mut along = 0.0;
+        let mut across = 0.0;
+        for y in 24..136 {
+            for x in 32..224 {
+                let i = y * width as usize + x;
+                let centre = luminance(image[i]);
+                let row = i + 3 * width as usize;
+                let left = (luminance(image[row - 6]) - centre).abs();
+                let right = (luminance(image[row + 6]) - centre).abs();
+                let (a, b) = if sign > 0.0 {
+                    (left, right)
+                } else {
+                    (right, left)
+                };
+                along += a;
+                across += b;
+            }
+        }
+        assert!(
+            along > 0.0 && along < 0.85 * across,
+            "turn {sign}, along {along}, across {across}"
+        );
+    }
+}
+
+#[test]
 fn rotated_voxel_body_renders_accurate_orientation_and_normals_without_mutating_voxel_world() {
     let gpu = create_test_gpu();
     let palette = test_palette();
@@ -367,6 +432,75 @@ fn dynamic_body_casts_directional_shadow_onto_static_terrain_and_shadow_tracks_m
     assert!(
         shifted_right_lum < base_right_lum * 0.45,
         "right floor must now be shadowed by moved blocker: base={base_right_lum}, now={shifted_right_lum}"
+    );
+}
+
+#[test]
+fn moving_body_blocks_skylight_and_releases_the_contact_patch() {
+    let gpu = create_test_gpu();
+    let (device, queue) = (&gpu.device, &gpu.queue);
+    let mut palette = test_palette();
+    palette[1].albedo_roughness = [0.03, 0.03, 0.03, 0.9];
+    let mut presenter = ComputePresenter::new(device, wgpu::TextureFormat::Rgba16Float, 96, 64);
+    presenter.upload_material_palette(device, queue, &palette);
+    presenter.set_temporal_upscaling_enabled(false);
+    let mut builder = S64Builder::new();
+    let floor = builder.build_for_chunk_material(&box_chunk(0, 32, 0, 4, 0, 32, 4));
+    presenter
+        .upsert_chunk_s64(ChunkCoord { x: 0, y: 0, z: -1 }, &floor)
+        .unwrap();
+    presenter.flush_scene_arena(device, queue);
+
+    // View the floor through a 20 cm gap. Grazing sunlight enters from +X
+    // under the body in both poses, so only indirect visibility changes.
+    presenter.set_camera_origin(16, 4, -12);
+    presenter.set_camera_offset(0.0, 0.16, 0.0);
+    presenter.set_camera_angles(0.0, -0.16);
+    presenter.set_sun_direction(1.0, 0.025, 0.0);
+    let pose =
+        |x| DynamicBodyTransform::new([x, 4.20, -13.625], [0.0, 0.0, 0.0, 1.0]).with_scale(0.125);
+    presenter
+        .upsert_dynamic_body_chunks(
+            1,
+            pose(18.0),
+            DYNAMIC_BODY_DEFAULT_FLAGS,
+            [(
+                ChunkCoord { x: 0, y: 0, z: 0 },
+                &*box_chunk(0, 10, 0, 2, 0, 10, 1),
+            )],
+        )
+        .unwrap();
+    let mut frame = 0;
+    let mut patch = |x| {
+        presenter.set_dynamic_body_transform(1, pose(x)).unwrap();
+        let mut sum = 0.0;
+        // Average four frames over the middle 12x4 pixels, allowing the
+        // temporal denoiser to settle after each descriptor-only movement.
+        for i in 0..12 {
+            presenter.set_frame_index(frame);
+            frame += 1;
+            let (width, _, pixels) = presenter.render_and_readback_hdr_shaded(device, queue);
+            if i >= 8 {
+                for y in 30..34 {
+                    for col in 42..54 {
+                        sum += luminance(pixels[(y * width + col) as usize]);
+                    }
+                }
+            }
+        }
+        sum / (4.0 * 12.0 * 4.0)
+    };
+    let open = patch(18.0);
+    let covered = patch(15.375);
+    let clear = patch(18.0);
+    drop(gpu);
+    assert!(
+        open > 0.0 && covered < open * 0.8,
+        "open={open} under body={covered} clear={clear}"
+    );
+    assert!(
+        clear > open * 0.8,
+        "contact shadow stayed after the body left: {open} -> {covered} -> {clear}"
     );
 }
 
@@ -836,7 +970,9 @@ fn reference_pathtracer_renders_rotated_dynamic_voxel_body_with_normals_and_shad
         enable_aerial_perspective: true,
         exposure: 1.0,
     };
-    let ref_img = reference.render_presenter_scene(&gpu.device, &gpu.queue, &presenter, &cfg);
+    let ref_img = reference
+        .render_presenter_scene(&gpu.device, &gpu.queue, &presenter, &cfg)
+        .expect("complete reference frame");
     drop(gpu);
     assert!(ref_img.all_finite());
 

@@ -5,6 +5,32 @@ use crate::voxel::MaterialId;
 /// Registry index identifying a planetary biome.
 pub type BiomeId = u16;
 
+/// Per-metre vertical coverage of one type of plant tissue. Bit zero
+/// marks the uppermost voxel. A generated tree spans at most 28 metres.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PlantLayer {
+    /// Material of the highest occupied voxel. Empty layers have mask zero.
+    pub material: MaterialId,
+    /// Elevation of the uppermost voxel centre relative to mean radius.
+    pub top_m: i32,
+    /// Bit n marks the voxel n metres below the uppermost voxel.
+    pub mask: u32,
+}
+
+/// Ground and vegetation for one radial column. Retaining empty levels
+/// lets an observer see shafts of daylight under distant tree crowns.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SurfaceColumn {
+    /// Material exposed at the ground or sea surface.
+    pub material: MaterialId,
+    /// Ground or sea surface elevation relative to mean radius.
+    pub elevation_m: f32,
+    /// Woody stems and branches.
+    pub wood: PlantLayer,
+    /// Leaf clusters.
+    pub leaves: PlantLayer,
+}
+
 /// Ecological, geological, and climatic parameters for a biome.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct BiomeDef {
@@ -14,6 +40,10 @@ pub struct BiomeDef {
     pub surface_material: MaterialId,
     /// Subsurface regolith or bedrock material.
     pub subsurface_material: MaterialId,
+    /// Sediment or ice in the wave-washed shore zone.
+    pub shore_material: MaterialId,
+    /// Bed material beneath deeper water.
+    pub seabed_material: MaterialId,
     /// Normalized vegetation cover density in `0..=1`.
     pub vegetation_density: f32,
     /// Tree species names eligible to spawn in this biome.
@@ -46,6 +76,10 @@ pub struct StaticBiomeDef {
     pub surface_material: MaterialId,
     /// Subsurface material.
     pub subsurface_material: MaterialId,
+    /// Sediment or ice in the wave-washed shore zone.
+    pub shore_material: MaterialId,
+    /// Bed material beneath deeper water.
+    pub seabed_material: MaterialId,
     /// Normalized vegetation cover density in `0..=1`.
     pub vegetation_density: f32,
     /// Static slice of eligible tree species identifiers.
@@ -81,6 +115,8 @@ impl BiomeRegistry {
                     name: biome.name.to_owned(),
                     surface_material: biome.surface_material,
                     subsurface_material: biome.subsurface_material,
+                    shore_material: biome.shore_material,
+                    seabed_material: biome.seabed_material,
                     vegetation_density: biome.vegetation_density,
                     tree_species: biome
                         .tree_species
@@ -105,7 +141,7 @@ impl BiomeRegistry {
     /// # Panics
     ///
     /// Panics if any biome has an empty name, out-of-range `vegetation_density` or
-    /// `precipitation` (`0..=1`), empty species/ore lists, or non-positive ore weights.
+    /// `precipitation` (`0..=1`), missing trees for vegetated biomes, empty ore lists, or non-positive ore weights.
     #[must_use]
     pub fn new(biomes: Vec<BiomeDef>) -> Self {
         for biome in &biomes {
@@ -127,9 +163,10 @@ impl BiomeRegistry {
                     biome.name
                 );
             }
+            // Bare ice and mineral surfaces can support no resident fauna.
             assert!(
-                !biome.creature_species.is_empty(),
-                "biome {} must define at least one creature species",
+                biome.base_temperature.is_finite() && biome.base_temperature > 0.0,
+                "biome {} requires a positive finite temperature in kelvin",
                 biome.name
             );
             assert!(

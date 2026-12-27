@@ -183,6 +183,8 @@ Generation pipeline:
 | Swamp / ocean edge | Mangrove | 5-10 m | Broad, root stilts | Root structures extend into water |
 | Underground (all) | Giant mushroom | 4-12 m | Cap (hemisphere) | Bioluminescent cap material (emission > 0) |
 
+The species registry binds the growth stages, material pairs and allowed biomes. The generator checks local climate and root support before placing plants. Oak and birch differ in bark and crown shape. Frost pine retains needles along successive whorls of lateral branches. Mangroves root in tidal soil on stilts. Cactus has succulent stems with no leaf voxels. Harvesting resolves the material through its item definition.
+
 ### Sapling growth simulation
 
 A planted sapling registers its chunk into `ActiveChunks[SimKind::Vegetation]`. Each growth tick:
@@ -280,11 +282,11 @@ BodyVariation {
 }
 ```
 
-Voxel template files are stored as small binary voxel grids in `assets/creatures/` (e.g. `wolf.vox`, `cave_worm.vox`). Creature-specific materials like `flesh`, `chitin`, `bone`, and `scale` are defined in `materials.toml` with appropriate optical properties (subsurface for flesh, metallic for chitin).
+The client constructs articulated voxel parts from the species definition. Wolves, boars and ice bears have distinct silhouettes and articulated upper and lower limbs. The ratio of speed squared to local gravity times hip height determines the transition from a four-beat walk to a diagonal trot and a running bound. The lowest occupied edge of each supporting paw touches the local ground plane. Walkers keep their weight on the departing ledge until the last paw clears the rim. The presentation integrates the component of radial gravity normal to the step across successive snapshots. Limbs fold in flight, extend for contact and absorb the landing. On ascent the feet must clear the riser before crossing it. The next stride waits for landing, allowing for the flight to an apex one sixth of the eye height above the step or the time to clear the departing rim before a drop. Perception continues in flight. A swimmer wades while the bed supports its weight. In deeper water the hip line approaches the actual liquid surface under damped buoyancy. Diagonal limbs paddle in alternation and keep treading at rest, with the muzzle raised. The sand worm turns five overlapping plates into a vertical arc as it dives and emerges head first. Each surface crossing throws grains of the covering material under local gravity. The simulation supplies pose, facing and needs. Stride follows distance travelled while breathing, tail motion and head posture continue between steps. Pause freezes the pose. Teleportation starts a new motion history.
 
 **Partial destruction**: creature bodies use the existing `VoxelBody` fracture system. Destroying voxels in a body part region degrades that part's function. When a part's voxel count drops below 50% of its template count, the associated capability is halved. At 0%, the capability is lost entirely. Disconnected parts (e.g., a severed leg) become independent falling `VoxelBody` debris.
 
-**Procedural variation**: when a creature spawns, its template is instantiated with random colour jitter and size scaling. Variation is sampled with `chunk_rng(spawn_chunk, spawn_tick, "creature_variation")` so a replay produces identical individuals.
+Stable actor identity and species determine coat colour, size and animation phase across frames and reloads.
 
 ### Locomotion
 
@@ -304,7 +306,7 @@ Locomotion rules interact with the voxel world:
 |---|---|
 | Walking | Traverse solid surfaces, auto-step 1 m ledges, fall with gravity, optional swimming |
 | Flying | Navigate air voxels only, avoid solid, ignore gravity, altitude ceiling |
-| Burrowing | Destroy voxels below `max_hardness` to create tunnels, move through created paths |
+| Burrowing | Move through soil or granular material within the hardness limit. Keep the overburden intact while concealed. Emerge along the local vertical when vibration reveals a target. |
 | Climbing | Traverse vertical solid surfaces up to `max_angle_rad` from vertical |
 | Aquatic | Navigate fluid voxels, optional surface movement, ignore gravity in fluid |
 
@@ -312,6 +314,7 @@ Locomotion rules interact with the voxel world:
 
 ```
 CreatureSenses {
+    eye_height_m: f32,
     sight_range_m: f32,
     sight_fov_rad: f32,
     hearing_range_m: f32,
@@ -325,11 +328,21 @@ CreatureSenses {
 
 **Hearing**: the creature detects sound events (player footsteps, block breaking, explosions) within `hearing_range_m`. Range is attenuated by intervening solid voxels using `MaterialDef.sound_absorption` — a creature behind a thick stone wall hears far less than one in open air. Reuses the same acoustic data as spec 06.
 
-**Smell**: trail-based. Players leave an invisible "scent trail" (a sparse `VecDeque<WorldPos>` of recent positions, decaying over time). Creatures with `smell_range_m > 0` detect and follow this trail. Rain (fluid from above) accelerates trail decay. Wind direction biases smell detection range.
+**Smell** uses a sparse trail of player positions. Each sample fades according to precipitation at its own location, from the dry rate up to five times that rate in driving rain. Creatures with `smell_range_m > 0` follow the trail with their range biased by the local wind projected onto the tangent plane at the observer.
+
+**Daylight** follows the planet’s rotation and the Sun’s elevation above each animal’s local horizon. Animals on opposite sides of a planet can enter their nocturnal and diurnal routines at the same tick.
 
 **Light sensitivity**: creatures with high `light_sensitivity` avoid voxels with light level above a threshold. Light level is estimated by upward ray cast (same as agriculture light check) plus nearby emissive voxel detection. Torches and campfires repel photophobic creatures.
 
 **Temperature awareness**: creatures avoid temperatures outside their `temperature_preference_k` range. Volcanic creatures tolerate high temperatures; arctic creatures flee from heat sources.
+
+### Habitat and behaviour
+
+At placement, intersect the planet and local biome rosters with altitude, temperature, light, occupancy and locomotion limits. The starter planet admits sand worms in hot desert soil and ice bears in cold biomes on the same world. The group must fit its minimum size, the local density limit and the world population cap. The local and hosted simulation use the same terrain probes and behaviour trees. For walkers, a waypoint names a column in the local tangent plane. Each stride spends at most one scheduler slice finding the next step through resident terrain. The search can turn away from the destination to pass a trunk or climb a bank. Test foot and head clearance, stop at the closest reachable point when the target is occupied, and place a swimming animal in the top liquid cell.
+
+Sight originates at the species eye height. Nearby threats interrupt rest and foraging. Healthy, satiated wolves avoid contact. Hunger or injury engages the pack hunt. Boars flee detected threats and can defend themselves when hurt. Ice bears patrol their territory. A burrow entrance requires continuous diggable cover below the animal and the eight cells around it. Buried worms sense vibration. Intact soil remains visible and selectable throughout a dive. The client removes the animal's geometry once all plates disappear below the surface. Digging through cover exposes the occupant and collects the soil without damaging the animal.
+
+On death, roll each registered drop independently in registry order using the planet seed, actor ID, chunk, tick and creature drop salt. The inventory and death packet consume the same result, including an empty yield. A food voxel can satisfy one competing claim, and a solid corner blocks feeding and drinking.
 
 ### Voxel-native pathfinding
 

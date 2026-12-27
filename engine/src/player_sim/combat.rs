@@ -193,7 +193,8 @@ pub fn step_mining(
         session.reset();
         return MineOutcome::EmptyTarget;
     }
-    let Some(mat_def) = materials.get(voxel.material) else {
+    let block = materials.solid_form(voxel.material);
+    let Some(mat_def) = materials.get(block) else {
         session.reset();
         return MineOutcome::EmptyTarget;
     };
@@ -250,7 +251,7 @@ pub fn step_mining(
     };
     let tool_broke = remaining_durability == Some(0);
 
-    let harvested_item = items.item_for_material(voxel.material);
+    let harvested_item = items.item_for_material(block);
     if let Some(item_id) = harvested_item {
         let _overflow = inventory.insert_stack(
             items,
@@ -265,7 +266,7 @@ pub fn step_mining(
     session.reset();
     MineOutcome::Harvested {
         pos: target_pos,
-        material: voxel.material,
+        material: block,
         harvested_item,
         tool_broke,
         remaining_durability,

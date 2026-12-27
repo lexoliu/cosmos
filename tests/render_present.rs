@@ -44,7 +44,9 @@ fn setup_world_presenter(
     height: u32,
     spawn_area: SpawnArea,
 ) -> ComputePresenter {
-    let planets = PlanetRegistry::from_toml_str(include_str!("../assets/planets.toml"))
+    let materials = MaterialRegistry::from_toml_str(include_str!("../assets/materials.toml"))
+        .expect("parse materials.toml");
+    let planets = PlanetRegistry::from_toml_str(include_str!("../assets/planets.toml"), &materials)
         .expect("parse planets.toml");
     let biomes = BiomeRegistry::from_toml_str(include_str!("../assets/biomes.toml"))
         .expect("parse biomes.toml");
@@ -57,8 +59,6 @@ fn setup_world_presenter(
     let behaviors =
         BehaviorTreeRegistry::from_toml_str(include_str!("../assets/behavior_trees.toml"))
             .expect("parse behavior_trees.toml");
-    let materials = MaterialRegistry::from_toml_str(include_str!("../assets/materials.toml"))
-        .expect("parse materials.toml");
 
     let active_planet = planets.get_by_name("start").expect("start planet").clone();
     let mut world = GameWorld::new(planets, biomes, vegetation, pois, creatures, behaviors);
@@ -91,8 +91,8 @@ fn setup_world_presenter(
         width,
         height,
     );
-    presenter.set_render_scale(&gpu.device, &gpu.queue, RenderScale::full());
-    presenter.set_quality(QualityTier::HIGH, &gpu.queue);
+    presenter.set_render_scale(&gpu.device, RenderScale::full());
+    presenter.set_quality(QualityTier::HIGH);
     presenter.set_camera_origin(
         i32::try_from(camera_origin.x).expect("camera x overflowed i32"),
         i32::try_from(camera_origin.y).expect("camera y overflowed i32"),

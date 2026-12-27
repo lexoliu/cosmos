@@ -180,20 +180,11 @@ impl MachineActorState {
 }
 
 impl CreatureActorState {
-    /// Create a creature actor at `position` with the given material, movement speed, and sight range.
+    /// Create a creature actor from its authoritative pose and physical profile.
     #[must_use]
-    pub const fn new(
-        position: WorldPos,
-        material: MaterialId,
-        speed: f32,
-        sight_range: f32,
-    ) -> Self {
+    pub const fn new(pose: ActorPose, material: MaterialId, speed: f32, sight_range: f32) -> Self {
         Self {
-            pose: ActorPose {
-                position,
-                facing: Direction::PosZ,
-                eye_height: 1.0,
-            },
+            pose,
             profile: creature_profile(speed, sight_range),
             material,
         }

@@ -1,15 +1,28 @@
+mod burrow;
+mod footing;
+mod gait;
+mod sculpt;
+
+use burrow::{Burrow, ring};
+pub use footing::Terrain;
+use footing::{Flight, Frame, Goal};
+use gait::{Gait, Leg};
+
 use cosmos::actors::ActorId;
 use cosmos_compiled_assets as compiled_assets;
-use cosmos_core::coord::{CHUNK_SIZE, CHUNK_VOLUME, ChunkCoord, LocalPos};
-use cosmos_core::creature::CreatureRegistry;
+use cosmos_core::coord::{ChunkCoord, WorldPos};
+use cosmos_core::creature::{BodyVariation, CreatureRegistry};
 use cosmos_core::material::MaterialRegistry;
 use cosmos_core::voxel::MaterialId;
+use cosmos_engine::fauna::{CreatureNeeds, CreatureVariationInstance};
 use cosmos_render::{
     ComputePresenter, DYNAMIC_BODY_DEFAULT_FLAGS, DynamicBodyTransform, MaterialGpu, S64,
-    S64Builder, build_material_palette,
+    build_material_palette,
 };
 use glam::{DVec3, Quat, Vec3};
 use rustc_hash::{FxHashMap, FxHashSet};
+use sculpt::build_species_model;
+use std::f32::consts::TAU;
 use std::sync::Arc;
 
 use crate::ingame::CreatureRenderSnapshot;
@@ -17,61 +30,345 @@ use crate::ingame::CreatureRenderSnapshot;
 /// Dynamic body ID namespace offset so creature IDs never collide with future ship/debris IDs.
 const CREATURE_BODY_ID_OFFSET: u64 = 1_000_000;
 
-/// Cached multi-voxel model template for one creature species.
-#[derive(Debug, Clone)]
+/// Torso, head, tail, four upper and four lower limbs. The five worm
+/// segments occupy the first slots in the same actor namespace.
+const PARTS_PER_ACTOR: u64 = 3 + 2 * 4;
+
+#[derive(Debug)]
 struct SpeciesVoxelModel {
     parts: Vec<BodyPart>,
+    legs: Vec<Leg>,
     voxel_scale: f32,
-    /// Local-space horizontal center `[cx, cz]` in local voxels so rotations pivot around the body center.
-    local_pivot_xz: [f32; 2],
+    speed_m_s: f32,
+    leap_clearance_m: f64,
+    can_swim: bool,
+    centre: Vec3,
+    stride: f32,
+    breath_hz: f32,
+    tail_swing: f32,
+    variation: BodyVariation,
 }
 
-#[derive(Debug, Clone)]
+impl SpeciesVoxelModel {
+    fn posed<'a>(
+        &'a self,
+        root: DynamicBodyTransform,
+        posture: &'a Posture,
+    ) -> impl Iterator<Item = (&'a S64, DynamicBodyTransform)> {
+        self.parts
+            .iter()
+            .map(move |part| (&part.s64, part.transform(root, posture)))
+            .chain(self.legs.iter().flat_map(move |leg| {
+                let [upper, lower] = leg.pose(root, posture);
+                [(&leg.upper, upper), (&leg.lower, lower)]
+            }))
+    }
+}
+
+struct Posture {
+    burrow: Burrow,
+    gait: Gait,
+    tuck: f32,
+    paddling: f32,
+    compression: f32,
+    stride: f32,
+    phase: f32,
+    motion: f32,
+    breath: f32,
+    needs: CreatureNeeds,
+    tail_swing: f32,
+}
+
+impl Posture {
+    fn heave(&self) -> Vec3 {
+        // In model voxels, lower the torso at mid-stance.
+        let bounce = self.motion * self.gait.weight_transfer(self.phase);
+        Vec3::Y
+            * 0.24f32.mul_add(
+                -self.needs.fatigue,
+                0.12f32.mul_add(self.breath.sin(), bounce - self.compression),
+            )
+    }
+}
+
+type Joint = fn(&BodyPart, &Posture) -> (Quat, Vec3);
+
+#[derive(Debug)]
 struct BodyPart {
     s64: S64,
     pivot: Vec3,
-    swing: f32,
-    wave: f32,
+    phase_offset: f32,
+    joint: Joint,
+}
+
+fn joint_transform(
+    root: DynamicBodyTransform,
+    pivot: Vec3,
+    joint: Quat,
+    translation: Vec3,
+) -> DynamicBodyTransform {
+    let rotation = Quat::from_array(root.rotation);
+    let offset = (pivot - joint * pivot + translation) * root.voxel_scale;
+    let pos = DVec3::from_array(root.position_m) + (rotation * offset).as_dvec3();
+    DynamicBodyTransform::new(pos.to_array(), (rotation * joint).to_array())
+        .with_scale(root.voxel_scale)
 }
 
 impl BodyPart {
-    fn transform(
-        &self,
-        root: DynamicBodyTransform,
-        phase: f32,
-        motion: f32,
-    ) -> DynamicBodyTransform {
-        let rotation = Quat::from_array(root.rotation);
-        let joint = Quat::from_rotation_x(self.swing * phase.sin() * motion);
-        let pivot = self.pivot * root.voxel_scale;
-        let mut offset = pivot - joint * pivot;
-        if self.wave != 0.0 {
-            offset.x = ((phase - self.wave).sin() * motion).mul_add(root.voxel_scale, offset.x);
-        }
-        let pos = DVec3::from_array(root.position_m) + (rotation * offset).as_dvec3();
-        DynamicBodyTransform::new(pos.to_array(), (rotation * joint).to_array())
-            .with_scale(root.voxel_scale)
+    fn transform(&self, root: DynamicBodyTransform, posture: &Posture) -> DynamicBodyTransform {
+        let (joint, translation) = (self.joint)(self, posture);
+        joint_transform(root, self.pivot, joint, translation)
     }
 }
 
-// Reserve a contiguous range for a torso and up to four limbs or tail segments.
-const PARTS_PER_ACTOR: u64 = 5;
+fn torso(_: &BodyPart, p: &Posture) -> (Quat, Vec3) {
+    // Transfer the animal's weight towards its supporting feet.
+    let roll = (TAU * p.phase).sin() * p.motion.max(p.paddling) * 0.035;
+    (Quat::from_rotation_z(roll), p.heave())
+}
+
+fn head(_: &BodyPart, p: &Posture) -> (Quat, Vec3) {
+    let watch = p.needs.fear;
+    let sniff = (1.0 - watch) * p.needs.hunger * (1.0 - p.motion) * (1.0 - p.paddling);
+    let search = (p.breath * 0.57).sin() * (1.0 - p.motion) * watch.mul_add(0.12, 0.14);
+    // Positive local pitch lowers the muzzle. Alert animals lift it to scan.
+    let pitch = sniff.mul_add(
+        0.12f32.mul_add((p.breath * 2.0).sin(), 0.42),
+        0.17f32.mul_add(
+            -watch,
+            0.18f32.mul_add(p.needs.fatigue, 0.035 * p.breath.sin()),
+        ),
+    );
+    (
+        // Keep the muzzle clear of the surface while propelling the body.
+        Quat::from_rotation_y(search)
+            * Quat::from_rotation_x((-0.22 - pitch).mul_add(p.paddling, pitch)),
+        p.heave(),
+    )
+}
+
+fn tail(_: &BodyPart, p: &Posture) -> (Quat, Vec3) {
+    let sway = p.tail_swing
+        * p.motion
+            .mul_add((TAU * p.phase).sin(), 0.4 * (p.breath * 1.3).sin());
+    let lift = p.tail_swing * p.needs.fear.mul_add(-0.6, p.motion);
+    (
+        Quat::from_rotation_y(sway) * Quat::from_rotation_x(lift),
+        p.heave(),
+    )
+}
+
+pub const fn part_body_id(id: ActorId, index: u64) -> u64 {
+    CREATURE_BODY_ID_OFFSET + id * PARTS_PER_ACTOR + index
+}
+
+pub fn part_owner(body: u64) -> Option<ActorId> {
+    // Ship and falling-block bodies occupy separate high-word namespaces.
+    (CREATURE_BODY_ID_OFFSET..cosmos::falling_blocks::FALLING_BLOCK_BODY_ID_OFFSET)
+        .contains(&body)
+        .then(|| (body - CREATURE_BODY_ID_OFFSET) / PARTS_PER_ACTOR)
+}
 
 fn remove_parts(presenter: &mut ComputePresenter, id: ActorId) {
     for index in 0..PARTS_PER_ACTOR {
-        let _ =
-            presenter.remove_dynamic_body(CREATURE_BODY_ID_OFFSET + id * PARTS_PER_ACTOR + index);
+        let _ = presenter.remove_dynamic_body(part_body_id(id, index));
     }
 }
 
-/// Per-creature smoothed visual interpolation state for fluid 60-120 FPS locomotion.
+/// Interpolated in SI metres. Phase advances in strides, independent of refresh rate.
 #[derive(Debug, Clone)]
 struct VisualCreatureState {
     species_name: String,
-    pos_m: [f64; 3],
-    yaw_rad: f32,
+    pos_m: DVec3,
+    lead_m: DVec3,
+    flight: Flight,
+    paddling: f32,
+    burrow: Burrow,
+    speed_m_s: f32,
+    rotation: Quat,
     walk_phase: f32,
+    breath: f32,
     motion: f32,
+    variation: CreatureVariationInstance,
+    needs: CreatureNeeds,
+}
+
+impl VisualCreatureState {
+    fn new(
+        snap: &CreatureRenderSnapshot,
+        target: DVec3,
+        rotation: Quat,
+        model: &SpeciesVoxelModel,
+    ) -> Self {
+        // Use the stable replicated actor id, so re-entering view cannot reroll the coat.
+        let variation =
+            CreatureVariationInstance::for_actor(snap.id, &snap.species_name, model.variation);
+        let phase = f32::from(variation.seed_hash.to_le_bytes()[0]) / 256.0;
+        Self {
+            species_name: snap.species_name.clone(),
+            pos_m: target,
+            lead_m: target,
+            flight: Flight::default(),
+            paddling: 0.0,
+            burrow: Burrow::new(snap.cover_albedo),
+            speed_m_s: 0.0,
+            rotation,
+            walk_phase: phase,
+            breath: phase * TAU,
+            motion: 0.0,
+            variation,
+            needs: snap.needs,
+        }
+    }
+
+    fn advance(
+        &mut self,
+        snap: &CreatureRenderSnapshot,
+        goal: Goal,
+        model: &SpeciesVoxelModel,
+        frame: &Frame<impl Fn([i64; 3]) -> bool>,
+    ) -> (DynamicBodyTransform, Posture) {
+        let Goal {
+            position: target,
+            rotation,
+            ..
+        } = goal;
+        let dt = frame.dt;
+        let scale = model.voxel_scale * self.variation.size_scale;
+        let delta = target - self.pos_m;
+        let up = rotation * Vec3::Y;
+        // A discontinuity larger than eight steps is a teleport, not a stride.
+        if delta.length_squared() > 64.0 {
+            self.pos_m = target;
+            self.lead_m = target;
+            self.flight = Flight::default();
+            self.paddling = 0.0;
+            self.speed_m_s = 0.0;
+            self.rotation = rotation;
+            self.motion = 0.0;
+        } else if dt > 0.0 {
+            let step = self.travel(model, goal, frame);
+            self.pos_m += step;
+            let tangent = step.reject_from_normalized(goal.normal).as_vec3();
+            let heading = if tangent.length_squared() > 1e-7 {
+                surface_rotation(up, tangent.normalize())
+            } else {
+                rotation
+            };
+            let alpha = 1.0 - (-dt * 10.0).exp();
+            self.rotation = self.rotation.slerp(heading, alpha).normalize();
+            let speed = tangent.length() / dt;
+            self.speed_m_s = (speed - self.speed_m_s).mul_add(alpha, self.speed_m_s);
+            let travel = tangent.length() / (model.stride * scale);
+            // Tread water even at rest. One recovery and one power stroke
+            // per pendulum cycle, accelerating with actual forward travel.
+            let cycle = if self.paddling > 0.0 {
+                let hip = model.legs[0].hip.y * scale;
+                let tread = dt * (frame.gravity_m_s2 / hip).sqrt() / TAU;
+                (tread - travel).max(0.0).mul_add(self.paddling, travel)
+            } else {
+                travel
+            };
+            self.walk_phase = (self.walk_phase + cycle).fract();
+            self.motion = ((travel / dt).min(1.0) - self.motion).mul_add(alpha, self.motion);
+            self.needs.hunger =
+                (snap.needs.hunger - self.needs.hunger).mul_add(alpha, self.needs.hunger);
+            self.needs.fear = (snap.needs.fear - self.needs.fear).mul_add(alpha, self.needs.fear);
+            self.needs.fatigue =
+                (snap.needs.fatigue - self.needs.fatigue).mul_add(alpha, self.needs.fatigue);
+        }
+        // Breathing quickens during exertion and slows with larger body size.
+        let rate =
+            model.breath_hz * (1.0 + self.motion + self.needs.fear) / self.variation.size_scale;
+        self.breath = (TAU * rate).mul_add(dt, self.breath) % TAU;
+        let origin = self.pos_m - (self.rotation * (model.centre * scale)).as_dvec3();
+        (
+            DynamicBodyTransform::new(origin.to_array(), self.rotation.to_array())
+                .with_scale(scale),
+            Posture {
+                burrow: self.burrow,
+                gait: model.legs.first().map_or_else(Gait::default, |leg| {
+                    Gait::at_speed(self.speed_m_s, frame.gravity_m_s2, leg.hip.y * scale)
+                }),
+                stride: model.stride,
+                phase: self.walk_phase,
+                motion: self.motion * (1.0 - self.flight.tuck),
+                tuck: self.flight.tuck,
+                paddling: self.paddling,
+                compression: self.flight.compression_m / scale,
+                breath: self.breath,
+                needs: self.needs,
+                tail_swing: model.tail_swing,
+            },
+        )
+    }
+
+    fn flags(&self) -> u32 {
+        // The top three flag bytes are signed-normalized RGB coat variation.
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "unit colour channels encoded as signed normalized bytes"
+        )]
+        let [r, g, b] = self
+            .variation
+            .color_jitter_rgb
+            .map(|v| (v * 127.0).round() as i8);
+        DYNAMIC_BODY_DEFAULT_FLAGS
+            | u32::from_le_bytes([0, r.cast_unsigned(), g.cast_unsigned(), b.cast_unsigned()])
+    }
+}
+
+fn surface_frame(snap: &CreatureRenderSnapshot, center: [i64; 3]) -> Goal {
+    let pos = snap.position;
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "positions inside the active planetary frame fit in f64 metres"
+    )]
+    let (base, relative) = (
+        DVec3::new(pos.x as f64, pos.y as f64, pos.z as f64),
+        DVec3::new(
+            (pos.x - center[0]) as f64,
+            (pos.y - center[1]) as f64,
+            (pos.z - center[2]) as f64,
+        ),
+    );
+    let up = (relative + 0.5).normalize().as_vec3();
+
+    let vertical = cosmos_core::direction::Direction::radial_up(
+        WorldPos {
+            x: center[0],
+            y: center[1],
+            z: center[2],
+        },
+        pos,
+    );
+    // Enter through the intact face above the sediment. Burrow
+    // articulation handles depth, independently of horizontal travel.
+    let (x, y, z) = vertical.offset();
+    let normal = glam::IVec3::new(x, y, z).as_dvec3();
+    let side = if snap.cover_albedo.is_some() {
+        0.5
+    } else {
+        -0.5
+    };
+    let position = base + 0.5 + side * normal;
+    let facing = if snap.facing == vertical || snap.facing == vertical.opposite() {
+        vertical.surface_direction(cosmos_core::direction::Direction::PosZ)
+    } else {
+        snap.facing
+    };
+    let (x, y, z) = facing.offset();
+    let rotation = surface_rotation(up, glam::IVec3::new(x, y, z).as_vec3());
+    Goal {
+        position,
+        normal,
+        rotation,
+    }
+}
+
+fn surface_rotation(up: Vec3, forward: Vec3) -> Quat {
+    let right = up.cross(forward).normalize();
+    Quat::from_mat3(&glam::Mat3::from_cols(right, up, right.cross(up))).normalize()
 }
 
 /// Manages sculpted multi-voxel creature models and synchronizes them with `ComputePresenter`'s
@@ -82,6 +379,7 @@ pub struct CreatureDynamicRenderer {
     active: FxHashMap<ActorId, VisualCreatureState>,
     creatures_registry: CreatureRegistry,
     palette: CreaturePalette,
+    supports: Vec<bool>,
 }
 
 impl Default for CreatureDynamicRenderer {
@@ -93,14 +391,18 @@ impl Default for CreatureDynamicRenderer {
 impl CreatureDynamicRenderer {
     #[must_use]
     pub fn new() -> Self {
+        let materials = compiled_assets::materials();
+        let mut supports = vec![false; materials.len()];
+        for (id, _, material) in materials.iter() {
+            supports[usize::from(id)] =
+                material.phase_at_293k == cosmos_core::material::Phase::Solid;
+        }
         Self {
             models: FxHashMap::default(),
             active: FxHashMap::default(),
             creatures_registry: compiled_assets::creatures(),
-            palette: {
-                let materials = compiled_assets::materials();
-                CreaturePalette::build(&materials, |_| {})
-            },
+            palette: CreaturePalette::build(&materials, |_| {}),
+            supports,
         }
     }
 
@@ -113,35 +415,20 @@ impl CreatureDynamicRenderer {
         presenter: &mut ComputePresenter,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
+        terrain: Terrain<'_>,
     ) {
         let mut seen: FxHashSet<ActorId> = FxHashSet::default();
         let dt = dt_seconds.clamp(0.0, 0.1);
-        let pos_alpha = f64::from(1.0 - (-dt * 8.5).exp());
-        let yaw_alpha = 1.0 - (-dt * 10.0).exp();
-
+        let atmosphere = presenter.atmosphere_config();
         for snap in snapshots {
             seen.insert(snap.id);
             let model = Arc::clone(self.model_for_species(&snap.species_name));
-            let center = presenter.atmosphere_config().planet_center_m;
-            let pos = snap.position;
-            #[expect(
-                clippy::cast_precision_loss,
-                reason = "positions inside the active planetary frame fit in f64 metres"
-            )]
-            let (base, relative) = (
-                DVec3::new(pos.x as f64, pos.y as f64, pos.z as f64),
-                DVec3::new(
-                    (pos.x - center[0]) as f64,
-                    (pos.y - center[1]) as f64,
-                    (pos.z - center[2]) as f64,
-                ),
-            );
-            let up = (relative + 0.5).normalize().as_vec3();
-            let frame = Quat::from_rotation_arc(Vec3::Y, up);
-            let target = base + 0.5 - up.as_dvec3() * 0.5;
-            let (x, y, z) = snap.facing.offset();
-            let facing = frame.inverse() * glam::IVec3::new(x, y, z).as_vec3();
-            let yaw = facing.x.atan2(facing.z);
+            let goal = surface_frame(snap, atmosphere.planet_center_m);
+            let Goal {
+                position: target,
+                rotation,
+                ..
+            } = goal;
             if self
                 .active
                 .get(&snap.id)
@@ -153,54 +440,63 @@ impl CreatureDynamicRenderer {
             let state = self
                 .active
                 .entry(snap.id)
-                .or_insert_with(|| VisualCreatureState {
-                    species_name: snap.species_name.clone(),
-                    pos_m: target.to_array(),
-                    yaw_rad: yaw,
-                    walk_phase: 0.0,
-                    motion: 0.0,
-                });
-            let delta = target - DVec3::from_array(state.pos_m);
-            if delta.length_squared() > 64.0 {
-                state.pos_m = target.to_array();
-                state.yaw_rad = yaw;
-                state.motion = 0.0;
-            } else {
-                let step = delta * pos_alpha;
-                state.pos_m = (DVec3::from_array(state.pos_m) + step).to_array();
-                let local = frame.inverse() * step.as_vec3();
-                let distance = local.x.hypot(local.z);
-                let heading = if distance > 1e-4 {
-                    local.x.atan2(local.z)
-                } else {
-                    yaw
-                };
-                state.yaw_rad =
-                    shortest_angle_delta(state.yaw_rad, heading).mul_add(yaw_alpha, state.yaw_rad);
-                // One stride spans roughly a body length.
-                let stride = model.local_pivot_xz[1] * 2.0 * model.voxel_scale;
-                state.walk_phase = (state.walk_phase + std::f32::consts::TAU * distance / stride)
-                    % std::f32::consts::TAU;
-                let weight = (distance / (dt.max(1e-5) * stride)).min(1.0);
-                state.motion = (weight - state.motion).mul_add(yaw_alpha, state.motion);
+                .or_insert_with(|| VisualCreatureState::new(snap, target, rotation, &model));
+            let teleported = state.pos_m.distance_squared(target) > 64.0;
+            let was_concealed = state.burrow.concealed();
+            if teleported {
+                state.burrow = Burrow::new(snap.cover_albedo);
+            } else if snap.cover_albedo.is_some() || state.burrow != Burrow::default() {
+                let stride = model.stride * model.voxel_scale * state.variation.size_scale;
+                if let Some(color) = state
+                    .burrow
+                    .advance(snap.cover_albedo, dt * model.speed_m_s / stride)
+                {
+                    let [a, b, c, d, ..] = state.variation.seed_hash.to_le_bytes();
+                    presenter.queue_particle_emitter(burrow::eject_sand(
+                        target,
+                        rotation * Vec3::Y,
+                        color,
+                        u32::from_le_bytes([a, b, c, d]),
+                    ));
+                }
             }
-            let rotation = frame * Quat::from_rotation_y(state.yaw_rad);
-            let pivot = Vec3::new(model.local_pivot_xz[0], 0.0, model.local_pivot_xz[1])
-                * model.voxel_scale;
-            let root_pos = DVec3::from_array(state.pos_m) - (rotation * pivot).as_dvec3();
-            let root = DynamicBodyTransform::new(root_pos.to_array(), rotation.to_array())
-                .with_scale(model.voxel_scale);
-            for (index, part) in (0_u64..).zip(&model.parts) {
-                let body_id = CREATURE_BODY_ID_OFFSET + snap.id * PARTS_PER_ACTOR + index;
-                let transform = part.transform(root, state.walk_phase, state.motion);
-                if presenter
-                    .set_dynamic_body_transform(body_id, transform)
-                    .is_err()
+            let frame = Frame {
+                dt,
+                gravity_m_s2: atmosphere.surface_gravity_m_s2,
+                water_m: if model.can_swim {
+                    terrain.water_level_m(snap.position)
+                } else {
+                    0.0
+                },
+                // Private palette entries beyond the registry are liquid
+                // fill levels or dynamic tissue, never solid terrain.
+                solid: |p| {
+                    self.supports
+                        .get(usize::from(terrain.scene.sample(p).material))
+                        .copied()
+                        .unwrap_or(false)
+                },
+            };
+            let (root, posture) = state.advance(snap, goal, &model, &frame);
+            if state.burrow.concealed() {
+                if !was_concealed {
+                    remove_parts(presenter, snap.id);
+                }
+                continue;
+            }
+            for (index, (geometry, transform)) in (0_u64..).zip(model.posed(root, &posture)) {
+                let body_id = part_body_id(snap.id, index);
+                let update = if teleported {
+                    presenter.set_dynamic_body_transforms(body_id, transform, transform)
+                } else {
+                    presenter.set_dynamic_body_transform(body_id, transform)
+                };
+                if update.is_err()
                     && let Err(error) = presenter.upsert_dynamic_body_s64(
                         body_id,
                         transform,
-                        DYNAMIC_BODY_DEFAULT_FLAGS,
-                        [(ChunkCoord { x: 0, y: 0, z: 0 }, part.s64.clone())],
+                        state.flags(),
+                        [(ChunkCoord { x: 0, y: 0, z: 0 }, geometry.clone())],
                     )
                 {
                     tracing::error!(?error, body_id, "could not upload creature part");
@@ -249,21 +545,13 @@ impl CreatureDynamicRenderer {
     }
 }
 
-fn shortest_angle_delta(from: f32, to: f32) -> f32 {
-    let tau = std::f32::consts::TAU;
-    let mut delta = (to - from) % tau;
-    if delta > std::f32::consts::PI {
-        delta -= tau;
-    } else if delta < -std::f32::consts::PI {
-        delta += tau;
-    }
-    delta
-}
-
 // Render-only colours follow the world material range. They never enter
 // terrain, inventory, collision data or save files.
 #[derive(Debug, Clone, Copy)]
 struct CreaturePalette {
+    eye: MaterialId,
+    nose: MaterialId,
+    snout: MaterialId,
     gray: MaterialId,
     umber: MaterialId,
     russet: MaterialId,
@@ -284,30 +572,43 @@ pub fn client_palette(materials: &MaterialRegistry) -> Vec<MaterialGpu> {
 
 impl CreaturePalette {
     fn build(materials: &MaterialRegistry, mut emit: impl FnMut(MaterialGpu)) -> Self {
+        // Shared surface tags in common/material.wgsl.
+        const ORGANIC: u8 = 12;
+        const COAT: u8 = 14;
+        const WET_TISSUE: u8 = 19;
         let mut next = materials.len();
         let id = |name: &str| materials.id_of(name).expect("registered animal tissue");
-        let mut coat = |color: [f32; 3], roughness: f32, class: f32| {
+        let mut coat = |color: [f32; 3], roughness: f32, class: u8| {
             let index =
                 MaterialId::try_from(next).expect("animal palette exceeds material capacity");
             let [r, g, b] = color;
             next += 1;
             emit(MaterialGpu {
                 albedo_roughness: [r, g, b, roughness],
-                // Keratin refractive index in visible light.
-                metallic_emission_opacity_ior: [0.0, 0.0, 1.0, 1.55],
+                // The aqueous film on the eye and snout has a lower
+                // refractive index than the dry keratin of hair and horn.
+                metallic_emission_opacity_ior: [
+                    0.0,
+                    0.0,
+                    1.0,
+                    if class == WET_TISSUE { 1.336 } else { 1.55 },
+                ],
                 absorption_subsurface: [0.0; 4],
-                subsurface_color_pad: [r, g, b, class],
+                subsurface_color_pad: [r, g, b, f32::from(class)],
             });
             index
         };
-        // Procedural class 14 is oriented coat fibre, 12 is organic shell.
         Self {
-            gray: coat([0.19, 0.172, 0.15], 0.81, 14.0),
-            umber: coat([0.08, 0.045, 0.024], 0.84, 14.0),
-            russet: coat([0.16, 0.086, 0.042], 0.75, 14.0),
-            white: coat([0.79, 0.74, 0.61], 0.82, 14.0),
-            cream: coat([0.46, 0.385, 0.28], 0.84, 14.0),
-            horn: coat([0.024, 0.019, 0.013], 0.34, 12.0),
+            // Moist mucosa and cornea retain a tighter specular lobe than dry keratin.
+            eye: coat([0.011, 0.006, 0.003], 0.12, WET_TISSUE),
+            nose: coat([0.015, 0.010, 0.007], 0.27, WET_TISSUE),
+            snout: coat([0.21, 0.088, 0.065], 0.42, WET_TISSUE),
+            gray: coat([0.19, 0.172, 0.15], 0.81, COAT),
+            umber: coat([0.08, 0.045, 0.024], 0.84, COAT),
+            russet: coat([0.16, 0.086, 0.042], 0.75, COAT),
+            white: coat([0.79, 0.74, 0.61], 0.82, COAT),
+            cream: coat([0.46, 0.385, 0.28], 0.84, COAT),
+            horn: coat([0.024, 0.019, 0.013], 0.34, ORGANIC),
             scales: id("scale"),
             bone: id("bone"),
             chitin: id("chitin"),
@@ -316,277 +617,234 @@ impl CreaturePalette {
     }
 }
 
-fn fill_box(
-    grid: &mut [MaterialId; CHUNK_VOLUME],
-    min: [u8; 3],
-    max_incl: [u8; 3],
-    mat: MaterialId,
-) {
-    #[expect(clippy::cast_possible_truncation)]
-    let limit = (CHUNK_SIZE - 1) as u8;
-    for z in min[2]..=max_incl[2].min(limit) {
-        for y in min[1]..=max_incl[1].min(limit) {
-            for x in min[0]..=max_incl[0].min(limit) {
-                let idx = LocalPos::new(x, y, z).to_index();
-                grid[idx] = mat;
-            }
-        }
-    }
-}
-
-fn build_species_model(
-    species_name: &str,
-    creatures: &CreatureRegistry,
-    pal: CreaturePalette,
-) -> SpeciesVoxelModel {
-    let mut grid: Box<[MaterialId; CHUNK_VOLUME]> = vec![0 as MaterialId; CHUNK_VOLUME]
-        .into_boxed_slice()
-        .try_into()
-        .expect("CHUNK_VOLUME len");
-
-    let (voxel_scale, pivot_xz) = match species_name {
-        "wolf" => {
-            sculpt_wolf(&mut grid, &pal);
-            (0.10, [5.0, 9.0])
-        }
-        "boar" => {
-            sculpt_boar(&mut grid, &pal);
-            (0.10, [6.0, 9.5])
-        }
-        "ice_bear" => {
-            sculpt_ice_bear(&mut grid, &pal);
-            (0.11, [7.0, 10.5])
-        }
-        "sand_worm" => {
-            sculpt_sand_worm(&mut grid, &pal);
-            (0.12, [5.0, 11.0])
-        }
-        _ => {
-            let (scale, pivot) = sculpt_from_body_plan(&mut grid, species_name, creatures, &pal);
-            (scale, pivot)
-        }
-    };
-
-    let mut builder = S64Builder::new();
-    let mut parts = Vec::new();
-    let leg_height = match species_name {
-        "wolf" => 3,
-        "boar" => 2,
-        "ice_bear" => 4,
-        _ => 0,
-    };
-    let worm = species_name == "sand_worm";
-    if leg_height > 0 || worm {
-        for index in 0_u8..4 {
-            let mut limb = vec![0; CHUNK_VOLUME];
-            let mut min = Vec3::splat(f32::INFINITY);
-            let mut max = Vec3::ZERO;
-            for (i, material) in grid.iter_mut().enumerate() {
-                if *material == 0 {
-                    continue;
-                }
-                let pos = LocalPos::from_index(i);
-                let x = f32::from(pos.x);
-                let z = f32::from(pos.z);
-                if worm {
-                    if !(1..=16).contains(&pos.z) || (pos.z - 1) / 4 != index {
-                        continue;
-                    }
-                } else if pos.y >= leg_height
-                    || u8::from(x >= pivot_xz[0]) + 2 * u8::from(z >= pivot_xz[1]) != index
-                {
-                    continue;
-                }
-                limb[i] = std::mem::take(material);
-                let pt = Vec3::new(x, f32::from(pos.y), z);
-                min = min.min(pt);
-                max = max.max(pt + 1.0);
-            }
-            let mut pivot = (min + max) * 0.5;
-            pivot.y = max.y;
-            // Opposite limbs move together during a trot.
-            let side = if index == 0 || index == 3 { 1.0 } else { -1.0 };
-            parts.push(BodyPart {
-                s64: builder
-                    .build_for_chunk_material(limb.as_slice().try_into().expect("chunk volume")),
-                pivot,
-                swing: if worm { 0.0 } else { 0.6 * side },
-                wave: if worm {
-                    f32::from(4 - index) * 0.8
-                } else {
-                    0.0
-                },
-            });
-        }
-    }
-    parts.insert(
-        0,
-        BodyPart {
-            s64: builder.build_for_chunk_material(&grid),
-            pivot: Vec3::ZERO,
-            swing: 0.0,
-            wave: 0.0,
-        },
-    );
-    SpeciesVoxelModel {
-        parts,
-        voxel_scale,
-        local_pivot_xz: pivot_xz,
-    }
-}
-
-/// Timber wolf facing `+Z` (`10 x 10 x 18` local voxels @ `0.10 m`).
-fn sculpt_wolf(grid: &mut [MaterialId; CHUNK_VOLUME], pal: &CreaturePalette) {
-    // Four slender legs + dark paws.
-    for (lx, lz) in [(2, 4), (7, 4), (2, 11), (7, 11)] {
-        fill_box(grid, [lx, 0, lz], [lx + 1, 0, lz + 1], pal.horn);
-        fill_box(grid, [lx, 1, lz], [lx + 1, 3, lz + 1], pal.gray);
-    }
-    // Streamlined wolf torso with pale underbelly and darker dorsal coat.
-    fill_box(grid, [2, 3, 4], [7, 4, 12], pal.cream);
-    fill_box(grid, [2, 5, 4], [7, 6, 13], pal.gray);
-    fill_box(grid, [3, 7, 5], [6, 7, 12], pal.russet);
-    // Neck & proud wolf head.
-    fill_box(grid, [3, 6, 12], [6, 8, 15], pal.gray);
-    fill_box(grid, [3, 6, 15], [6, 7, 17], pal.cream);
-    // Pointed ears.
-    fill_box(grid, [3, 9, 13], [3, 10, 14], pal.russet);
-    fill_box(grid, [6, 9, 13], [6, 10, 14], pal.russet);
-    // Eyes, dark nose, and white fangs.
-    fill_box(grid, [3, 8, 15], [3, 8, 15], pal.horn);
-    fill_box(grid, [6, 8, 15], [6, 8, 15], pal.horn);
-    fill_box(grid, [4, 7, 17], [5, 7, 17], pal.horn);
-    fill_box(grid, [4, 6, 17], [5, 6, 17], pal.bone);
-    // Bushy wolf tail angled out behind.
-    fill_box(grid, [4, 5, 2], [5, 6, 3], pal.gray);
-    fill_box(grid, [4, 4, 0], [5, 5, 1], pal.cream);
-}
-
-/// Wild forest boar facing `+Z` (`12 x 10 x 19` local voxels @ `0.10 m`).
-fn sculpt_boar(grid: &mut [MaterialId; CHUNK_VOLUME], pal: &CreaturePalette) {
-    // Four sturdy legs + dark hooves.
-    for (lx, lz) in [(2, 5), (8, 5), (2, 12), (8, 12)] {
-        fill_box(grid, [lx, 0, lz], [lx + 1, 0, lz + 1], pal.horn);
-        fill_box(grid, [lx, 1, lz], [lx + 1, 2, lz + 1], pal.russet);
-    }
-    // Wide barrel torso with bristled ridge along the spine.
-    fill_box(grid, [2, 3, 4], [9, 6, 14], pal.umber);
-    fill_box(grid, [3, 7, 5], [8, 7, 13], pal.russet);
-    fill_box(grid, [5, 8, 6], [6, 8, 13], pal.horn);
-    // Sloped head & flat foraging snout.
-    fill_box(grid, [3, 3, 14], [8, 6, 17], pal.umber);
-    fill_box(grid, [4, 3, 18], [7, 4, 18], pal.flesh);
-    // Eyes & twin upward-curving ivory tusks.
-    fill_box(grid, [3, 5, 16], [3, 5, 16], pal.horn);
-    fill_box(grid, [8, 5, 16], [8, 5, 16], pal.horn);
-    fill_box(grid, [3, 3, 17], [3, 5, 18], pal.bone);
-    fill_box(grid, [8, 3, 17], [8, 5, 18], pal.bone);
-    // Short curled tail.
-    fill_box(grid, [5, 5, 3], [6, 6, 3], pal.russet);
-    fill_box(grid, [5, 6, 2], [6, 6, 2], pal.umber);
-}
-
-/// Arctic polar bear facing `+Z` (`14 x 13 x 21` local voxels @ `0.11 m`).
-fn sculpt_ice_bear(grid: &mut [MaterialId; CHUNK_VOLUME], pal: &CreaturePalette) {
-    // Four thick legs with dark claws.
-    for (lx, lz) in [(2, 4), (9, 4), (2, 13), (9, 13)] {
-        fill_box(grid, [lx, 0, lz], [lx + 2, 0, lz + 2], pal.bone);
-        fill_box(grid, [lx, 1, lz], [lx + 2, 4, lz + 2], pal.white);
-    }
-    // Heavy polar bear torso & shoulders.
-    fill_box(grid, [2, 4, 4], [11, 9, 15], pal.white);
-    fill_box(grid, [3, 10, 6], [10, 10, 14], pal.white);
-    // Broad head, muzzle, rounded ears, eyes, and black nose.
-    fill_box(grid, [4, 6, 15], [9, 10, 19], pal.white);
-    fill_box(grid, [5, 6, 20], [8, 8, 21], pal.bone);
-    fill_box(grid, [4, 11, 16], [5, 11, 17], pal.white);
-    fill_box(grid, [8, 11, 16], [9, 11, 17], pal.white);
-    fill_box(grid, [4, 9, 19], [4, 9, 19], pal.horn);
-    fill_box(grid, [9, 9, 19], [9, 9, 19], pal.horn);
-    fill_box(grid, [6, 8, 21], [7, 8, 21], pal.horn);
-    // Stubby tail.
-    fill_box(grid, [6, 7, 2], [7, 8, 3], pal.white);
-}
-
-/// Segmented desert sand worm facing `+Z` (`10 x 10 x 22` local voxels @ `0.12 m`).
-fn sculpt_sand_worm(grid: &mut [MaterialId; CHUNK_VOLUME], pal: &CreaturePalette) {
-    for seg in 0..5u8 {
-        let z0 = seg * 4 + 1;
-        let mat = if seg.is_multiple_of(2) {
-            pal.chitin
-        } else {
-            pal.scales
-        };
-        let inset = u8::from(seg == 0);
-        fill_box(
-            grid,
-            [2 + inset, 1 + inset, z0],
-            [7 - inset, 6 - inset, z0 + 3],
-            mat,
-        );
-    }
-    // Armored maw ringed with white fangs.
-    fill_box(grid, [3, 2, 21], [6, 5, 22], pal.horn);
-    for (fx, fy) in [(2, 2), (7, 2), (2, 5), (7, 5), (4, 1), (5, 6)] {
-        fill_box(grid, [fx, fy, 21], [fx, fy, 22], pal.bone);
-    }
-}
-
-fn sculpt_from_body_plan(
-    grid: &mut [MaterialId; CHUNK_VOLUME],
-    species_name: &str,
-    creatures: &CreatureRegistry,
-    pal: &CreaturePalette,
-) -> (f32, [f32; 2]) {
-    if let Some(def) = creatures.iter().find(|c| c.name == species_name) {
-        for part in &def.body_plan.parts {
-            let mat = match part.name.as_str() {
-                "head" => pal.russet,
-                "legs" | "front_legs" => pal.horn,
-                "jaws" | "tusks" | "claws" | "maw" => pal.bone,
-                _ => pal.umber,
-            };
-            fill_box(grid, part.region.min, part.region.max, mat);
-        }
-        let cx = f32::from(def.body_plan.size[0]) * 0.5;
-        let cz = f32::from(def.body_plan.size[2]) * 0.5;
-        (0.10, [cx, cz])
-    } else {
-        sculpt_wolf(grid, pal);
-        (0.10, [5.0, 9.0])
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    use super::CreatureDynamicRenderer;
+    use super::*;
+    use cosmos_core::direction::Direction;
+
+    fn posture(model: &SpeciesVoxelModel, phase: f32) -> Posture {
+        Posture {
+            burrow: Burrow::default(),
+            gait: Gait::at_speed(1.0, 1.0, 1.0),
+            stride: model.stride,
+            phase,
+            motion: 1.0,
+            tuck: 0.0,
+            paddling: 0.0,
+            compression: 0.0,
+            breath: 1.0,
+            needs: CreatureNeeds::default(),
+            tail_swing: model.tail_swing,
+        }
+    }
 
     #[test]
-    fn all_registered_creatures_build_non_empty_multi_voxel_models() {
+    fn joint_and_pad_stay_connected_across_the_full_gait() {
         let mut renderer = CreatureDynamicRenderer::new();
-        for species in ["wolf", "boar", "ice_bear", "sand_worm"] {
-            let model = renderer.model_for_species(species);
-            assert!(
-                model.parts.len() == 5
-                    && model
-                        .parts
-                        .iter()
-                        .all(|part| part.s64.data.len() > 2 && part.pivot.is_finite()),
-                "species {species} must generate a non-empty multi-voxel S64 model"
-            );
-            let root = cosmos_render::DynamicBodyTransform::default().with_scale(model.voxel_scale);
-            for part in &model.parts[1..] {
-                assert_eq!(part.transform(root, 1.0, 0.0), root);
-                let moved = part.transform(root, 1.0, 1.0);
-                assert_ne!(moved, root);
-                if part.swing != 0.0 {
-                    let pivot = part.pivot * model.voxel_scale;
-                    let joint = glam::DVec3::from_array(moved.position_m).as_vec3()
-                        + glam::Quat::from_array(moved.rotation) * pivot;
-                    assert!(joint.distance(pivot) < 1e-5);
+        for name in ["wolf", "boar", "ice_bear", "sand_worm"] {
+            let model = renderer.model_for_species(name);
+            let root = DynamicBodyTransform::default().with_scale(model.voxel_scale);
+            let expected = if name == "sand_worm" { 5 } else { 11 };
+            let p = posture(model, 0.0);
+            assert_eq!(model.posed(root, &p).count(), expected);
+            for (geometry, pose) in model.posed(root, &p) {
+                assert!(geometry.data.len() > 2);
+                assert!(Quat::from_array(pose.rotation).is_normalized());
+            }
+            for speed in [0.0, 0.45, 0.7, 1.0, 1.5, 2.0] {
+                let mut min_support = 4;
+                let mut max_support = 0;
+                for i in 0_u8..128 {
+                    let mut p = posture(model, f32::from(i) / 128.0);
+                    p.gait = Gait::at_speed(speed, 1.0, 1.0);
+                    p.motion = if speed == 0.0 { 0.0 } else { 1.0 };
+                    let mut grounded = 0;
+                    for leg in &model.legs {
+                        let [upper, lower] = leg.pose(root, &p);
+                        let point = |body: DynamicBodyTransform, local: Vec3| {
+                            let q = Quat::from_array(body.rotation);
+                            assert!(q.is_normalized());
+                            DVec3::from_array(body.position_m)
+                                + (q * local * model.voxel_scale).as_dvec3()
+                        };
+                        assert!(point(upper, leg.knee).distance(point(lower, leg.knee)) < 1e-5);
+                        assert!((Quat::from_array(lower.rotation) * Vec3::Y).y > 0.0);
+                        let minimum = leg
+                            .sole
+                            .iter()
+                            .flat_map(|&(z, y)| {
+                                [z, z + 1.0]
+                                    .map(|edge| point(lower, Vec3::new(leg.paw.x, y, edge)).y)
+                            })
+                            .fold(f64::INFINITY, f64::min);
+                        assert!(minimum >= -1e-5, "{name} pierced ground by {} m", -minimum);
+                        grounded += usize::from(minimum.abs() < 1e-5);
+                    }
+                    min_support = min_support.min(grounded);
+                    max_support = max_support.max(grounded);
+                }
+                if !model.legs.is_empty() {
+                    if speed == 0.0 {
+                        assert_eq!(min_support, 4);
+                    } else if speed <= 1.0 {
+                        assert!(min_support >= 2);
+                        assert!(max_support >= if speed < 0.5 { 3 } else { 2 });
+                    } else if speed >= 2.0 {
+                        assert_eq!(min_support, 0, "running should include suspension");
+                        assert_eq!(max_support, 2);
+                    }
                 }
             }
-            assert!(model.voxel_scale > 0.05 && model.voxel_scale < 0.25);
+        }
+    }
+
+    #[test]
+    fn chitin_plates_stay_connected_during_entry_and_emergence() {
+        let mut renderer = CreatureDynamicRenderer::new();
+        let model = renderer.model_for_species("sand_worm");
+        let mut p = posture(model, 0.0);
+        p.motion = 0.0;
+        for cover in [Some([0.4, 0.2, 0.1]), None] {
+            for _ in 0..60 {
+                let _ = p.burrow.advance(cover, 1.0 / 60.0);
+                let mut previous = None;
+                for plate in &model.parts {
+                    let (rotation, translation) = ring(plate, &p);
+                    let centre = plate.pivot + translation;
+                    if let Some(last) = previous {
+                        // At most one model voxel of separation error at a hinge.
+                        assert!((centre.distance(last) - burrow::SPACING).abs() < 1.0);
+                    }
+                    if p.burrow.concealed() {
+                        assert!(centre.y + burrow::HEAD_RADIUS < 0.0);
+                    }
+                    assert!(rotation.is_normalized());
+                    previous = Some(centre);
+                }
+            }
+            assert_eq!(p.burrow.concealed(), cover.is_some());
+        }
+    }
+
+    #[test]
+    fn gait_follows_local_gravity_and_compresses_at_mid_stance() {
+        let earth = Gait::at_speed(1.0, 9.806_65, 0.5);
+        let moon = Gait::at_speed(1.0, 1.62, 0.5);
+        for gait in [earth, moon] {
+            assert!(gait.weight_transfer(0.0) > gait.weight_transfer(0.25));
+        }
+        assert!(moon.weight_transfer(0.0) > earth.weight_transfer(0.0));
+    }
+
+    #[test]
+    fn supporting_paw_remains_stationary_as_the_hips_advance() {
+        let mut renderer = CreatureDynamicRenderer::new();
+        for name in ["wolf", "boar", "ice_bear"] {
+            let model = renderer.model_for_species(name);
+            let leg = &model.legs[0];
+            let pad = |phase| {
+                let mut root = DynamicBodyTransform::default().with_scale(model.voxel_scale);
+                root.position_m[2] = f64::from(phase * model.stride * model.voxel_scale);
+                let [_, lower] = leg.pose(root, &posture(model, phase));
+                lower.position_m[2]
+                    + f64::from((Quat::from_array(lower.rotation) * leg.paw).z * model.voxel_scale)
+            };
+            for i in 1_u8..=32 {
+                assert!((pad(f32::from(i) / 64.0) - pad(0.0)).abs() < 1e-5);
+            }
+        }
+    }
+
+    #[test]
+    fn watchful_and_hungry_postures_move_the_head_independently() {
+        let mut renderer = CreatureDynamicRenderer::new();
+        for species in ["wolf", "boar", "ice_bear"] {
+            let model = renderer.model_for_species(species);
+            let mut p = posture(model, 0.0);
+            p.motion = 0.0;
+            p.needs.hunger = 1.0;
+            let root = DynamicBodyTransform::default().with_scale(model.voxel_scale);
+            let direction = |p: &Posture| {
+                Quat::from_array(model.parts[1].transform(root, p).rotation) * Vec3::Z
+            };
+            let low = direction(&p);
+            let paw = model.legs[0].pose(root, &p);
+            p.needs.fear = 1.0;
+            let high = direction(&p);
+            assert!(high.y > low.y + 0.4);
+            assert_eq!(model.legs[0].pose(root, &p), paw);
+            let torso = model.parts[0].transform(root, &p);
+            let tail = model.parts[2].transform(root, &p);
+            p.breath += 1.5;
+            assert_ne!(torso, model.parts[0].transform(root, &p));
+            assert_ne!(tail, model.parts[2].transform(root, &p));
+        }
+    }
+
+    #[test]
+    fn actor_identity_and_distance_drive_pose_across_frame_rates() {
+        let mut renderer = CreatureDynamicRenderer::new();
+        let model = renderer.model_for_species("wolf");
+        let snap = CreatureRenderSnapshot {
+            id: 17,
+            cover_albedo: None,
+            species_name: "wolf".into(),
+            facing: Direction::PosZ,
+            position: WorldPos {
+                x: 0,
+                y: 5000,
+                z: 0,
+            },
+            needs: CreatureNeeds::default(),
+        };
+        let initial = |snap: &CreatureRenderSnapshot| {
+            VisualCreatureState::new(snap, DVec3::ZERO, Quat::IDENTITY, model)
+        };
+        let mut other = snap.clone();
+        other.id += 1;
+        assert_ne!(initial(&snap).variation, initial(&other).variation);
+        let goal = |position| Goal {
+            position,
+            rotation: Quat::IDENTITY,
+            normal: DVec3::Y,
+        };
+        let frame = |dt| Frame {
+            dt,
+            gravity_m_s2: 9.806_65,
+            water_m: 0.0,
+            solid: |_: [i64; 3]| false,
+        };
+        let walk = |hz: u16| {
+            let mut state = initial(&snap);
+            for _ in 0..hz {
+                let _ = state.advance(&snap, goal(DVec3::Z), model, &frame(1.0 / f32::from(hz)));
+            }
+            state
+        };
+        let slow = walk(30);
+        let mut fast = walk(120);
+        assert_eq!(slow.variation, fast.variation);
+        assert!((slow.walk_phase - fast.walk_phase).abs() < 1e-5);
+        assert!(slow.pos_m.distance(fast.pos_m) < 1e-6);
+        assert!(slow.motion < 0.02 && fast.motion < 0.02);
+        let breath = fast.breath;
+        let _ = fast.advance(&snap, goal(DVec3::Z), model, &frame(0.0));
+        assert_eq!(fast.breath.to_bits(), breath.to_bits());
+        let destination = DVec3::X * 50.0;
+        let (_, stopped) = fast.advance(&snap, goal(destination), model, &frame(1.0 / 60.0));
+        assert_eq!(fast.pos_m, destination);
+        assert_eq!(fast.lead_m, destination);
+        assert_eq!(stopped.motion.to_bits(), 0_f32.to_bits());
+        let _ = fast.advance(&snap, goal(destination), model, &frame(1.0 / 60.0));
+        assert_eq!(fast.pos_m, destination);
+        for dir in Direction::all() {
+            let vector = |d: Direction| {
+                let (x, y, z) = d.offset();
+                glam::IVec3::new(x, y, z).as_vec3()
+            };
+            let up = vector(dir);
+            let q = surface_rotation(up, vector(dir.surface_direction(Direction::PosZ)));
+            assert!((q * Vec3::Y).distance(up) < 1e-5);
         }
     }
 }

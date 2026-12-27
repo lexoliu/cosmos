@@ -1,6 +1,7 @@
 //! Compute-only render graph, zero-allocation DRS texture pool, STBN sampling,
 //! temporal-spatial denoising, `ComputeTAAU`, and headless frame readback.
 
+mod bindings;
 #[cfg(all(target_os = "macos", feature = "metalfx"))]
 #[allow(unsafe_code)]
 mod metalfx;
@@ -8,7 +9,8 @@ mod metalfx;
 use std::borrow::Cow;
 
 use bytemuck::{Pod, Zeroable, cast_slice};
-use cosmos_core::coord::{CHUNK_VOLUME, ChunkCoord};
+use cosmos_core::coord::{CHUNK_VOLUME, ChunkCoord, WorldPos};
+use cosmos_core::direction::Direction;
 use cosmos_core::voxel::MaterialId;
 use wgpu::util::DeviceExt as _;
 
@@ -27,7 +29,9 @@ use crate::material_gpu::MaterialGpu;
 use crate::particles::{ParticleEmitterRequest, ParticleSystem};
 use crate::platform::UpscalerBackend;
 use crate::probe::{InteractionProbe, ProbeReadback};
-use crate::reference::{LinearHdrImage, ReferenceCamera, ReferenceConfig, ReferenceRenderer};
+use crate::reference::{
+    LinearHdrImage, ReferenceCamera, ReferenceConfig, ReferenceRenderer, ReferenceScreenshot,
+};
 use crate::restir::{
     DEFAULT_DI_INITIAL_CANDIDATES, DEFAULT_DI_MAX_TEMPORAL_M, DEFAULT_GI_MAX_TEMPORAL_M,
     DiReservoirGpu, GiReservoirGpu, GpuLightTable, RestirParams,
@@ -73,7 +77,7 @@ pub(crate) struct Params {
     frame_index: u32,
     exposure: f32,
     shadow_taps: u32,
-    denoise_passes: u32,
+    water_pair_fraction: f32,
     motion_stride_words: u32,
     camera_x: i32,
     camera_y: i32,
@@ -85,9 +89,9 @@ pub(crate) struct Params {
     camera_frac_y: f32,
     camera_frac_z: f32,
     reflection_bounces: u32,
-    camera_yaw: f32,
-    camera_pitch: f32,
+    camera_right: [f32; 3],
     camera_fov_degrees: f32,
+    camera_forward: [f32; 3],
     delta_time_s: f32,
     sun_dir_x: f32,
     sun_dir_y: f32,
@@ -105,9 +109,9 @@ pub(crate) struct Params {
     prev_camera_frac_y: f32,
     prev_camera_frac_z: f32,
     prev_height: u32,
-    prev_camera_yaw: f32,
-    prev_camera_pitch: f32,
+    prev_camera_right: [f32; 3],
     prev_camera_fov_degrees: f32,
+    prev_camera_forward: [f32; 3],
     cloud_steps: u32,
     water_material_id: u32,
     wind_x: f32,
@@ -116,18 +120,31 @@ pub(crate) struct Params {
     target_voxel_x: i32,
     target_voxel_y: i32,
     target_voxel_z: i32,
-    target_voxel_active: u32,
-    pub(crate) local_up: [f32; 3],
+    scene_flags: u32,
+    local_up: [f32; 3],
     wind_y: f32,
+    camera_voxel_from_center: [f32; 3],
+    radial_frame: u32,
+    solar: [f32; 3],
+    first_liquid_layer: u32,
+    sky_filter: [f32; 3],
+    surface_gravity_m_s2: f32,
 }
 
 impl Params {
-    pub(crate) const fn for_reference(
+    // Shared with common/types.wgsl.
+    const SELECTION: u32 = 1;
+    const DYNAMIC_BODIES: u32 = 2;
+    const SUBMERGED: u32 = 4;
+
+    pub(crate) fn for_reference(
         width: u32,
         height: u32,
         camera: &ReferenceCamera,
         exposure: f32,
     ) -> Self {
+        let (right, forward) =
+            crate::reference::camera_axes(camera.frame, camera.yaw_radians, camera.pitch_radians);
         Self {
             width,
             height,
@@ -135,7 +152,7 @@ impl Params {
             frame_index: 0,
             exposure,
             shadow_taps: 1,
-            denoise_passes: 0,
+            water_pair_fraction: 0.0,
             motion_stride_words: 0,
             camera_x: camera.origin[0],
             camera_y: camera.origin[1],
@@ -145,8 +162,8 @@ impl Params {
             camera_frac_y: camera.offset[1],
             camera_frac_z: camera.offset[2],
             reflection_bounces: QualityTier::HIGH.reflection_bounces,
-            camera_yaw: camera.yaw_radians,
-            camera_pitch: camera.pitch_radians,
+            camera_right: right,
+            camera_forward: forward,
             camera_fov_degrees: camera.fov_degrees,
             delta_time_s: DEFAULT_DELTA_TIME_S,
             sun_dir_x: camera.sun_direction[0],
@@ -165,8 +182,8 @@ impl Params {
             prev_camera_frac_y: camera.offset[1],
             prev_camera_frac_z: camera.offset[2],
             prev_height: height,
-            prev_camera_yaw: camera.yaw_radians,
-            prev_camera_pitch: camera.pitch_radians,
+            prev_camera_right: right,
+            prev_camera_forward: forward,
             prev_camera_fov_degrees: camera.fov_degrees,
             cloud_steps: QualityTier::HIGH.cloud_steps,
             water_material_id: DEFAULT_WATER_MATERIAL_ID,
@@ -177,9 +194,18 @@ impl Params {
             target_voxel_y: 0,
             target_voxel_z: 0,
             // Bit 0 = selection outline (off in reference), bit 1 = allow dynamic bodies.
-            target_voxel_active: 2,
+            scene_flags: Self::DYNAMIC_BODIES,
             local_up: [0.0, 1.0, 0.0],
             wind_y: 0.0,
+            camera_voxel_from_center: [0.0; 3],
+            radial_frame: 0,
+            solar: crate::restir::SUN_RADIANCE
+                .map(|v| v * crate::restir::sun_strength_for_dir(camera.sun_direction)),
+            // Standalone reference scenes accept an external palette.
+            // Only index zero is known to be empty without reading it.
+            first_liquid_layer: 1,
+            sky_filter: [1.0; 3],
+            surface_gravity_m_s2: PlanetAtmosphereConfig::earth_like().surface_gravity_m_s2,
         }
     }
 }
@@ -227,14 +253,15 @@ struct BloomMipParams {
 }
 
 #[repr(C)]
-#[derive(Debug, Clone, Copy, Pod, Zeroable)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Pod, Zeroable)]
 struct UpscaleParams {
     render_width: u32,
     render_height: u32,
     output_width: u32,
     output_height: u32,
     output_bytes_per_row: u32,
-    _padding: [u32; 3],
+    map_to_sdr: u32,
+    _padding: [u32; 2],
 }
 
 /// Tightly packed 8-bit sRGB RGB frame read back from an 8-bit presenter.
@@ -304,6 +331,20 @@ impl FormatKind {
             Self::Rgba16Float => wgpu::TextureFormat::Rgba16Float,
         }
     }
+}
+
+#[derive(Default)]
+struct FrameDiagnostics<'a> {
+    profiler: Option<&'a mut PassTimestampRecorder>,
+    lighting: Option<LightingReadback<'a>>,
+}
+
+// The GPU copy has to precede the water and atmosphere passes, which
+// reuse the opaque attachment. Cloning a wgpu handle retains the texture.
+struct LightingReadback<'a> {
+    source: wgpu::Texture,
+    target: wgpu::TexelCopyBufferInfo<'a>,
+    extent: wgpu::Extent3d,
 }
 
 /// Per-pass GPU timestamp recorder used only by [`ComputePresenter::profile_pass_timings`].
@@ -432,6 +473,10 @@ impl ActiveSubExtents {
 /// inside these textures without destroying or reallocating any GPU texture.
 #[derive(Debug)]
 struct GraphTextures {
+    // A new pool must touch the lighting resources before the first
+    // transition to air, even when the saved camera starts underwater.
+    lighting_pending: bool,
+    bindings: bindings::GraphBindings,
     allocated_width: u32,
     allocated_height: u32,
     /// Ping-pong current/previous `position_depth` (`rgba32float`).
@@ -460,9 +505,9 @@ struct GraphTextures {
     di_reservoirs_temp: wgpu::Buffer,
     gi_reservoirs: [wgpu::Buffer; 2],
     gi_reservoirs_temp: wgpu::Buffer,
-    hdr_a_view: wgpu::TextureView,
-    hdr_b_view: wgpu::TextureView,
-    hdr_c_view: wgpu::TextureView,
+    hdr_scratch_view: wgpu::TextureView,
+    hdr_scene_view: wgpu::TextureView,
+    underwater_light: wgpu::Buffer,
     bloom_down_views: [wgpu::TextureView; MAX_BLOOM_MIPS],
     bloom_up_views: [wgpu::TextureView; MAX_BLOOM_MIPS - 1],
     gi_view: wgpu::TextureView,
@@ -489,9 +534,8 @@ struct GraphTextures {
     _half_nd: [wgpu::Texture; 2],
     _surface_cache: wgpu::Texture,
     _shadow_mask: wgpu::Texture,
-    hdr_a: wgpu::Texture,
-    hdr_b: wgpu::Texture,
-    hdr_c: wgpu::Texture,
+    hdr_scratch: wgpu::Texture,
+    hdr_scene: wgpu::Texture,
     _bloom_down: [wgpu::Texture; MAX_BLOOM_MIPS],
     bloom_up: [wgpu::Texture; MAX_BLOOM_MIPS - 1],
     gi: wgpu::Texture,
@@ -634,20 +678,14 @@ impl GraphTextures {
             make_res_buf("graph di reservoirs b", di_res_bytes),
         ];
         let di_reservoirs_temp = make_res_buf("graph di reservoirs temp", di_res_bytes);
-        let (hdr_a, hdr_a_view) = make(
-            "graph hdr_a",
+        let (hdr_scratch, hdr_scratch_view) = make(
+            "graph hdr_scratch",
             wgpu::TextureFormat::Rgba16Float,
             width,
             height,
         );
-        let (hdr_b, hdr_b_view) = make(
-            "graph hdr_b",
-            wgpu::TextureFormat::Rgba16Float,
-            width,
-            height,
-        );
-        let (hdr_c, hdr_c_view) = make(
-            "graph hdr_c",
+        let (hdr_scene, hdr_scene_view) = make(
+            "graph hdr_scene",
             wgpu::TextureFormat::Rgba16Float,
             width,
             height,
@@ -785,6 +823,8 @@ impl GraphTextures {
             (mip0_h / 2).max(1),
         );
         Self {
+            bindings: bindings::GraphBindings::default(),
+            lighting_pending: true,
             allocated_width: width,
             allocated_height: height,
             pos_depth_views: [pd_a_view, pd_b_view],
@@ -805,9 +845,15 @@ impl GraphTextures {
             di_reservoirs_temp,
             gi_reservoirs,
             gi_reservoirs_temp,
-            hdr_a_view,
-            hdr_b_view,
-            hdr_c_view,
+            hdr_scratch_view,
+            hdr_scene_view,
+            underwater_light: device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("light reaching the submerged eye"),
+                // WaterLightAccess contains two 16-byte aligned RGB vectors.
+                size: size_of::<[[f32; 4]; 2]>() as u64,
+                usage: wgpu::BufferUsages::STORAGE,
+                mapped_at_creation: false,
+            }),
             bloom_down_views,
             bloom_up_views,
             gi_view,
@@ -825,9 +871,8 @@ impl GraphTextures {
             _half_nd: [half_nd_a, half_nd_b],
             _surface_cache: surface_cache,
             _shadow_mask: shadow_mask,
-            hdr_a,
-            hdr_b,
-            hdr_c,
+            hdr_scratch,
+            hdr_scene,
             _bloom_down: bloom_down,
             bloom_up,
             gi,
@@ -844,7 +889,7 @@ impl GraphTextures {
 
 #[derive(Debug)]
 struct GraphPipelines {
-    raymarch: wgpu::ComputePipeline,
+    raymarch: [wgpu::ComputePipeline; 2],
     raymarch_layout: wgpu::BindGroupLayout,
     shadow: wgpu::ComputePipeline,
     shadow_1tap: wgpu::ComputePipeline,
@@ -852,6 +897,7 @@ struct GraphPipelines {
     restir_di_temporal: wgpu::ComputePipeline,
     restir_di_temporal_layout: wgpu::BindGroupLayout,
     restir_di_spatial: wgpu::ComputePipeline,
+    submerged_material: wgpu::ComputePipeline,
     restir_di_spatial_layout: wgpu::BindGroupLayout,
     shade: wgpu::ComputePipeline,
     shade_layout: wgpu::BindGroupLayout,
@@ -868,13 +914,17 @@ struct GraphPipelines {
     reflect_layout: wgpu::BindGroupLayout,
     sss: wgpu::ComputePipeline,
     sss_layout: wgpu::BindGroupLayout,
-    water: wgpu::ComputePipeline,
+    water: [wgpu::ComputePipeline; 2],
+    water_shader: wgpu::ShaderModule,
+    crystal: Option<wgpu::ComputePipeline>,
+    underwater_light: wgpu::ComputePipeline,
     water_layout: wgpu::BindGroupLayout,
     volumetric: wgpu::ComputePipeline,
     volumetric_layout: wgpu::BindGroupLayout,
     atmosphere: wgpu::ComputePipeline,
     atmosphere_layout: wgpu::BindGroupLayout,
     clouds: wgpu::ComputePipeline,
+    cloud_light: wgpu::ComputePipeline,
     clouds_layout: wgpu::BindGroupLayout,
     bloom_extract: wgpu::ComputePipeline,
     bloom_extract_layout: wgpu::BindGroupLayout,
@@ -941,7 +991,8 @@ impl GraphPipelines {
                 storage_buffer_entry(18, true),
             ],
         });
-        let raymarch = make_pipeline(device, "graph raymarch", &raymarch_layout, &raymarch_shader);
+        let raymarch =
+            make_medium_pipelines(device, "graph raymarch", &raymarch_layout, &raymarch_shader);
 
         let shadow_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("graph shadow bgl"),
@@ -951,6 +1002,9 @@ impl GraphPipelines {
                 texture_entry(2, wgpu::TextureSampleType::Float { filterable: false }),
                 storage_texture_entry(3, wgpu::TextureFormat::Rgba16Float),
                 texture_entry(4, wgpu::TextureSampleType::Uint),
+                uniform_buffer_entry(6),
+                sampler_entry(8),
+                texture_entry(21, wgpu::TextureSampleType::Float { filterable: true }),
                 texture_3d_entry(14),
                 storage_buffer_entry(15, true),
                 storage_buffer_entry(16, true),
@@ -1034,6 +1088,14 @@ impl GraphPipelines {
             "main_spatial",
         );
 
+        let submerged_material = make_pipeline_entry(
+            device,
+            "graph submerged material",
+            &restir_di_spatial_layout,
+            &restir_di_shader,
+            "submerged_material",
+        );
+
         let denoise_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("graph denoise bgl"),
             entries: &[
@@ -1107,6 +1169,9 @@ impl GraphPipelines {
                     texture_entry(12, wgpu::TextureSampleType::Float { filterable: false }),
                     storage_buffer_entry(13, true),
                     texture_3d_entry(14),
+                    uniform_buffer_entry(19),
+                    sampler_entry(20),
+                    texture_entry(21, wgpu::TextureSampleType::Float { filterable: true }),
                     storage_buffer_entry(15, true),
                     storage_buffer_entry(16, true),
                     storage_buffer_entry(17, true),
@@ -1152,6 +1217,9 @@ impl GraphPipelines {
                 texture_entry(12, wgpu::TextureSampleType::Float { filterable: false }),
                 storage_buffer_entry(13, true),
                 texture_3d_entry(14),
+                uniform_buffer_entry(19),
+                sampler_entry(20),
+                texture_entry(21, wgpu::TextureSampleType::Float { filterable: true }),
                 storage_buffer_entry(15, true),
                 storage_buffer_entry(16, true),
                 storage_buffer_entry(17, true),
@@ -1175,6 +1243,9 @@ impl GraphPipelines {
                 texture_entry(3, wgpu::TextureSampleType::Uint),
                 storage_texture_entry(4, wgpu::TextureFormat::Rgba16Float),
                 texture_entry(5, wgpu::TextureSampleType::Uint),
+                uniform_buffer_entry(6),
+                sampler_entry(8),
+                texture_entry(21, wgpu::TextureSampleType::Float { filterable: true }),
                 texture_3d_entry(14),
                 storage_buffer_entry(15, true),
                 storage_buffer_entry(16, true),
@@ -1195,6 +1266,9 @@ impl GraphPipelines {
                 texture_entry(3, wgpu::TextureSampleType::Uint),
                 storage_texture_entry(4, wgpu::TextureFormat::Rgba16Float),
                 texture_entry(5, wgpu::TextureSampleType::Float { filterable: false }),
+                uniform_buffer_entry(19),
+                sampler_entry(20),
+                texture_entry(21, wgpu::TextureSampleType::Float { filterable: true }),
                 storage_buffer_entry(15, true),
                 storage_buffer_entry(16, true),
                 storage_buffer_entry(17, true),
@@ -1215,13 +1289,23 @@ impl GraphPipelines {
                 uniform_buffer_entry(6),
                 texture_entry(7, wgpu::TextureSampleType::Float { filterable: true }),
                 sampler_entry(8),
+                texture_entry(9, wgpu::TextureSampleType::Uint),
+                storage_buffer_entry(10, false),
+                texture_entry(21, wgpu::TextureSampleType::Float { filterable: true }),
                 storage_buffer_entry(15, true),
                 storage_buffer_entry(16, true),
                 storage_buffer_entry(17, true),
                 storage_buffer_entry(18, true),
             ],
         });
-        let water = make_pipeline(device, "graph water", &water_layout, &water_shader);
+        let water = make_medium_pipelines(device, "graph water", &water_layout, &water_shader);
+        let underwater_light = make_pipeline_entry(
+            device,
+            "graph underwater light",
+            &water_layout,
+            &water_shader,
+            "underwater_light",
+        );
         let volumetric_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("graph volumetric bgl"),
             entries: &[
@@ -1232,6 +1316,7 @@ impl GraphPipelines {
                 uniform_buffer_entry(4),
                 texture_entry(5, wgpu::TextureSampleType::Float { filterable: true }),
                 sampler_entry(6),
+                texture_entry(21, wgpu::TextureSampleType::Float { filterable: true }),
                 texture_3d_entry(14),
                 storage_buffer_entry(15, true),
                 storage_buffer_entry(16, true),
@@ -1260,6 +1345,11 @@ impl GraphPipelines {
                 texture_3d_filterable_entry(8),
                 texture_cube_entry(9),
                 sampler_entry(10),
+                texture_cube_entry(11),
+                texture_3d_filterable_entry(12),
+                storage_buffer_entry(15, true),
+                texture_entry(19, wgpu::TextureSampleType::Uint),
+                texture_entry(21, wgpu::TextureSampleType::Float { filterable: true }),
             ],
         });
         let atmosphere = make_pipeline(
@@ -1283,10 +1373,18 @@ impl GraphPipelines {
                 texture_3d_filterable_entry(8),
                 sampler_entry(9),
                 sampler_entry(10),
+                texture_entry(11, wgpu::TextureSampleType::Float { filterable: true }),
                 texture_3d_entry(14),
             ],
         });
         let clouds = make_pipeline(device, "graph clouds", &clouds_layout, &clouds_shader);
+        let cloud_light = make_pipeline_entry(
+            device,
+            "graph cloud light",
+            &clouds_layout,
+            &clouds_shader,
+            "cloud_light",
+        );
 
         let bloom_extract_layout =
             device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -1344,8 +1442,9 @@ impl GraphPipelines {
                 label: Some("graph exposure histogram bgl"),
                 entries: &[
                     uniform_buffer_entry(0),
-                    texture_entry(1, wgpu::TextureSampleType::Float { filterable: false }),
+                    texture_entry(1, wgpu::TextureSampleType::Float { filterable: true }),
                     storage_buffer_entry(3, false),
+                    sampler_entry(4),
                 ],
             });
         let exposure_histogram = make_pipeline_entry(
@@ -1396,6 +1495,7 @@ impl GraphPipelines {
             restir_di_temporal,
             restir_di_temporal_layout,
             restir_di_spatial,
+            submerged_material,
             restir_di_spatial_layout,
             shade,
             shade_layout,
@@ -1413,12 +1513,16 @@ impl GraphPipelines {
             sss,
             sss_layout,
             water,
+            water_shader,
+            crystal: None,
+            underwater_light,
             water_layout,
             volumetric,
             volumetric_layout,
             atmosphere,
             atmosphere_layout,
             clouds,
+            cloud_light,
             clouds_layout,
             bloom_extract,
             bloom_extract_layout,
@@ -1453,12 +1557,44 @@ fn make_pipeline(
     make_pipeline_entry(device, label, bg_layout, shader, "main")
 }
 
+// Each view is wholly in air or water. Specialize before GPU code
+// generation so the other medium's ray traversal cannot raise the
+// register requirement of every invocation.
+fn make_medium_pipelines(
+    device: &wgpu::Device,
+    label: &str,
+    bg_layout: &wgpu::BindGroupLayout,
+    shader: &wgpu::ShaderModule,
+) -> [wgpu::ComputePipeline; 2] {
+    [0.0, 1.0].map(|submerged| {
+        make_pipeline_with_constants(
+            device,
+            label,
+            bg_layout,
+            shader,
+            "main",
+            &[("SUBMERGED", submerged)],
+        )
+    })
+}
+
 fn make_pipeline_entry(
     device: &wgpu::Device,
     label: &str,
     bg_layout: &wgpu::BindGroupLayout,
     shader: &wgpu::ShaderModule,
     entry_point: &str,
+) -> wgpu::ComputePipeline {
+    make_pipeline_with_constants(device, label, bg_layout, shader, entry_point, &[])
+}
+
+fn make_pipeline_with_constants(
+    device: &wgpu::Device,
+    label: &str,
+    bg_layout: &wgpu::BindGroupLayout,
+    shader: &wgpu::ShaderModule,
+    entry_point: &str,
+    constants: &[(&str, f64)],
 ) -> wgpu::ComputePipeline {
     let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
         label: Some(label),
@@ -1470,7 +1606,10 @@ fn make_pipeline_entry(
         layout: Some(&layout),
         module: shader,
         entry_point: Some(entry_point),
-        compilation_options: wgpu::PipelineCompilationOptions::default(),
+        compilation_options: wgpu::PipelineCompilationOptions {
+            constants,
+            ..Default::default()
+        },
         cache: None,
     })
 }
@@ -1517,7 +1656,7 @@ const fn storage_texture_entry(
     }
 }
 
-const fn texture_entry(
+pub(crate) const fn texture_entry(
     binding: u32,
     sample_type: wgpu::TextureSampleType,
 ) -> wgpu::BindGroupLayoutEntry {
@@ -1546,7 +1685,7 @@ const fn texture_3d_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
     }
 }
 
-const fn texture_3d_filterable_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
+pub(crate) const fn texture_3d_filterable_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
     wgpu::BindGroupLayoutEntry {
         binding,
         visibility: wgpu::ShaderStages::COMPUTE,
@@ -1559,7 +1698,7 @@ const fn texture_3d_filterable_entry(binding: u32) -> wgpu::BindGroupLayoutEntry
     }
 }
 
-const fn texture_cube_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
+pub(crate) const fn texture_cube_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
     wgpu::BindGroupLayoutEntry {
         binding,
         visibility: wgpu::ShaderStages::COMPUTE,
@@ -1598,6 +1737,7 @@ pub struct ComputePresenter {
     denoise_strides: Vec<wgpu::Buffer>,
     /// Pre-allocated `ReSTIR` DI pass uniforms `[mode_0_temporal, mode_1_spatial]`.
     restir_di_params: [wgpu::Buffer; 2],
+    last_restir_params: Option<[RestirParams; 2]>,
     /// Pre-allocated `ReSTIR` GI pass uniforms `[mode_0_temporal, mode_1_spatial]`.
     restir_gi_params: [wgpu::Buffer; 2],
     /// Pre-allocated bloom mip sub-viewport parameter uniforms:
@@ -1625,6 +1765,7 @@ pub struct ComputePresenter {
     cached_legacy_scene_words: Option<Vec<u32>>,
     light_table: GpuLightTable,
     cached_palette: Vec<MaterialGpu>,
+    first_liquid_layer: u32,
     planet_impostors: wgpu::Buffer,
     body_motions: wgpu::Buffer,
     material_palette: wgpu::Buffer,
@@ -1649,16 +1790,18 @@ pub struct ComputePresenter {
     frame_index: u32,
     camera_origin: [i32; 3],
     camera_offset: [f32; 3],
+    camera_frame: [f32; 4],
     camera_angles: [f32; 2],
     camera_fov_degrees: f32,
     prev_camera_origin: [i32; 3],
     prev_camera_offset: [f32; 3],
-    prev_camera_angles: [f32; 2],
+    prev_camera_axes: ([f32; 3], [f32; 3]),
     prev_camera_fov_degrees: f32,
     prev_jitter: [f32; 2],
     history_index: usize,
     history_valid: bool,
     temporal_upscaling_enabled: bool,
+    hdr_output: bool,
     sharpen_strength: f32,
     sampling_budget_scale: f32,
     pending_history_reset: bool,
@@ -1668,10 +1811,12 @@ pub struct ComputePresenter {
     delta_time_s: f32,
     time_s: f32,
     water_material_id: u32,
+    submerged: bool,
     target_voxel: Option<[i32; 3]>,
     atmosphere_configured_explicitly: bool,
-    last_final_hdr_is_b: bool,
+    last_frame_has_particles: bool,
     last_bloom_extents: Option<(u32, u32)>,
+    last_upscale_params: Option<UpscaleParams>,
 }
 
 const fn align_to(value: u32, alignment: u32) -> u32 {
@@ -1991,7 +2136,7 @@ impl ComputePresenter {
         let default_offset = [0.5, 1.62, 0.5];
         let default_angles = [0.0, 0.0];
 
-        let presenter = Self {
+        Self {
             format_kind,
             overlay_pipeline,
             overlay_bind_group_layout,
@@ -1999,6 +2144,7 @@ impl ComputePresenter {
             denoise_temporal_params,
             denoise_strides,
             restir_di_params: di_params_buffers,
+            last_restir_params: None,
             restir_gi_params: gi_params_buffers,
             bloom_down_params,
             bloom_up_params,
@@ -2043,16 +2189,18 @@ impl ComputePresenter {
             frame_index: 0,
             camera_origin: default_origin,
             camera_offset: default_offset,
+            camera_frame: [0.0, 0.0, 0.0, 1.0],
             camera_angles: default_angles,
             camera_fov_degrees: DEFAULT_CAMERA_FOV_DEGREES,
             prev_camera_origin: default_origin,
             prev_camera_offset: default_offset,
-            prev_camera_angles: default_angles,
+            prev_camera_axes: ([1.0, 0.0, 0.0], [0.0, 0.0, -1.0]),
             prev_camera_fov_degrees: DEFAULT_CAMERA_FOV_DEGREES,
             prev_jitter: [0.0, 0.0],
             history_index: 0,
             history_valid: false,
             temporal_upscaling_enabled: true,
+            hdr_output: true,
             sharpen_strength: sharpen_for_scale(render_scale),
             sampling_budget_scale: 1.0,
             pending_history_reset: false,
@@ -2061,15 +2209,15 @@ impl ComputePresenter {
             exposure: 1.0,
             delta_time_s: DEFAULT_DELTA_TIME_S,
             time_s: 0.0,
+            first_liquid_layer: u32::MAX,
             water_material_id: DEFAULT_WATER_MATERIAL_ID,
+            submerged: false,
             target_voxel: None,
             atmosphere_configured_explicitly: false,
-            last_final_hdr_is_b: false,
+            last_frame_has_particles: false,
             last_bloom_extents: None,
-        };
-        presenter.write_overlay_params(None);
-        presenter.write_upscale_params(None, false);
-        presenter
+            last_upscale_params: None,
+        }
     }
 
     fn should_use_taau(&self, preset: u32) -> bool {
@@ -2120,11 +2268,14 @@ impl ComputePresenter {
         clippy::cast_precision_loss,
         reason = "subtract integer planet coordinates before converting camera-relative metres"
     )]
-    pub(crate) fn local_up(&self) -> [f32; 3] {
+    fn camera_voxel_from_center(&self) -> [f32; 3] {
         let center = self.atmosphere.config().planet_center_m;
-        let relative: [f32; 3] = std::array::from_fn(|i| {
-            (i64::from(self.camera_origin[i]) - center[i]) as f32 + self.camera_offset[i]
-        });
+        std::array::from_fn(|i| (i64::from(self.camera_origin[i]) - center[i]) as f32)
+    }
+
+    fn local_up(&self) -> [f32; 3] {
+        let voxel = self.camera_voxel_from_center();
+        let relative: [f32; 3] = std::array::from_fn(|i| voxel[i] + self.camera_offset[i]);
         let distance = relative[0].hypot(relative[1]).hypot(relative[2]);
         if !self.atmosphere_configured_explicitly || distance == 0.0 {
             return [0.0, 1.0, 0.0];
@@ -2132,46 +2283,64 @@ impl ComputePresenter {
         relative.map(|v| v / distance)
     }
 
+    /// Keep path tracing and interactive transport at the same instant, including
+    /// moving cutouts in primary, shadow and indirect rays.
+    pub(crate) fn scene_params(&self, width: u32, height: u32, exposure: f32) -> Params {
+        let atmosphere = self.atmosphere.config();
+        let [wind_x, wind_y, wind_z] = if atmosphere.has_atmosphere {
+            atmosphere.wind_velocity_m_s
+        } else {
+            [0.0; 3]
+        };
+        // The leaf displacement field is calibrated for a 6 m/s breeze.
+        let speed = wind_x.hypot(wind_y).hypot(wind_z);
+        let local_up = self.local_up();
+        let dir = crate::restir::normalize_dir(self.sun_dir);
+        let elevation = dir[0].mul_add(
+            local_up[0],
+            dir[1].mul_add(local_up[1], dir[2] * local_up[2]),
+        );
+        let air = atmosphere.to_gpu(self.camera_origin, self.camera_offset);
+        Params {
+            solar: air.sunlight(elevation),
+            sky_filter: air.sky_filter(),
+            surface_gravity_m_s2: atmosphere.surface_gravity_m_s2,
+            time_s: self.time_s,
+            water_material_id: self.water_material_id,
+            first_liquid_layer: self.first_liquid_layer,
+            wind_x,
+            wind_y,
+            wind_z,
+            wind_strength: (speed / 6.0).min(2.0),
+            local_up,
+            camera_voxel_from_center: self.camera_voxel_from_center(),
+            radial_frame: u32::from(self.atmosphere_configured_explicitly),
+            ..Params::for_reference(width, height, &self.reference_camera(), exposure)
+        }
+    }
+
+    const fn water_pair_fraction(&self) -> f32 {
+        if self.quality.reflection_bounces > 1 {
+            self.sampling_budget_scale.mul_add(2.0, -1.0)
+        } else {
+            0.0
+        }
+    }
+
     fn build_params(&self) -> Params {
         let jitter = self.current_jitter(self.preset);
-        let atmo_cfg = self.atmosphere.config();
-        let (wind_x, wind_z, wind_strength) = if atmo_cfg.has_atmosphere {
-            let wx = atmo_cfg.wind_velocity_m_s[0];
-            let wz = atmo_cfg.wind_velocity_m_s[2];
-            let speed = wx.hypot(wz).hypot(atmo_cfg.wind_velocity_m_s[1]);
-            if speed > 1e-4 {
-                (wx, wz, (speed / 6.0).clamp(0.25, 2.0))
-            } else {
-                (0.0, 0.0, 0.0)
-            }
-        } else {
-            (0.0, 0.0, 0.0)
-        };
         Params {
-            width: self.render_width,
-            height: self.render_height,
             preset: self.preset,
             frame_index: self.frame_index,
-            exposure: self.exposure,
             shadow_taps: self.effective_shadow_taps(),
-            denoise_passes: self.effective_denoise_passes(),
+            // One ray pair per quad is always retained. Spread the remainder
+            // across tiles so recovering a little headroom cannot double the
+            // cost of all surface and submerged transport at once.
+            water_pair_fraction: self.water_pair_fraction(),
             motion_stride_words: self.graph_textures.motion_bytes_per_row / 4,
-            camera_x: self.camera_origin[0],
-            camera_y: self.camera_origin[1],
-            camera_z: self.camera_origin[2],
             history_valid: u32::from(self.history_valid && !self.pending_history_reset),
-            camera_frac_x: self.camera_offset[0],
-            camera_frac_y: self.camera_offset[1],
-            camera_frac_z: self.camera_offset[2],
             reflection_bounces: self.quality.reflection_bounces.max(1),
-            camera_yaw: self.camera_angles[0],
-            camera_pitch: self.camera_angles[1],
-            camera_fov_degrees: self.camera_fov_degrees,
             delta_time_s: self.delta_time_s,
-            sun_dir_x: self.sun_dir[0],
-            sun_dir_y: self.sun_dir[1],
-            sun_dir_z: self.sun_dir[2],
-            time_s: self.time_s,
             jitter_x: jitter[0],
             jitter_y: jitter[1],
             prev_jitter_x: self.prev_jitter[0],
@@ -2184,29 +2353,24 @@ impl ComputePresenter {
             prev_camera_frac_y: self.prev_camera_offset[1],
             prev_camera_frac_z: self.prev_camera_offset[2],
             prev_height: self.prev_render_height,
-            prev_camera_yaw: self.prev_camera_angles[0],
-            prev_camera_pitch: self.prev_camera_angles[1],
+            prev_camera_right: self.prev_camera_axes.0,
+            prev_camera_forward: self.prev_camera_axes.1,
             prev_camera_fov_degrees: self.prev_camera_fov_degrees,
             cloud_steps: self.effective_cloud_steps(),
-            water_material_id: self.water_material_id,
-            wind_x,
-            wind_z,
-            wind_strength,
             target_voxel_x: self.target_voxel.map_or(0, |v| v[0]),
             target_voxel_y: self.target_voxel.map_or(0, |v| v[1]),
             target_voxel_z: self.target_voxel.map_or(0, |v| v[2]),
-            local_up: self.local_up(),
-            wind_y: atmo_cfg.wind_velocity_m_s[1],
-            target_voxel_active: u32::from(self.target_voxel.is_some())
-                | (u32::from(self.dynamic_bodies.active_body_count() > 0) << 1),
+            scene_flags: (u32::from(self.target_voxel.is_some()) * Params::SELECTION)
+                | (u32::from(self.dynamic_bodies.active_body_count() > 0) * Params::DYNAMIC_BODIES)
+                | (u32::from(self.submerged) * Params::SUBMERGED),
+            ..self.scene_params(self.render_width, self.render_height, self.exposure)
         }
     }
 
-    fn write_overlay_params(&self, queue: Option<&wgpu::Queue>) {
+    fn write_overlay_params(&self, queue: &wgpu::Queue) -> Params {
         let params = self.build_params();
-        if let Some(queue) = queue {
-            queue.write_buffer(&self.overlay_params, 0, bytemuck::bytes_of(&params));
-        }
+        queue.write_buffer(&self.overlay_params, 0, bytemuck::bytes_of(&params));
+        params
     }
 
     fn write_bloom_mip_params(&mut self, queue: &wgpu::Queue, extents: ActiveSubExtents) {
@@ -2233,7 +2397,7 @@ impl ComputePresenter {
         }
     }
 
-    fn write_upscale_params(&self, queue: Option<&wgpu::Queue>, taau_active: bool) {
+    fn write_upscale_params(&mut self, queue: &wgpu::Queue, taau_active: bool) {
         let (src_width, src_height) = if taau_active {
             (self.output_width, self.output_height)
         } else {
@@ -2245,16 +2409,18 @@ impl ComputePresenter {
             output_width: self.output_width,
             output_height: self.output_height,
             output_bytes_per_row: self.output_bytes_per_row,
-            _padding: [0; 3],
+            map_to_sdr: u32::from(!self.hdr_output && is_scene_preset(self.preset)),
+            _padding: [0; 2],
         };
-        if let Some(queue) = queue {
+        if self.last_upscale_params != Some(params) {
+            self.last_upscale_params = Some(params);
             queue.write_buffer(&self.upscale_params, 0, bytemuck::bytes_of(&params));
         }
     }
 
     /// Reallocate fixed max-resolution render targets when the OS window
     /// resizes. Never called by DRS `RenderScale` adjustments within the supported range.
-    pub fn resize(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, width: u32, height: u32) {
+    pub fn resize(&mut self, device: &wgpu::Device, width: u32, height: u32) {
         let width = width.max(1);
         let height = height.max(1);
         if !self.upscaler.resize(device, width, height) {
@@ -2284,18 +2450,11 @@ impl ComputePresenter {
         self.pending_history_reset = true;
         self.prev_render_width = self.render_width;
         self.prev_render_height = self.render_height;
-        self.write_overlay_params(Some(queue));
-        let taau_active = self.should_use_taau(self.preset);
-        self.write_upscale_params(Some(queue), taau_active);
     }
 
     /// Set the sampling budget the graph runs at.
-    pub fn set_quality(&mut self, quality: QualityTier, queue: &wgpu::Queue) {
-        if self.quality == quality {
-            return;
-        }
+    pub const fn set_quality(&mut self, quality: QualityTier) {
         self.quality = quality;
-        self.write_overlay_params(Some(queue));
     }
 
     /// Current sampling quality tier.
@@ -2304,18 +2463,14 @@ impl ComputePresenter {
         self.quality
     }
 
-    /// Update internal DRS render scale without destroying or reallocating any
-    /// GPU textures whenever the new sub-viewport fits inside the pre-allocated
-    /// texture pool (which holds for every DRS scale up to native resolution).
-    ///
-    /// Only when supersampling (`render_scale > 1.0`) exceeds the current
-    /// pool capacity does the pool grow once to accommodate the higher bound.
-    pub fn set_render_scale(
-        &mut self,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        render_scale: RenderScale,
-    ) {
+    /// Set a fixed scale with the full sampling budget of the selected tier.
+    pub fn set_render_scale(&mut self, device: &wgpu::Device, render_scale: RenderScale) {
+        self.sampling_budget_scale = 1.0;
+        self.apply_render_scale(device, render_scale);
+    }
+
+    // DRS adjusts the active sub-viewport without reallocating the texture pool.
+    fn apply_render_scale(&mut self, device: &wgpu::Device, render_scale: RenderScale) {
         if self.render_scale == render_scale {
             return;
         }
@@ -2343,10 +2498,13 @@ impl ComputePresenter {
             self.history_valid = false;
             self.upscaler.reset_history();
         }
+    }
 
-        self.write_overlay_params(Some(queue));
-        let taau_active = self.should_use_taau(self.preset);
-        self.write_upscale_params(Some(queue), taau_active);
+    /// Select the display range on floating-point surfaces. Apply the
+    /// display transform after temporal reconstruction so toggling HDR
+    /// preserves linear history. Eight-bit surfaces always use `AgX`.
+    pub const fn set_hdr_output(&mut self, enabled: bool) {
+        self.hdr_output = enabled;
     }
 
     /// Enable or disable temporal upscaling (`ComputeTAAU`). Enabled by default
@@ -2439,10 +2597,16 @@ impl ComputePresenter {
         } else {
             RenderScale::MIN
         });
-        let gpu_ms = self.gpu_timer.poll_gpu_frame_ms(device, queue);
-        let control =
-            controller.update_from_gpu_or_cpu_ms(gpu_ms, cpu_fallback_ms, self.frame_index);
-        self.set_render_scale(device, queue, control.render_scale);
+        // CPU time belongs to the last submitted preset. GPU measurements
+        // can arrive out of order, so their eligibility follows the submission.
+        let sample = self.gpu_timer.take_drs_sample(device, queue);
+        let cpu_sample = !self.gpu_timer.is_supported() && is_scene_preset(self.preset);
+        let control = if sample.is_some() || cpu_sample {
+            controller.update_from_gpu_or_cpu_ms(sample, cpu_fallback_ms, self.frame_index)
+        } else {
+            controller.frame_control(self.frame_index, false)
+        };
+        self.apply_render_scale(device, control.render_scale);
         self.sharpen_strength = control.sharpen_strength;
         self.sampling_budget_scale = control.sampling_budget_scale.clamp(0.5, 1.0);
         if control.reset_history {
@@ -2468,6 +2632,14 @@ impl ComputePresenter {
             "camera offset must be finite, got ({x}, {y}, {z})"
         );
         self.camera_offset = [x, y, z];
+    }
+
+    /// Set the local frame in which yaw and pitch are measured.
+    ///
+    /// The identity rotation is a level world-space camera. Surface cameras
+    /// pass the XYZW rotation transported along the player's radial motion.
+    pub fn set_camera_frame(&mut self, frame: [f32; 4]) {
+        self.camera_frame = crate::dynamic_bodies::quat_normalize(frame);
     }
 
     /// Set the integer voxel origin of the camera.
@@ -2519,11 +2691,11 @@ impl ComputePresenter {
     ///
     /// # Panics
     ///
-    /// Panics if `delta_time_s` is not finite or not strictly positive.
+    /// Panics if `delta_time_s` is not finite or negative. Zero freezes the simulation.
     pub fn set_delta_time_s(&mut self, delta_time_s: f32) {
         assert!(
-            delta_time_s > 0.0 && delta_time_s.is_finite(),
-            "delta_time_s must be finite and positive, got {delta_time_s}"
+            delta_time_s >= 0.0 && delta_time_s.is_finite(),
+            "delta_time_s must be finite and nonnegative, got {delta_time_s}"
         );
         self.delta_time_s = delta_time_s;
     }
@@ -2536,6 +2708,7 @@ impl ComputePresenter {
     /// Panics if `time_s` is not finite.
     pub fn set_time_s(&mut self, time_s: f32) {
         assert!(time_s.is_finite(), "time_s must be finite, got {time_s}");
+        self.atmosphere.advect_clouds(time_s - self.time_s);
         self.time_s = time_s;
     }
 
@@ -2547,6 +2720,27 @@ impl ComputePresenter {
         }
         self.atmosphere_configured_explicitly = true;
         self.atmosphere.set_config(config);
+    }
+
+    /// Supply albedo and relief beyond the active voxel scene. Upload once
+    /// after configuring the planet and again when switching worlds.
+    pub fn upload_planet_surface(
+        &mut self,
+        queue: &wgpu::Queue,
+        surface: &crate::PlanetSurfaceMap,
+    ) {
+        self.atmosphere.upload_surface(queue, surface);
+        self.pending_history_reset = true;
+    }
+
+    /// Refresh terrain and canopy outside loaded chunks without replacing
+    /// the whole planet. Call after configuring the target planet.
+    pub fn upload_surface_region(
+        &mut self,
+        queue: &wgpu::Queue,
+        region: &crate::PlanetSurfaceRegion,
+    ) {
+        self.atmosphere.upload_region(queue, region);
     }
 
     /// Current planetary atmosphere configuration.
@@ -2663,8 +2857,8 @@ impl ComputePresenter {
         self.scene_arena.remove_chunk(coord)
     }
 
-    /// Stream pending dirty ranges in the persistent GPU arena via the ring
-    /// buffer (or UMA zero-copy mapping when `MAPPABLE_PRIMARY_BUFFERS` is set).
+    /// Stream pending dirty ranges in the persistent GPU arena without
+    /// blocking the render loop on previous submissions.
     pub fn flush_scene_arena(
         &mut self,
         device: &wgpu::Device,
@@ -2932,6 +3126,28 @@ impl ComputePresenter {
             });
         }
         queue.write_buffer(&self.material_palette, 0, cast_slice(palette));
+        self.first_liquid_layer = palette
+            .iter()
+            .position(|entry| entry.subsurface_color_pad[3] < 0.0)
+            .map_or(u32::MAX, |index| {
+                u32::try_from(index).expect("material palette exceeds GPU address space")
+            });
+        // Compile at palette load, before any pane can enter view. A
+        // palette without a transmissive solid never needs this traversal.
+        let graph = &mut self.graph_pipelines;
+        if palette.iter().any(MaterialGpu::is_transparent_crystal) {
+            graph.crystal.get_or_insert_with(|| {
+                make_pipeline_entry(
+                    device,
+                    "graph crystal",
+                    &graph.water_layout,
+                    &graph.water_shader,
+                    "crystal",
+                )
+            });
+        } else {
+            graph.crystal = None;
+        }
         self.cached_palette = palette.to_vec();
         if let Some(words) = &self.cached_legacy_scene_words {
             self.light_table
@@ -3029,6 +3245,99 @@ impl ComputePresenter {
         );
     }
 
+    /// Classify the eye once for the whole graph. The offset includes the
+    /// player's height, so the camera origin can be several cells away.
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "bounded sub-voxel offset and eye height"
+    )]
+    fn eye_in_water(&self) -> bool {
+        let Ok(water) = MaterialId::try_from(self.water_material_id) else {
+            return false;
+        };
+        if water == 0
+            || self
+                .cached_palette
+                .get(usize::from(water))
+                .is_some_and(|m| m.metallic_emission_opacity_ior[2] >= 0.95)
+        {
+            return false;
+        }
+        let scene = self
+            .cached_legacy_scene_words
+            .as_deref()
+            .map_or_else(|| self.scene_arena.arena().view(), crate::SceneView::new);
+        let [x, y, z] = std::array::from_fn(|i| {
+            i64::from(self.camera_origin[i]) + self.camera_offset[i].floor() as i64
+        });
+        let height = scene
+            .sample([x, y, z])
+            .liquid_height_m(&self.cached_palette, water);
+        if height == 0.0 || height >= 1.0 {
+            return height > 0.0;
+        }
+        let up = if self.atmosphere_configured_explicitly {
+            let [cx, cy, cz] = self.atmosphere.config().planet_center_m;
+            Direction::radial_up(
+                WorldPos {
+                    x: cx,
+                    y: cy,
+                    z: cz,
+                },
+                WorldPos { x, y, z },
+            )
+        } else {
+            // Standalone views use the default frame, as in voxel_radial.
+            Direction::PosY
+        };
+        let [frac_x, frac_y, frac_z] = self.camera_offset.map(|d| d - d.floor());
+        let fill_at_eye = match up {
+            Direction::PosX => frac_x,
+            Direction::NegX => 1.0 - frac_x,
+            Direction::PosY => frac_y,
+            Direction::NegY => 1.0 - frac_y,
+            Direction::PosZ => frac_z,
+            Direction::NegZ => 1.0 - frac_z,
+        };
+        fill_at_eye < height
+    }
+
+    fn sync_view(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
+        let submerged = self.eye_in_water();
+        if self.submerged != submerged {
+            self.submerged = submerged;
+            self.reset_temporal_history();
+        }
+        self.sync_view_bodies(device, queue);
+    }
+
+    fn sync_view_bodies(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
+        if self
+            .dynamic_bodies
+            .has_pending_updates(self.camera_origin_i64(), self.camera_offset)
+        {
+            self.flush_dynamic_bodies(device, queue);
+        }
+    }
+
+    fn encode_raymarch(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        timestamp_writes: Option<wgpu::ComputePassTimestampWrites<'_>>,
+        extent: [u32; 2],
+    ) {
+        let bindings = self.graph_textures.bindings.scene[self.history_index]
+            .as_ref()
+            .expect("prepared scene bindings");
+        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+            label: Some("raymarch"),
+            timestamp_writes,
+        });
+        pass.set_pipeline(&self.graph_pipelines.raymarch[usize::from(self.submerged)]);
+        pass.set_bind_group(0, &bindings.raymarch, &[]);
+        pass.dispatch_workgroups(extent[0].div_ceil(8), extent[1].div_ceil(8), 1);
+    }
+
     fn clear_probe(&self, queue: &wgpu::Queue) {
         queue.write_buffer(
             &self.probe,
@@ -3052,55 +3361,55 @@ impl ComputePresenter {
         ]
     }
 
-    fn sync_restir_uniforms(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
+    fn sync_restir_uniforms(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        solar: [f32; 3],
+    ) {
         if self.scene_arena_mutated_externally {
             self.light_table
                 .rebuild_from_scene_words(self.scene_arena.arena().words(), &self.cached_palette);
             self.scene_arena_mutated_externally = false;
         }
-        let light_table_changed = self.light_table.sync_local(
-            device,
-            queue,
-            &self.cached_palette,
-            self.sun_dir,
-            self.local_up(),
-        );
+        let light_table_changed =
+            self.light_table
+                .sync_local(device, queue, &self.cached_palette, self.sun_dir, solar);
         let spatial_taps = if self.quality.shadow_taps >= 8 { 5 } else { 3 };
         let truncated = u32::from(self.light_table.is_truncated());
         let changed_u32 = u32::from(light_table_changed);
         let di_stride = self.graph_textures.allocated_width;
         let gi_stride = (self.graph_textures.allocated_width / 2).max(1);
+        // Parameters change only when a pool grows, a tier changes or
+        // the set of light sources changes. The sun itself lives in the table.
+        let di = RestirParams {
+            mode: 0,
+            spatial_taps,
+            reservoir_stride: di_stride,
+            light_table_changed: changed_u32,
+            max_temporal_m: DEFAULT_DI_MAX_TEMPORAL_M,
+            initial_candidates: DEFAULT_DI_INITIAL_CANDIDATES,
+            light_table_truncated: truncated,
+            pad0: 0,
+        };
+        let gi = RestirParams {
+            reservoir_stride: gi_stride,
+            max_temporal_m: DEFAULT_GI_MAX_TEMPORAL_M,
+            initial_candidates: 1,
+            ..di
+        };
+        if self.last_restir_params == Some([di, gi]) {
+            return;
+        }
+        self.last_restir_params = Some([di, gi]);
         for mode in 0..2u32 {
-            let di_params = RestirParams {
-                mode,
-                spatial_taps,
-                reservoir_stride: di_stride,
-                light_table_changed: changed_u32,
-                max_temporal_m: DEFAULT_DI_MAX_TEMPORAL_M,
-                initial_candidates: DEFAULT_DI_INITIAL_CANDIDATES,
-                light_table_truncated: truncated,
-                pad0: 0,
-            };
-            queue.write_buffer(
-                &self.restir_di_params[mode as usize],
-                0,
-                bytemuck::bytes_of(&di_params),
-            );
-            let gi_params = RestirParams {
-                mode,
-                spatial_taps,
-                reservoir_stride: gi_stride,
-                light_table_changed: changed_u32,
-                max_temporal_m: DEFAULT_GI_MAX_TEMPORAL_M,
-                initial_candidates: 1,
-                light_table_truncated: truncated,
-                pad0: 0,
-            };
-            queue.write_buffer(
-                &self.restir_gi_params[mode as usize],
-                0,
-                bytemuck::bytes_of(&gi_params),
-            );
+            for (buffers, params) in [(&self.restir_di_params, di), (&self.restir_gi_params, gi)] {
+                queue.write_buffer(
+                    &buffers[mode as usize],
+                    0,
+                    bytemuck::bytes_of(&RestirParams { mode, ..params }),
+                );
+            }
         }
     }
 
@@ -3114,41 +3423,55 @@ impl ComputePresenter {
         encoder: &mut wgpu::CommandEncoder,
         preset: u32,
     ) {
+        self.encode_frame(device, queue, encoder, preset, FrameDiagnostics::default());
+    }
+
+    fn encode_frame(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        preset: u32,
+        diagnostics: FrameDiagnostics<'_>,
+    ) {
         // Upload the 128x128x64 STBN 3D texture and 32x32 R16Float Kulla-Conty
         // multi-scattering LUT once on first frame.
         self.stbn.encode_upload_if_pending(encoder);
         self.kulla_conty.encode_upload_if_pending(encoder);
 
         self.preset = preset;
+        if is_scene_preset(preset) {
+            self.sync_view(device, queue);
+            if diagnostics.lighting.is_some() && self.submerged {
+                // The last frame may have skipped every lighting reservoir.
+                self.reset_temporal_history();
+            }
+        }
         let taau_active = self.should_use_taau(preset);
         let curr_jitter = self.current_jitter(preset);
-        self.write_overlay_params(Some(queue));
-        self.write_upscale_params(Some(queue), taau_active);
+        let view_params = self.write_overlay_params(queue);
+        self.write_upscale_params(queue, taau_active);
 
+        // Changes to emissive chunks must reach the light table as they
+        // stream in. Deferring them until the eye surfaces stalls that frame.
         if is_scene_preset(preset) {
-            self.sync_restir_uniforms(device, queue);
+            self.sync_restir_uniforms(device, queue, view_params.solar);
         }
 
-        let ts_span: Option<FrameTimestampSpan> = self.gpu_timer.begin_frame();
-        let begin_ts =
-            ts_span.and_then(|span| self.gpu_timer.query_set().map(|qs| (qs, span.begin_index)));
-
+        let ts_span = if diagnostics.profiler.is_none() {
+            self.gpu_timer.begin_frame()
+        } else {
+            None
+        };
         if is_scene_preset(preset) {
-            let cam_origin = self.camera_origin_i64();
-            let cam_offset = self.camera_offset;
-            if self
-                .dynamic_bodies
-                .has_pending_updates(cam_origin, cam_offset)
-            {
-                let _ = self
-                    .dynamic_bodies
-                    .flush(device, queue, cam_origin, cam_offset);
-            }
-            // Copy query_set pointer cleanly via split borrow avoidance:
-            // `begin_ts` borrows `self.gpu_timer`, so invoke graph with a
-            // separate helper that does not borrow `self.gpu_timer`.
-            let _ = begin_ts;
-            self.encode_game_graph_with_ts(device, queue, encoder, ts_span);
+            self.encode_game_graph_with_ts(
+                device,
+                queue,
+                encoder,
+                ts_span,
+                &view_params,
+                diagnostics,
+            );
 
             if taau_active {
                 let curr_hist = self.history_index;
@@ -3177,7 +3500,10 @@ impl ComputePresenter {
             }
         } else {
             self.clear_probe(queue);
+            let begin_ts = ts_span
+                .and_then(|span| self.gpu_timer.query_set().map(|qs| (qs, span.begin_index)));
             self.encode_overlay(device, encoder, begin_ts);
+            self.gpu_timer.exclude_overlay_from_drs();
             self.history_valid = false;
             self.upscaler.reset_history();
         }
@@ -3201,24 +3527,26 @@ impl ComputePresenter {
         if is_scene_preset(preset) {
             self.prev_camera_origin = self.camera_origin;
             self.prev_camera_offset = self.camera_offset;
-            self.prev_camera_angles = self.camera_angles;
+            self.prev_camera_axes = (view_params.camera_right, view_params.camera_forward);
             self.prev_camera_fov_degrees = self.camera_fov_degrees;
             self.prev_jitter = curr_jitter;
             self.prev_render_width = self.render_width;
             self.prev_render_height = self.render_height;
             self.history_valid = true;
             self.pending_history_reset = false;
+            self.graph_textures.lighting_pending = false;
             self.history_index = 1 - self.history_index;
         }
     }
 
-    fn encode_game_graph_with_ts(
+    #[expect(clippy::float_cmp, reason = "reuse requires the same camera transform")]
+    fn prepare_scene(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         encoder: &mut wgpu::CommandEncoder,
-        ts_span: Option<FrameTimestampSpan>,
-    ) {
+        view: &Params,
+    ) -> ActiveSubExtents {
         let extents = ActiveSubExtents::from_render(self.render_width, self.render_height);
         self.write_bloom_mip_params(queue, extents);
         self.atmosphere.write_frame_params(
@@ -3227,8 +3555,16 @@ impl ComputePresenter {
             self.camera_offset,
             !self.atmosphere_configured_explicitly,
         );
-        let update_froxels =
-            !self.history_valid || self.pending_history_reset || self.frame_index.is_multiple_of(2);
+        // A skipped update must still leave the volume in the coordinate
+        // frame that the following frame will use for reprojection.
+        let update_froxels = !self.submerged
+            && (view.history_valid == 0
+                || view.frame_index.is_multiple_of(2)
+                || self.camera_origin != self.prev_camera_origin
+                || self.camera_offset != self.prev_camera_offset
+                || (view.camera_right, view.camera_forward) != self.prev_camera_axes
+                || view.camera_fov_degrees != view.prev_camera_fov_degrees
+                || view.width * view.prev_height != view.height * view.prev_width);
         self.atmosphere.encode_prepare_cadenced(
             device,
             encoder,
@@ -3236,13 +3572,32 @@ impl ComputePresenter {
             update_froxels,
         );
 
+        self.prepare_scene_bindings(device);
+        extents
+    }
+
+    fn encode_game_graph_with_ts(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        ts_span: Option<FrameTimestampSpan>,
+        view: &Params,
+        mut diagnostics: FrameDiagnostics<'_>,
+    ) {
+        let extents = self.prepare_scene(device, queue, encoder, view);
         let begin_ts =
             ts_span.and_then(|span| self.gpu_timer.query_set().map(|qs| (qs, span.begin_index)));
-        self.encode_scene_and_env_passes(device, encoder, extents, begin_ts, None);
+        self.encode_scene_and_env_passes(
+            encoder,
+            extents,
+            begin_ts,
+            diagnostics.profiler.as_deref_mut(),
+            diagnostics.lighting,
+        );
 
         // Particle emit -> S64/radial-gravity/wind update -> 16x16 tile bin ->
-        // depth-sorted HDR composite (`hdr_c` -> `hdr_b`, preserving `hdr_a`
-        // as untouched pre-atmosphere `shade.wgsl` output).
+        // depth-sorted HDR composite from the scene into the scratch image.
         let curr_hist = self.history_index;
         let scene_buffer = self
             .legacy_scene_words
@@ -3255,148 +3610,50 @@ impl ComputePresenter {
             &self.overlay_params,
             scene_buffer,
             &self.material_palette,
-            self.atmosphere.params_buffer(),
+            &self.atmosphere,
             &self.graph_textures.pos_depth_views[curr_hist],
-            &self.graph_textures.hdr_c_view,
-            &self.graph_textures.hdr_b_view,
+            &self.graph_textures.hdr_scene_view,
+            &self.graph_textures.hdr_scratch_view,
             extents.full,
             self.delta_time_s,
         );
-        self.last_final_hdr_is_b = particles_rendered;
+        self.last_frame_has_particles = particles_rendered;
 
-        self.encode_post_passes(device, encoder, extents, particles_rendered, None);
+        self.encode_post_passes(
+            device,
+            encoder,
+            extents,
+            particles_rendered,
+            diagnostics.profiler,
+        );
     }
 
     /// Execute one full in-game compute frame and return per-pass hardware GPU
     /// durations in milliseconds (requires `wgpu::Features::TIMESTAMP_QUERY`).
-    #[expect(
-        clippy::too_many_lines,
-        reason = "runs full GPU render graph with per-pass timestamp queries"
-    )]
     pub fn profile_pass_timings(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         preset: u32,
     ) -> Vec<(String, f32)> {
-        if !device.features().contains(wgpu::Features::TIMESTAMP_QUERY) {
+        if !is_scene_preset(preset) || !device.features().contains(wgpu::Features::TIMESTAMP_QUERY)
+        {
             return Vec::new();
         }
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("cosmos pass profile encoder"),
         });
         let mut recorder = PassTimestampRecorder::new(device);
-
-        self.stbn.encode_upload_if_pending(&mut encoder);
-        self.kulla_conty.encode_upload_if_pending(&mut encoder);
-        self.preset = preset;
-        let taau_active = self.should_use_taau(preset);
-        let curr_jitter = self.current_jitter(preset);
-        self.write_overlay_params(Some(queue));
-        self.write_upscale_params(Some(queue), taau_active);
-        if is_scene_preset(preset) {
-            self.sync_restir_uniforms(device, queue);
-            let cam_origin = self.camera_origin_i64();
-            let cam_offset = self.camera_offset;
-            if self
-                .dynamic_bodies
-                .has_pending_updates(cam_origin, cam_offset)
-            {
-                let _ = self
-                    .dynamic_bodies
-                    .flush(device, queue, cam_origin, cam_offset);
-            }
-            let extents = ActiveSubExtents::from_render(self.render_width, self.render_height);
-            self.write_bloom_mip_params(queue, extents);
-            self.atmosphere.write_frame_params(
-                queue,
-                self.camera_origin,
-                self.camera_offset,
-                !self.atmosphere_configured_explicitly,
-            );
-            let update_froxels = !self.history_valid
-                || self.pending_history_reset
-                || self.frame_index.is_multiple_of(2);
-            self.atmosphere.encode_prepare_cadenced(
-                device,
-                &mut encoder,
-                &self.overlay_params,
-                update_froxels,
-            );
-            self.encode_scene_and_env_passes(
-                device,
-                &mut encoder,
-                extents,
-                None,
-                Some(&mut recorder),
-            );
-            let curr_hist = self.history_index;
-            let scene_buffer = self
-                .legacy_scene_words
-                .as_ref()
-                .unwrap_or_else(|| self.scene_arena.buffer());
-            let particles_rendered = self.particles.encode_passes(
-                device,
-                queue,
-                &mut encoder,
-                &self.overlay_params,
-                scene_buffer,
-                &self.material_palette,
-                self.atmosphere.params_buffer(),
-                &self.graph_textures.pos_depth_views[curr_hist],
-                &self.graph_textures.hdr_c_view,
-                &self.graph_textures.hdr_b_view,
-                extents.full,
-                self.delta_time_s,
-            );
-            self.last_final_hdr_is_b = particles_rendered;
-            self.encode_post_passes(
-                device,
-                &mut encoder,
-                extents,
-                particles_rendered,
-                Some(&mut recorder),
-            );
-            if taau_active {
-                let prev_hist = 1 - curr_hist;
-                let inputs = TemporalUpscaleInputs {
-                    color: &self.render_target_view,
-                    pos_depth: &self.graph_textures.pos_depth_views[curr_hist],
-                    prev_pos_depth: &self.graph_textures.pos_depth_views[prev_hist],
-                    motion: &self.graph_textures.motion_view,
-                    normal_material: &self.graph_textures.normal_material_views[curr_hist],
-                    prev_normal_material: &self.graph_textures.normal_material_views[prev_hist],
-                    exposure: &self.exposure_state,
-                    render_extent: (self.render_width, self.render_height),
-                    prev_render_extent: (self.prev_render_width, self.prev_render_height),
-                    output_extent: (self.output_width, self.output_height),
-                    jitter_offset: curr_jitter,
-                    camera_delta: self.camera_delta_from_prev(),
-                    sharpen_strength: self.sharpen_strength,
-                    reactive_weight: 0.0,
-                    history_valid: self.history_valid,
-                    reset_history: self.pending_history_reset,
-                    is_hdr: matches!(self.format_kind, FormatKind::Rgba16Float),
-                };
-                self.upscaler.encode(device, queue, &mut encoder, &inputs);
-            }
-            let source_view = if taau_active {
-                self.upscaler.output_view()
-            } else {
-                &self.render_target_view
-            };
-            self.encode_upscale(device, &mut encoder, source_view, None);
-            self.prev_camera_origin = self.camera_origin;
-            self.prev_camera_offset = self.camera_offset;
-            self.prev_camera_angles = self.camera_angles;
-            self.prev_camera_fov_degrees = self.camera_fov_degrees;
-            self.prev_jitter = curr_jitter;
-            self.prev_render_width = self.render_width;
-            self.prev_render_height = self.render_height;
-            self.history_valid = true;
-            self.pending_history_reset = false;
-            self.history_index = 1 - self.history_index;
-        }
+        self.encode_frame(
+            device,
+            queue,
+            &mut encoder,
+            preset,
+            FrameDiagnostics {
+                profiler: Some(&mut recorder),
+                lighting: None,
+            },
+        );
         recorder.finish_and_read(device, queue, encoder)
     }
 
@@ -3406,78 +3663,17 @@ impl ComputePresenter {
     )]
     fn encode_scene_and_env_passes(
         &self,
-        device: &wgpu::Device,
         encoder: &mut wgpu::CommandEncoder,
         extents: ActiveSubExtents,
         begin_timestamp: Option<(&wgpu::QuerySet, u32)>,
         mut profiler: Option<&mut PassTimestampRecorder>,
+        lighting: Option<LightingReadback<'_>>,
     ) {
         let curr_hist = self.history_index;
-        let prev_hist = 1 - curr_hist;
-        let curr_pd_view = &self.graph_textures.pos_depth_views[curr_hist];
-        let prev_pd_view = &self.graph_textures.pos_depth_views[prev_hist];
-        let curr_nm_view = &self.graph_textures.normal_material_views[curr_hist];
-        let prev_nm_view = &self.graph_textures.normal_material_views[prev_hist];
-        let curr_gi_hist = &self.graph_textures.gi_history_views[curr_hist];
-        let prev_gi_hist = &self.graph_textures.gi_history_views[prev_hist];
-        let curr_refl_hist = &self.graph_textures.reflect_history_views[curr_hist];
-        let prev_refl_hist = &self.graph_textures.reflect_history_views[prev_hist];
-
-        let scene_buffer = self.active_scene_buffer();
-        let dyn_bodies_buf = self.dynamic_bodies.bodies_buffer();
-        let dyn_bvh_buf = self.dynamic_bodies.bvh_buffer();
-        let dyn_s64_buf = self.dynamic_bodies.s64_buffer();
-        let raymarch_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("graph raymarch bg"),
-            layout: &self.graph_pipelines.raymarch_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: self.overlay_params.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: scene_buffer.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: self.probe.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: wgpu::BindingResource::TextureView(curr_pd_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 4,
-                    resource: wgpu::BindingResource::TextureView(curr_nm_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 5,
-                    resource: self.graph_textures.motion_pack.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 6,
-                    resource: self.body_motions.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 15,
-                    resource: self.material_palette.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 16,
-                    resource: dyn_bodies_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 17,
-                    resource: dyn_bvh_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 18,
-                    resource: dyn_s64_buf.as_entire_binding(),
-                },
-            ],
-        });
-
+        let bindings = self.graph_textures.bindings.scene[curr_hist]
+            .as_ref()
+            .expect("prepared scene bindings");
+        let denoise_passes = self.effective_denoise_passes() as usize;
         {
             let timestamp_writes = profiler.as_deref_mut().map_or_else(
                 || {
@@ -3489,13 +3685,11 @@ impl ComputePresenter {
                 },
                 |prof| prof.next_writes("raymarch"),
             );
-            let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("raymarch"),
+            self.encode_raymarch(
+                encoder,
                 timestamp_writes,
-            });
-            cpass.set_pipeline(&self.graph_pipelines.raymarch);
-            cpass.set_bind_group(0, &raymarch_bg, &[]);
-            self.dispatch_render_xy(&mut cpass);
+                [self.render_width, self.render_height],
+            );
         }
 
         encoder.copy_buffer_to_texture(
@@ -3520,938 +3714,6 @@ impl ComputePresenter {
             },
         );
 
-        let shadow_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("graph shadow bg"),
-            layout: &self.graph_pipelines.shadow_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: self.overlay_params.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: scene_buffer.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: wgpu::BindingResource::TextureView(curr_pd_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: wgpu::BindingResource::TextureView(
-                        &self.graph_textures.shadow_mask_view,
-                    ),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 4,
-                    resource: wgpu::BindingResource::TextureView(curr_nm_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 14,
-                    resource: wgpu::BindingResource::TextureView(self.stbn.view()),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 15,
-                    resource: self.material_palette.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 16,
-                    resource: dyn_bodies_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 17,
-                    resource: dyn_bvh_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 18,
-                    resource: dyn_s64_buf.as_entire_binding(),
-                },
-            ],
-        });
-        let restir_di_temporal_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("graph restir_di temporal bg"),
-            layout: &self.graph_pipelines.restir_di_temporal_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: self.overlay_params.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: scene_buffer.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: wgpu::BindingResource::TextureView(curr_pd_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: wgpu::BindingResource::TextureView(curr_nm_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 4,
-                    resource: wgpu::BindingResource::TextureView(
-                        &self.graph_textures.shadow_mask_view,
-                    ),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 5,
-                    resource: wgpu::BindingResource::TextureView(&self.graph_textures.motion_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 6,
-                    resource: wgpu::BindingResource::TextureView(prev_pd_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 7,
-                    resource: wgpu::BindingResource::TextureView(prev_nm_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 8,
-                    resource: self.restir_di_params[0].as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 9,
-                    resource: self.graph_textures.di_reservoirs[prev_hist].as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 10,
-                    resource: self.graph_textures.di_reservoirs[curr_hist].as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 12,
-                    resource: wgpu::BindingResource::TextureView(
-                        &self.graph_textures.di_active_tiles_views[curr_hist],
-                    ),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 13,
-                    resource: self.light_table.buffer().as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 14,
-                    resource: wgpu::BindingResource::TextureView(self.stbn.view()),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 15,
-                    resource: self.material_palette.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 16,
-                    resource: dyn_bodies_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 17,
-                    resource: dyn_bvh_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 18,
-                    resource: dyn_s64_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 20,
-                    resource: wgpu::BindingResource::TextureView(
-                        &self.graph_textures.di_active_tiles_views[prev_hist],
-                    ),
-                },
-            ],
-        });
-        let restir_di_spatial_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("graph restir_di spatial bg"),
-            layout: &self.graph_pipelines.restir_di_spatial_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: self.overlay_params.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: scene_buffer.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: wgpu::BindingResource::TextureView(curr_pd_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: wgpu::BindingResource::TextureView(curr_nm_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 4,
-                    resource: wgpu::BindingResource::TextureView(
-                        &self.graph_textures.shadow_mask_view,
-                    ),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 5,
-                    resource: wgpu::BindingResource::TextureView(&self.graph_textures.motion_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 6,
-                    resource: wgpu::BindingResource::TextureView(prev_pd_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 7,
-                    resource: wgpu::BindingResource::TextureView(prev_nm_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 8,
-                    resource: self.restir_di_params[1].as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 9,
-                    resource: self.graph_textures.di_reservoirs[curr_hist].as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 10,
-                    resource: self.graph_textures.di_reservoirs_temp.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 11,
-                    resource: wgpu::BindingResource::TextureView(&self.graph_textures.di_out_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 13,
-                    resource: self.light_table.buffer().as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 14,
-                    resource: wgpu::BindingResource::TextureView(self.stbn.view()),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 15,
-                    resource: self.material_palette.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 16,
-                    resource: dyn_bodies_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 17,
-                    resource: dyn_bvh_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 18,
-                    resource: dyn_s64_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 19,
-                    resource: wgpu::BindingResource::TextureView(
-                        &self.graph_textures.surface_cache_view,
-                    ),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 20,
-                    resource: wgpu::BindingResource::TextureView(
-                        &self.graph_textures.di_active_tiles_views[curr_hist],
-                    ),
-                },
-            ],
-        });
-
-        let curr_half_nd = &self.graph_textures.half_nd_views[curr_hist];
-        let prev_half_nd = &self.graph_textures.half_nd_views[prev_hist];
-
-        let gi_temporal_res_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("graph gi temporal bg"),
-            layout: &self.graph_pipelines.gi_temporal_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: self.overlay_params.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: scene_buffer.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: wgpu::BindingResource::TextureView(curr_pd_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: wgpu::BindingResource::TextureView(curr_nm_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 4,
-                    resource: wgpu::BindingResource::TextureView(&self.graph_textures.gi_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 5,
-                    resource: wgpu::BindingResource::TextureView(&self.graph_textures.motion_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 6,
-                    resource: wgpu::BindingResource::TextureView(prev_pd_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 7,
-                    resource: wgpu::BindingResource::TextureView(prev_nm_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 8,
-                    resource: self.restir_gi_params[0].as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 9,
-                    resource: self.graph_textures.gi_reservoirs[prev_hist].as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 10,
-                    resource: self.graph_textures.gi_reservoirs[curr_hist].as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 11,
-                    resource: wgpu::BindingResource::TextureView(curr_half_nd),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 12,
-                    resource: wgpu::BindingResource::TextureView(prev_half_nd),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 13,
-                    resource: self.light_table.buffer().as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 14,
-                    resource: wgpu::BindingResource::TextureView(self.stbn.view()),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 15,
-                    resource: self.material_palette.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 16,
-                    resource: dyn_bodies_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 17,
-                    resource: dyn_bvh_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 18,
-                    resource: dyn_s64_buf.as_entire_binding(),
-                },
-            ],
-        });
-        let gi_spatial_res_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("graph gi spatial bg"),
-            layout: &self.graph_pipelines.gi_spatial_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: self.overlay_params.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: scene_buffer.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: wgpu::BindingResource::TextureView(curr_pd_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: wgpu::BindingResource::TextureView(curr_nm_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 4,
-                    resource: wgpu::BindingResource::TextureView(&self.graph_textures.gi_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 5,
-                    resource: wgpu::BindingResource::TextureView(&self.graph_textures.motion_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 6,
-                    resource: wgpu::BindingResource::TextureView(prev_pd_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 7,
-                    resource: wgpu::BindingResource::TextureView(prev_nm_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 8,
-                    resource: self.restir_gi_params[1].as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 9,
-                    resource: self.graph_textures.gi_reservoirs[curr_hist].as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 10,
-                    resource: self.graph_textures.gi_reservoirs_temp.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 12,
-                    resource: wgpu::BindingResource::TextureView(curr_half_nd),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 13,
-                    resource: self.light_table.buffer().as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 14,
-                    resource: wgpu::BindingResource::TextureView(self.stbn.view()),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 15,
-                    resource: self.material_palette.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 16,
-                    resource: dyn_bodies_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 17,
-                    resource: dyn_bvh_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 18,
-                    resource: dyn_s64_buf.as_entire_binding(),
-                },
-            ],
-        });
-
-        let make_denoise_bg = |label: &str,
-                               signal_in: &wgpu::TextureView,
-                               signal_out: &wgpu::TextureView,
-                               history_in: &wgpu::TextureView,
-                               denoise_params: &wgpu::Buffer| {
-            device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some(label),
-                layout: &self.graph_pipelines.denoise_layout,
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: self.overlay_params.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: wgpu::BindingResource::TextureView(signal_in),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 2,
-                        resource: wgpu::BindingResource::TextureView(curr_pd_view),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 3,
-                        resource: wgpu::BindingResource::TextureView(curr_nm_view),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 4,
-                        resource: wgpu::BindingResource::TextureView(signal_out),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 5,
-                        resource: denoise_params.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 6,
-                        resource: wgpu::BindingResource::TextureView(history_in),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 7,
-                        resource: wgpu::BindingResource::TextureView(
-                            &self.graph_textures.motion_view,
-                        ),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 8,
-                        resource: wgpu::BindingResource::TextureView(prev_pd_view),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 9,
-                        resource: wgpu::BindingResource::TextureView(prev_nm_view),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 10,
-                        resource: wgpu::BindingResource::TextureView(curr_half_nd),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 11,
-                        resource: wgpu::BindingResource::TextureView(prev_half_nd),
-                    },
-                ],
-            })
-        };
-
-        let gi_temporal_bg = make_denoise_bg(
-            "graph denoise gi temporal bg",
-            &self.graph_textures.gi_view,
-            curr_gi_hist,
-            prev_gi_hist,
-            &self.denoise_temporal_params,
-        );
-
-        let denoise_passes = self.effective_denoise_passes();
-        let gi_spatial_bgs = (0..denoise_passes)
-            .map(|pass| {
-                let (source, destination) = if pass == 0 {
-                    (curr_gi_hist, &self.graph_textures.gi_denoised_view)
-                } else if pass.is_multiple_of(2) {
-                    (
-                        &self.graph_textures.gi_view,
-                        &self.graph_textures.gi_denoised_view,
-                    )
-                } else {
-                    (
-                        &self.graph_textures.gi_denoised_view,
-                        &self.graph_textures.gi_view,
-                    )
-                };
-                make_denoise_bg(
-                    "graph denoise gi spatial bg",
-                    source,
-                    destination,
-                    prev_gi_hist,
-                    &self.denoise_strides[pass as usize],
-                )
-            })
-            .collect::<Vec<_>>();
-
-        let reflect_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("graph reflect bg"),
-            layout: &self.graph_pipelines.reflect_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: self.overlay_params.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: scene_buffer.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: wgpu::BindingResource::TextureView(curr_pd_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: wgpu::BindingResource::TextureView(curr_nm_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 4,
-                    resource: wgpu::BindingResource::TextureView(&self.graph_textures.reflect_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 5,
-                    resource: wgpu::BindingResource::TextureView(
-                        &self.graph_textures.surface_cache_view,
-                    ),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 14,
-                    resource: wgpu::BindingResource::TextureView(self.stbn.view()),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 15,
-                    resource: self.material_palette.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 16,
-                    resource: dyn_bodies_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 17,
-                    resource: dyn_bvh_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 18,
-                    resource: dyn_s64_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 19,
-                    resource: wgpu::BindingResource::TextureView(self.kulla_conty.e_view()),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 20,
-                    resource: wgpu::BindingResource::TextureView(self.kulla_conty.e_avg_view()),
-                },
-            ],
-        });
-
-        let reflect_temporal_bg = make_denoise_bg(
-            "graph denoise reflect temporal bg",
-            &self.graph_textures.reflect_view,
-            curr_refl_hist,
-            prev_refl_hist,
-            &self.denoise_temporal_params,
-        );
-        let reflect_spatial_bg = make_denoise_bg(
-            "graph denoise reflect spatial bg",
-            curr_refl_hist,
-            &self.graph_textures.reflect_denoised_view,
-            prev_refl_hist,
-            &self.denoise_strides[0],
-        );
-
-        let sss_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("graph sss bg"),
-            layout: &self.graph_pipelines.sss_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: self.overlay_params.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: scene_buffer.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: wgpu::BindingResource::TextureView(curr_pd_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: wgpu::BindingResource::TextureView(curr_nm_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 4,
-                    resource: wgpu::BindingResource::TextureView(&self.graph_textures.sss_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 5,
-                    resource: wgpu::BindingResource::TextureView(
-                        &self.graph_textures.shadow_mask_view,
-                    ),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 15,
-                    resource: self.material_palette.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 16,
-                    resource: dyn_bodies_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 17,
-                    resource: dyn_bvh_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 18,
-                    resource: dyn_s64_buf.as_entire_binding(),
-                },
-            ],
-        });
-
-        let shade_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("graph shade bg"),
-            layout: &self.graph_pipelines.shade_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: self.overlay_params.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: scene_buffer.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: wgpu::BindingResource::TextureView(curr_pd_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: wgpu::BindingResource::TextureView(curr_nm_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 4,
-                    resource: wgpu::BindingResource::TextureView(&self.graph_textures.di_out_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 5,
-                    resource: wgpu::BindingResource::TextureView(
-                        &self.graph_textures.gi_denoised_view,
-                    ),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 6,
-                    resource: wgpu::BindingResource::TextureView(
-                        &self.graph_textures.reflect_denoised_view,
-                    ),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 7,
-                    resource: wgpu::BindingResource::TextureView(&self.graph_textures.hdr_a_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 8,
-                    resource: wgpu::BindingResource::TextureView(&self.graph_textures.sss_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 9,
-                    resource: wgpu::BindingResource::TextureView(curr_half_nd),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 10,
-                    resource: wgpu::BindingResource::TextureView(
-                        &self.graph_textures.surface_cache_view,
-                    ),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 15,
-                    resource: self.material_palette.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 16,
-                    resource: dyn_bodies_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 17,
-                    resource: dyn_bvh_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 18,
-                    resource: dyn_s64_buf.as_entire_binding(),
-                },
-            ],
-        });
-
-        let water_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("graph water bg"),
-            layout: &self.graph_pipelines.water_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: self.overlay_params.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: scene_buffer.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: wgpu::BindingResource::TextureView(curr_pd_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: wgpu::BindingResource::TextureView(curr_nm_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 4,
-                    resource: wgpu::BindingResource::TextureView(&self.graph_textures.hdr_a_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 5,
-                    resource: wgpu::BindingResource::TextureView(&self.graph_textures.hdr_c_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 6,
-                    resource: self.atmosphere.params_buffer().as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 7,
-                    resource: wgpu::BindingResource::TextureView(
-                        self.atmosphere.transmittance_view(),
-                    ),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 8,
-                    resource: wgpu::BindingResource::Sampler(
-                        self.atmosphere.linear_clamp_sampler(),
-                    ),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 15,
-                    resource: self.material_palette.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 16,
-                    resource: dyn_bodies_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 17,
-                    resource: dyn_bvh_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 18,
-                    resource: dyn_s64_buf.as_entire_binding(),
-                },
-            ],
-        });
-
-        let atmosphere_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("graph atmosphere bg"),
-            layout: &self.graph_pipelines.atmosphere_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: self.overlay_params.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::TextureView(curr_pd_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: wgpu::BindingResource::TextureView(&self.graph_textures.hdr_c_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: wgpu::BindingResource::TextureView(&self.graph_textures.hdr_b_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 4,
-                    resource: self.planet_impostors.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 5,
-                    resource: self.atmosphere.params_buffer().as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 6,
-                    resource: wgpu::BindingResource::TextureView(
-                        self.atmosphere.transmittance_view(),
-                    ),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 7,
-                    resource: wgpu::BindingResource::TextureView(
-                        self.atmosphere.multiscatter_view(),
-                    ),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 8,
-                    resource: wgpu::BindingResource::TextureView(
-                        self.atmosphere.active_froxel_view(),
-                    ),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 9,
-                    resource: wgpu::BindingResource::TextureView(self.atmosphere.starfield_view()),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 10,
-                    resource: wgpu::BindingResource::Sampler(
-                        self.atmosphere.linear_clamp_sampler(),
-                    ),
-                },
-            ],
-        });
-
-        let clouds_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("graph clouds bg"),
-            layout: &self.graph_pipelines.clouds_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: self.overlay_params.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::TextureView(curr_pd_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: wgpu::BindingResource::TextureView(&self.graph_textures.hdr_b_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: wgpu::BindingResource::TextureView(&self.graph_textures.hdr_c_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 4,
-                    resource: self.atmosphere.params_buffer().as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 5,
-                    resource: wgpu::BindingResource::TextureView(
-                        self.atmosphere.transmittance_view(),
-                    ),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 6,
-                    resource: wgpu::BindingResource::TextureView(self.atmosphere.weather_view()),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 7,
-                    resource: wgpu::BindingResource::TextureView(self.atmosphere.cloud_base_view()),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 8,
-                    resource: wgpu::BindingResource::TextureView(
-                        self.atmosphere.cloud_detail_view(),
-                    ),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 9,
-                    resource: wgpu::BindingResource::Sampler(
-                        self.atmosphere.linear_clamp_sampler(),
-                    ),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 10,
-                    resource: wgpu::BindingResource::Sampler(
-                        self.atmosphere.linear_repeat_sampler(),
-                    ),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 14,
-                    resource: wgpu::BindingResource::TextureView(self.stbn.view()),
-                },
-            ],
-        });
-
-        let volumetric_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("graph volumetric bg"),
-            layout: &self.graph_pipelines.volumetric_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: self.overlay_params.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: scene_buffer.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: wgpu::BindingResource::TextureView(curr_pd_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: wgpu::BindingResource::TextureView(&self.graph_textures.vol_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 4,
-                    resource: self.atmosphere.params_buffer().as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 5,
-                    resource: wgpu::BindingResource::TextureView(
-                        self.atmosphere.transmittance_view(),
-                    ),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 6,
-                    resource: wgpu::BindingResource::Sampler(
-                        self.atmosphere.linear_clamp_sampler(),
-                    ),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 14,
-                    resource: wgpu::BindingResource::TextureView(self.stbn.view()),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 15,
-                    resource: self.material_palette.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 16,
-                    resource: dyn_bodies_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 17,
-                    resource: dyn_bvh_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 18,
-                    resource: dyn_s64_buf.as_entire_binding(),
-                },
-            ],
-        });
-
         let mut dispatch_step = |encoder: &mut wgpu::CommandEncoder,
                                  label: &str,
                                  pipeline: &wgpu::ComputePipeline,
@@ -4467,257 +3729,285 @@ impl ComputePresenter {
             cpass.dispatch_workgroups(extent.0.div_ceil(8), extent.1.div_ceil(8), 1);
         };
 
-        let shadow_pipeline = if self.history_valid && !self.pending_history_reset {
-            &self.graph_pipelines.shadow_1tap
-        } else {
-            &self.graph_pipelines.shadow
-        };
-        dispatch_step(encoder, "shadow", shadow_pipeline, &shadow_bg, extents.full);
-        #[expect(clippy::cast_precision_loss)]
-        let cam_world_m = [
-            self.camera_origin[0] as f32 + self.camera_offset[0],
-            self.camera_origin[1] as f32 + self.camera_offset[1],
-            self.camera_origin[2] as f32 + self.camera_offset[2],
-        ];
-        let (di_tiles_w, di_tiles_h) = self.graph_textures.di_active_tiles_dims;
-        encoder.copy_buffer_to_texture(
-            wgpu::TexelCopyBufferInfo {
-                buffer: &self.graph_textures.di_active_tiles_zero,
-                layout: wgpu::TexelCopyBufferLayout {
-                    offset: 0,
-                    bytes_per_row: Some(self.graph_textures.di_active_tiles_bytes_per_row),
-                    rows_per_image: Some(di_tiles_h),
-                },
-            },
-            wgpu::TexelCopyTextureInfo {
-                texture: &self.graph_textures.di_active_tiles[curr_hist],
-                mip_level: 0,
-                origin: wgpu::Origin3d::ZERO,
-                aspect: wgpu::TextureAspect::All,
-            },
-            wgpu::Extent3d {
-                width: di_tiles_w,
-                height: di_tiles_h,
-                depth_or_array_layers: 1,
-            },
-        );
-        if self.light_table.has_emissives_within(cam_world_m, 96.0) {
+        if self.atmosphere.has_clouds() {
             dispatch_step(
                 encoder,
-                "restir_di_temporal",
-                &self.graph_pipelines.restir_di_temporal,
-                &restir_di_temporal_bg,
+                "cloud_light",
+                &self.graph_pipelines.cloud_light,
+                &bindings.cloud_light,
+                (
+                    crate::atmosphere::CLOUD_LIGHT_SIZE,
+                    crate::atmosphere::CLOUD_LIGHT_SIZE,
+                ),
+            );
+        }
+        // Water consumes the primary hit, the cloud light field and the
+        // scene directly. Its output covers every pixel of a submerged view.
+        if lighting.is_some() || !self.submerged || self.graph_textures.lighting_pending {
+            let shadow_pipeline = if self.history_valid && !self.pending_history_reset {
+                &self.graph_pipelines.shadow_1tap
+            } else {
+                &self.graph_pipelines.shadow
+            };
+            dispatch_step(
+                encoder,
+                "shadow",
+                shadow_pipeline,
+                &bindings.shadow,
+                extents.full,
+            );
+            #[expect(clippy::cast_precision_loss)]
+            let cam_world_m = [
+                self.camera_origin[0] as f32 + self.camera_offset[0],
+                self.camera_origin[1] as f32 + self.camera_offset[1],
+                self.camera_origin[2] as f32 + self.camera_offset[2],
+            ];
+            let (di_tiles_w, di_tiles_h) = self.graph_textures.di_active_tiles_dims;
+            encoder.copy_buffer_to_texture(
+                wgpu::TexelCopyBufferInfo {
+                    buffer: &self.graph_textures.di_active_tiles_zero,
+                    layout: wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(self.graph_textures.di_active_tiles_bytes_per_row),
+                        rows_per_image: Some(di_tiles_h),
+                    },
+                },
+                wgpu::TexelCopyTextureInfo {
+                    texture: &self.graph_textures.di_active_tiles[curr_hist],
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                wgpu::Extent3d {
+                    width: di_tiles_w,
+                    height: di_tiles_h,
+                    depth_or_array_layers: 1,
+                },
+            );
+            if self.light_table.has_emissives_within(cam_world_m, 96.0) {
+                dispatch_step(
+                    encoder,
+                    "restir_di_temporal",
+                    &self.graph_pipelines.restir_di_temporal,
+                    &bindings.restir_di_temporal,
+                    extents.full,
+                );
+            }
+            dispatch_step(
+                encoder,
+                "restir_di_spatial",
+                &self.graph_pipelines.restir_di_spatial,
+                &bindings.restir_di_spatial,
+                extents.full,
+            );
+            if self.history_valid && !self.pending_history_reset {
+                let half_checker = (extents.half.0.div_ceil(2), extents.half.1);
+                dispatch_step(
+                    encoder,
+                    "gi_temporal_checker",
+                    &self.graph_pipelines.gi_temporal_checker,
+                    &bindings.gi_temporal_res,
+                    half_checker,
+                );
+                dispatch_step(
+                    encoder,
+                    "gi_temporal_reproject",
+                    &self.graph_pipelines.gi_temporal_reproject,
+                    &bindings.gi_temporal_res,
+                    half_checker,
+                );
+            } else {
+                dispatch_step(
+                    encoder,
+                    "gi_temporal",
+                    &self.graph_pipelines.gi_temporal,
+                    &bindings.gi_temporal_res,
+                    extents.half,
+                );
+            }
+            dispatch_step(
+                encoder,
+                "gi_spatial",
+                &self.graph_pipelines.gi_spatial,
+                &bindings.gi_spatial_res,
+                extents.half,
+            );
+            dispatch_step(
+                encoder,
+                "denoise_gi_temporal",
+                &self.graph_pipelines.denoise_temporal,
+                &bindings.gi_temporal,
+                extents.half,
+            );
+            for bg in &bindings.gi_spatial[..denoise_passes] {
+                dispatch_step(
+                    encoder,
+                    "denoise_gi_spatial",
+                    &self.graph_pipelines.denoise_spatial,
+                    bg,
+                    extents.half,
+                );
+            }
+            if denoise_passes.is_multiple_of(2) {
+                encoder.copy_texture_to_texture(
+                    self.graph_textures.gi.as_image_copy(),
+                    self.graph_textures.gi_denoised.as_image_copy(),
+                    wgpu::Extent3d {
+                        width: extents.half.0,
+                        height: extents.half.1,
+                        depth_or_array_layers: 1,
+                    },
+                );
+            }
+            dispatch_step(
+                encoder,
+                "reflect",
+                &self.graph_pipelines.reflect,
+                &bindings.reflect,
+                extents.half,
+            );
+            dispatch_step(
+                encoder,
+                "denoise_reflect_temporal",
+                &self.graph_pipelines.denoise_temporal,
+                &bindings.reflect_temporal,
+                extents.half,
+            );
+            dispatch_step(
+                encoder,
+                "denoise_reflect_spatial",
+                &self.graph_pipelines.denoise_spatial,
+                &bindings.reflect_spatial,
+                extents.half,
+            );
+            dispatch_step(
+                encoder,
+                "sss",
+                &self.graph_pipelines.sss,
+                &bindings.sss,
+                extents.half,
+            );
+            dispatch_step(
+                encoder,
+                "shade",
+                &self.graph_pipelines.shade,
+                &bindings.shade,
+                extents.full,
+            );
+            if let Some(copy) = lighting {
+                encoder.copy_texture_to_buffer(
+                    copy.source.as_image_copy(),
+                    copy.target,
+                    copy.extent,
+                );
+            }
+        } else {
+            dispatch_step(
+                encoder,
+                "submerged_material",
+                &self.graph_pipelines.submerged_material,
+                &bindings.restir_di_spatial,
+                extents.full,
+            );
+        }
+        if self.submerged {
+            dispatch_step(
+                encoder,
+                "underwater_light",
+                &self.graph_pipelines.underwater_light,
+                &bindings.water,
+                (1, 1),
+            );
+        }
+        // Each lane visits one 2x2 quad of a 16x8 interface tile.
+        let interface_tiles = (extents.full.0.div_ceil(2), extents.full.1);
+        dispatch_step(
+            encoder,
+            "water",
+            &self.graph_pipelines.water[usize::from(self.submerged)],
+            &bindings.water,
+            interface_tiles,
+        );
+        if let Some(pipeline) = &self.graph_pipelines.crystal {
+            // Four rows of 2x3 groups cover twelve pixels at the high
+            // tier's sampling floor. Other crystal tiles use water's 2x2 layout.
+            let tiles = if self.water_pair_fraction() == 0.0 && self.quality.reflection_bounces > 1
+            {
+                (interface_tiles.0, (interface_tiles.1 * 2).div_ceil(3))
+            } else {
+                interface_tiles
+            };
+            dispatch_step(encoder, "crystal", pipeline, &bindings.water, tiles);
+        }
+        // Air and clouds ping-pong back to the same HDR image. A
+        // submerged ray integrates its own medium all the way to the eye.
+        if !self.submerged {
+            dispatch_step(
+                encoder,
+                "atmosphere",
+                &self.graph_pipelines.atmosphere,
+                &bindings.atmosphere[self.atmosphere.froxel_index()],
+                extents.full,
+            );
+            dispatch_step(
+                encoder,
+                "clouds",
+                &self.graph_pipelines.clouds,
+                &bindings.clouds,
                 extents.full,
             );
         }
         dispatch_step(
             encoder,
-            "restir_di_spatial",
-            &self.graph_pipelines.restir_di_spatial,
-            &restir_di_spatial_bg,
-            extents.full,
-        );
-        if self.history_valid && !self.pending_history_reset {
-            let half_checker = (extents.half.0.div_ceil(2), extents.half.1);
-            dispatch_step(
-                encoder,
-                "gi_temporal_checker",
-                &self.graph_pipelines.gi_temporal_checker,
-                &gi_temporal_res_bg,
-                half_checker,
-            );
-            dispatch_step(
-                encoder,
-                "gi_temporal_reproject",
-                &self.graph_pipelines.gi_temporal_reproject,
-                &gi_temporal_res_bg,
-                half_checker,
-            );
-        } else {
-            dispatch_step(
-                encoder,
-                "gi_temporal",
-                &self.graph_pipelines.gi_temporal,
-                &gi_temporal_res_bg,
-                extents.half,
-            );
-        }
-        dispatch_step(
-            encoder,
-            "gi_spatial",
-            &self.graph_pipelines.gi_spatial,
-            &gi_spatial_res_bg,
-            extents.half,
-        );
-        dispatch_step(
-            encoder,
-            "denoise_gi_temporal",
-            &self.graph_pipelines.denoise_temporal,
-            &gi_temporal_bg,
-            extents.half,
-        );
-        for bg in &gi_spatial_bgs {
-            dispatch_step(
-                encoder,
-                "denoise_gi_spatial",
-                &self.graph_pipelines.denoise_spatial,
-                bg,
-                extents.half,
-            );
-        }
-        if denoise_passes.is_multiple_of(2) {
-            encoder.copy_texture_to_texture(
-                self.graph_textures.gi.as_image_copy(),
-                self.graph_textures.gi_denoised.as_image_copy(),
-                wgpu::Extent3d {
-                    width: extents.half.0,
-                    height: extents.half.1,
-                    depth_or_array_layers: 1,
-                },
-            );
-        }
-        dispatch_step(
-            encoder,
-            "reflect",
-            &self.graph_pipelines.reflect,
-            &reflect_bg,
-            extents.half,
-        );
-        dispatch_step(
-            encoder,
-            "denoise_reflect_temporal",
-            &self.graph_pipelines.denoise_temporal,
-            &reflect_temporal_bg,
-            extents.half,
-        );
-        dispatch_step(
-            encoder,
-            "denoise_reflect_spatial",
-            &self.graph_pipelines.denoise_spatial,
-            &reflect_spatial_bg,
-            extents.half,
-        );
-        dispatch_step(
-            encoder,
-            "sss",
-            &self.graph_pipelines.sss,
-            &sss_bg,
-            extents.half,
-        );
-        dispatch_step(
-            encoder,
-            "shade",
-            &self.graph_pipelines.shade,
-            &shade_bg,
-            extents.full,
-        );
-        dispatch_step(
-            encoder,
-            "water",
-            &self.graph_pipelines.water,
-            &water_bg,
-            // Each 16x8 water workgroup covers two adjacent 8x8 tiles.
-            (extents.full.0.div_ceil(2), extents.full.1),
-        );
-        dispatch_step(
-            encoder,
-            "atmosphere",
-            &self.graph_pipelines.atmosphere,
-            &atmosphere_bg,
-            extents.full,
-        );
-        dispatch_step(
-            encoder,
-            "clouds",
-            &self.graph_pipelines.clouds,
-            &clouds_bg,
-            extents.full,
-        );
-        dispatch_step(
-            encoder,
             "volumetric",
             &self.graph_pipelines.volumetric,
-            &volumetric_bg,
+            &bindings.volumetric,
             extents.quarter,
         );
     }
 
-    #[expect(
-        clippy::too_many_lines,
-        reason = "explicit bind-group wiring for 64-bin exposure histogram, multi-mip bloom pyramid, and composite"
-    )]
     fn encode_post_passes(
-        &self,
+        &mut self,
         device: &wgpu::Device,
         encoder: &mut wgpu::CommandEncoder,
         extents: ActiveSubExtents,
         particles_rendered: bool,
         mut profiler: Option<&mut PassTimestampRecorder>,
     ) {
-        let final_hdr_view = if particles_rendered {
-            &self.graph_textures.hdr_b_view
-        } else {
-            &self.graph_textures.hdr_c_view
-        };
+        self.prepare_post_bindings(device, particles_rendered);
+        let bindings = self.graph_textures.bindings.post[self.history_index]
+            [usize::from(particles_rendered)]
+        .as_ref()
+        .expect("prepared post bindings");
         // 1. 64-bin parallel log-luminance histogram + dt-scaled asymmetric pupil adaptation.
-        encoder.clear_buffer(&self.exposure_histogram, 0, None);
-        let exposure_hist_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("graph exposure histogram bg"),
-            layout: &self.graph_pipelines.exposure_histogram_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: self.overlay_params.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::TextureView(final_hdr_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: self.exposure_histogram.as_entire_binding(),
-                },
-            ],
-        });
-        {
-            let timestamp_writes = profiler
-                .as_deref_mut()
-                .and_then(|p| p.next_writes("exposure_histogram"));
-            let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("exposure_histogram"),
-                timestamp_writes,
-            });
-            cpass.set_pipeline(&self.graph_pipelines.exposure_histogram);
-            cpass.set_bind_group(0, &exposure_hist_bg, &[]);
-            cpass.dispatch_workgroups(extents.full.0.div_ceil(32), extents.full.1.div_ceil(32), 1);
-        }
+        if self.delta_time_s > 0.0 {
+            encoder.clear_buffer(&self.exposure_histogram, 0, None);
+            {
+                let timestamp_writes = profiler
+                    .as_deref_mut()
+                    .and_then(|p| p.next_writes("exposure_histogram"));
+                let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("exposure_histogram"),
+                    timestamp_writes,
+                });
+                cpass.set_pipeline(&self.graph_pipelines.exposure_histogram);
+                cpass.set_bind_group(0, &bindings.exposure_hist, &[]);
+                cpass.dispatch_workgroups(
+                    extents.full.0.div_ceil(32),
+                    extents.full.1.div_ceil(32),
+                    1,
+                );
+            }
 
-        let exposure_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("graph exposure bg"),
-            layout: &self.graph_pipelines.exposure_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: self.overlay_params.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: self.exposure_state.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: self.exposure_histogram.as_entire_binding(),
-                },
-            ],
-        });
-        {
-            let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("exposure_adapt"),
-                timestamp_writes: None,
-            });
-            cpass.set_pipeline(&self.graph_pipelines.exposure);
-            cpass.set_bind_group(0, &exposure_bg, &[]);
-            cpass.dispatch_workgroups(1, 1, 1);
+            {
+                let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("exposure_adapt"),
+                    timestamp_writes: None,
+                });
+                cpass.set_pipeline(&self.graph_pipelines.exposure);
+                cpass.set_bind_group(0, &bindings.exposure, &[]);
+                cpass.dispatch_workgroups(1, 1, 1);
+            }
         }
 
         let mut dispatch_step = |encoder: &mut wgpu::CommandEncoder,
@@ -4736,175 +4026,41 @@ impl ComputePresenter {
         };
 
         // 2. Tier-scaled 4/6-mip 13-tap bloom pyramid (`Standard = 4`, `High = 6`).
-        let bloom_mips = (self.quality.bloom_mips as usize).clamp(2, MAX_BLOOM_MIPS);
-        let bloom_extract_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("graph bloom_extract bg"),
-            layout: &self.graph_pipelines.bloom_extract_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: self.overlay_params.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::TextureView(final_hdr_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: wgpu::BindingResource::TextureView(
-                        &self.graph_textures.bloom_down_views[0],
-                    ),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: self.exposure_state.as_entire_binding(),
-                },
-            ],
-        });
+        let bloom_mips = bindings.down.len() + 1;
         dispatch_step(
             encoder,
             "bloom_extract",
             &self.graph_pipelines.bloom_extract,
-            &bloom_extract_bg,
+            &bindings.bloom_extract,
             extents.bloom_mips[0],
         );
 
         for level in 0..(bloom_mips - 1) {
-            let down_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("graph bloom_downsample bg"),
-                layout: &self.graph_pipelines.bloom_downsample_layout,
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: wgpu::BindingResource::TextureView(
-                            &self.graph_textures.bloom_down_views[level],
-                        ),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: wgpu::BindingResource::TextureView(
-                            &self.graph_textures.bloom_down_views[level + 1],
-                        ),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 2,
-                        resource: self.bloom_down_params[level].as_entire_binding(),
-                    },
-                ],
-            });
             dispatch_step(
                 encoder,
                 "bloom_downsample",
                 &self.graph_pipelines.bloom_downsample,
-                &down_bg,
+                &bindings.down[level],
                 extents.bloom_mips[level + 1],
             );
         }
 
         for level in (0..(bloom_mips - 1)).rev() {
-            let small_view = if level == bloom_mips - 2 {
-                &self.graph_textures.bloom_down_views[level + 1]
-            } else {
-                &self.graph_textures.bloom_up_views[level + 1]
-            };
-            let up_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("graph bloom_upsample bg"),
-                layout: &self.graph_pipelines.bloom_upsample_layout,
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: wgpu::BindingResource::TextureView(small_view),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: wgpu::BindingResource::TextureView(
-                            &self.graph_textures.bloom_down_views[level],
-                        ),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 2,
-                        resource: wgpu::BindingResource::TextureView(
-                            &self.graph_textures.bloom_up_views[level],
-                        ),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 3,
-                        resource: self.bloom_up_params[level].as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 4,
-                        resource: wgpu::BindingResource::Sampler(
-                            self.atmosphere.linear_clamp_sampler(),
-                        ),
-                    },
-                ],
-            });
             dispatch_step(
                 encoder,
                 "bloom_upsample",
                 &self.graph_pipelines.bloom_upsample,
-                &up_bg,
+                &bindings.up[level],
                 extents.bloom_mips[level],
             );
         }
 
         // 3. Final HDR/LDR composite.
-        let curr_hist = self.history_index;
-        let composite_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("graph composite bg"),
-            layout: &self.graph_pipelines.composite_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: self.overlay_params.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::TextureView(final_hdr_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: wgpu::BindingResource::TextureView(
-                        &self.graph_textures.bloom_up_views[0],
-                    ),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: wgpu::BindingResource::TextureView(&self.graph_textures.vol_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 4,
-                    resource: self.exposure_state.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 5,
-                    resource: wgpu::BindingResource::TextureView(&self.render_target_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 6,
-                    resource: wgpu::BindingResource::TextureView(
-                        &self.graph_textures.pos_depth_views[curr_hist],
-                    ),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 7,
-                    resource: wgpu::BindingResource::TextureView(
-                        &self.graph_textures.normal_material_views[curr_hist],
-                    ),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 8,
-                    resource: wgpu::BindingResource::Sampler(
-                        self.atmosphere.linear_clamp_sampler(),
-                    ),
-                },
-            ],
-        });
         dispatch_step(
             encoder,
             "composite",
             &self.graph_pipelines.composite,
-            &composite_bg,
+            &bindings.composite,
             extents.full,
         );
     }
@@ -4943,11 +4099,41 @@ impl ComputePresenter {
                 depth_or_array_layers: 1,
             },
         );
-        self.probe_readback.encode(&mut encoder, &self.probe);
-
-        queue.submit(Some(encoder.finish()));
-        self.probe_readback.start_mapping();
+        self.submit_with_probe(queue, encoder);
         self.gpu_timer.submitted(queue);
+    }
+
+    fn submit_with_probe(
+        &mut self,
+        queue: &wgpu::Queue,
+        mut encoder: wgpu::CommandEncoder,
+    ) -> wgpu::SubmissionIndex {
+        self.probe_readback.encode(&mut encoder, &self.probe);
+        let submission = queue.submit(Some(encoder.finish()));
+        self.probe_readback.start_mapping();
+        submission
+    }
+
+    /// Submit the unjittered crosshair ray without advancing the frame history.
+    ///
+    /// For headless scene checks. Poll the returned submission and use
+    /// [`Self::collect_interaction_probe`] to read the result. Interactive
+    /// frames already include this dispatch in their primary visibility pass.
+    pub fn submit_interaction_probe(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+    ) -> wgpu::SubmissionIndex {
+        self.sync_view_bodies(device, queue);
+        self.write_overlay_params(queue);
+        self.prepare_scene_bindings(device);
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("interaction probe"),
+        });
+        // Invocation (0,0) traces the centre ray. Other invocations in the
+        // first group only touch the next frame's scratch G-buffer.
+        self.encode_raymarch(&mut encoder, None, [1, 1]);
+        self.submit_with_probe(queue, encoder)
     }
 }
 
@@ -5099,57 +4285,14 @@ impl ComputePresenter {
     ) -> (u32, u32, Vec<[f32; 4]>) {
         let half_w = (self.render_width / 2).max(1);
         let half_h = (self.render_height / 2).max(1);
-        let bpr = align_to(half_w * 8, wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
-        let size = u64::from(bpr) * u64::from(half_h);
-        let readback = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("gi denoised readback"),
-            size,
-            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("gi denoised readback encoder"),
-        });
-        self.encode_compute_only(device, queue, &mut encoder, IN_GAME_PRESET);
-        encoder.copy_texture_to_buffer(
-            wgpu::TexelCopyTextureInfo {
-                texture: &self.graph_textures.gi_denoised,
-                mip_level: 0,
-                origin: wgpu::Origin3d::ZERO,
-                aspect: wgpu::TextureAspect::All,
-            },
-            wgpu::TexelCopyBufferInfo {
-                buffer: &readback,
-                layout: wgpu::TexelCopyBufferLayout {
-                    offset: 0,
-                    bytes_per_row: Some(bpr),
-                    rows_per_image: Some(half_h),
-                },
-            },
-            wgpu::Extent3d {
-                width: half_w,
-                height: half_h,
-                depth_or_array_layers: 1,
-            },
-        );
-        queue.submit(Some(encoder.finish()));
-        self.gpu_timer.submitted(queue);
-
-        let bytes = map_read_buffer_blocking(device, &readback);
-        let mut rgba = Vec::with_capacity((half_w * half_h) as usize);
-        for y in 0..half_h {
-            let row_start = (y * bpr) as usize;
-            let row = &bytes[row_start..row_start + (half_w * 8) as usize];
-            for px in row.as_chunks::<8>().0 {
-                rgba.push([
-                    f16_to_f32(u16::from_le_bytes([px[0], px[1]])),
-                    f16_to_f32(u16::from_le_bytes([px[2], px[3]])),
-                    f16_to_f32(u16::from_le_bytes([px[4], px[5]])),
-                    f16_to_f32(u16::from_le_bytes([px[6], px[7]])),
-                ]);
-            }
-        }
-        (half_w, half_h, rgba)
+        self.render_and_readback_rgba16f_texture(
+            device,
+            queue,
+            half_w,
+            half_h,
+            "gi denoised readback",
+            |t| &t.gi_denoised,
+        )
     }
 
     fn render_and_readback_rgba16f_texture(
@@ -5171,16 +4314,9 @@ impl ComputePresenter {
         });
         let mut encoder =
             device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some(label) });
-        self.encode_compute_only(device, queue, &mut encoder, IN_GAME_PRESET);
-        let texture = select_tex(&self.graph_textures);
-        encoder.copy_texture_to_buffer(
-            wgpu::TexelCopyTextureInfo {
-                texture,
-                mip_level: 0,
-                origin: wgpu::Origin3d::ZERO,
-                aspect: wgpu::TextureAspect::All,
-            },
-            wgpu::TexelCopyBufferInfo {
+        let copy = LightingReadback {
+            source: select_tex(&self.graph_textures).clone(),
+            target: wgpu::TexelCopyBufferInfo {
                 buffer: &readback,
                 layout: wgpu::TexelCopyBufferLayout {
                     offset: 0,
@@ -5188,10 +4324,20 @@ impl ComputePresenter {
                     rows_per_image: Some(height),
                 },
             },
-            wgpu::Extent3d {
+            extent: wgpu::Extent3d {
                 width,
                 height,
                 depth_or_array_layers: 1,
+            },
+        };
+        self.encode_frame(
+            device,
+            queue,
+            &mut encoder,
+            IN_GAME_PRESET,
+            FrameDiagnostics {
+                profiler: None,
+                lighting: Some(copy),
             },
         );
         queue.submit(Some(encoder.finish()));
@@ -5281,12 +4427,12 @@ impl ComputePresenter {
         let w = self.render_width;
         let h = self.render_height;
         self.render_and_readback_rgba16f_texture(device, queue, w, h, "hdr shaded readback", |t| {
-            &t.hdr_a
+            &t.hdr_scratch
         })
     }
 
     /// Execute an in-game frame and read back the pre-post-process linear HDR
-    /// radiance buffer (`hdr_a`, output of `shade.wgsl` before atmosphere/bloom/
+    /// radiance buffer (output of `shade.wgsl` before atmosphere/bloom/
     /// exposure/tonemapping) for physical transport verification against the
     /// path-traced reference.
     pub fn render_and_readback_hdr_lit(
@@ -5294,11 +4440,7 @@ impl ComputePresenter {
         device: &wgpu::Device,
         queue: &wgpu::Queue,
     ) -> (u32, u32, Vec<[f32; 4]>) {
-        let w = self.render_width;
-        let h = self.render_height;
-        self.render_and_readback_rgba16f_texture(device, queue, w, h, "hdr_lit readback", |t| {
-            &t.hdr_a
-        })
+        self.render_and_readback_hdr_shaded(device, queue)
     }
 
     /// Execute an in-game frame and read back the full-resolution `ReSTIR` DI
@@ -5404,6 +4546,7 @@ impl ComputePresenter {
         ReferenceCamera {
             origin: self.camera_origin,
             offset: self.camera_offset,
+            frame: self.camera_frame,
             yaw_radians: self.camera_angles[0],
             pitch_radians: self.camera_angles[1],
             fov_degrees: self.camera_fov_degrees,
@@ -5516,7 +4659,7 @@ impl ComputePresenter {
     }
 
     /// Execute the real-time compute graph and read back the pre-post-processing
-    /// linear-HDR radiance buffer (`hdr_b`, directly after shading and
+    /// linear-HDR radiance buffer (directly after shading and
     /// atmosphere, before bloom, eye adaptation, tone mapping, and upscaling).
     ///
     /// # Panics
@@ -5536,10 +4679,10 @@ impl ComputePresenter {
             label: Some("linear hdr readback encoder"),
         });
         self.encode_compute_only(device, queue, &mut encoder, preset);
-        let final_hdr_tex = if self.last_final_hdr_is_b {
-            &self.graph_textures.hdr_b
+        let final_hdr_tex = if self.last_frame_has_particles {
+            &self.graph_textures.hdr_scratch
         } else {
-            &self.graph_textures.hdr_c
+            &self.graph_textures.hdr_scene
         };
         let image = Self::readback_rgba16f_texture(
             device,
@@ -5548,7 +4691,7 @@ impl ComputePresenter {
             final_hdr_tex,
             self.render_width,
             self.render_height,
-            "graph hdr_b readback",
+            "scene HDR readback",
         );
         self.gpu_timer.submitted(queue);
         image
@@ -5596,40 +4739,7 @@ impl ComputePresenter {
     /// Panics if GPU staging buffer mapping fails.
     #[must_use]
     pub fn read_exposure_state(&self, device: &wgpu::Device, queue: &wgpu::Queue) -> f32 {
-        let readback = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("exposure state readback"),
-            size: 16,
-            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("exposure readback encoder"),
-        });
-        encoder.copy_buffer_to_buffer(&self.exposure_state, 0, &readback, 0, 16);
-        queue.submit(Some(encoder.finish()));
-
-        let slice = readback.slice(..);
-        let mapped = std::sync::Arc::new(std::sync::Mutex::new(None));
-        let mapped_clone = mapped.clone();
-        slice.map_async(wgpu::MapMode::Read, move |result| {
-            *mapped_clone
-                .lock()
-                .expect("exposure readback callback lock poisoned") = Some(result);
-        });
-        let _ = device.poll(wgpu::PollType::wait_indefinitely());
-        mapped
-            .lock()
-            .expect("exposure readback result lock poisoned")
-            .take()
-            .expect("exposure readback callback did not run")
-            .expect("exposure readback failed");
-
-        let bytes = slice.get_mapped_range();
-        let state: &[f32] = cast_slice(&bytes);
-        let value = state[0];
-        drop(bytes);
-        readback.unmap();
-        value
+        self.readback_exposure_state(device, queue)[0]
     }
 
     /// Reset the persisted eye-adaptation state (useful for deterministic step
@@ -5651,15 +4761,22 @@ impl ComputePresenter {
     /// Capture a high-quality path-traced reference frame of the currently
     /// loaded scene, camera, material palette, and planet impostors (used by
     /// Screenshot Mode and reference validation).
-    #[must_use]
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the reference image could not be fully accumulated or read.
     pub fn capture_reference_screenshot(
         &self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         config: &ReferenceConfig,
-    ) -> LinearHdrImage {
+    ) -> Result<ReferenceScreenshot, crate::reference::ReferenceError> {
         let renderer = ReferenceRenderer::new(device);
-        renderer.render_presenter_scene(device, queue, self, config)
+        let export = ReferenceConfig {
+            exposure: config.exposure * self.exposure,
+            ..*config
+        };
+        renderer.render_presenter(device, queue, self, &export, Some(&self.exposure_state))
     }
 
     /// The freshest interaction probe the GPU has handed back, without waiting
@@ -5675,7 +4792,7 @@ impl ComputePresenter {
     }
 
     /// Execute an in-game frame and read back the pre-composite linear HDR
-    /// buffer (`hdr_b`, `Rgba16Float`) decoded to `[f32; 4]` per render pixel.
+    /// buffer (`Rgba16Float`) decoded to `[f32; 4]` per render pixel.
     pub fn render_and_readback_hdr_buffer(
         &mut self,
         device: &wgpu::Device,
@@ -5687,10 +4804,10 @@ impl ComputePresenter {
             label: Some("hdr buffer readback encoder"),
         });
         self.encode_compute_only(device, queue, &mut encoder, IN_GAME_PRESET);
-        let final_hdr_tex = if self.last_final_hdr_is_b {
-            &self.graph_textures.hdr_b
+        let final_hdr_tex = if self.last_frame_has_particles {
+            &self.graph_textures.hdr_scratch
         } else {
-            &self.graph_textures.hdr_c
+            &self.graph_textures.hdr_scene
         };
         let rgba = readback_rgba16f_texture(device, queue, encoder, final_hdr_tex, w, h);
         self.gpu_timer.submitted(queue);
@@ -5909,8 +5026,14 @@ impl GpuContext {
     }
     /// Render the active world through the built-in `REFERENCE_MODE` compute
     /// path tracer for pause-menu Screenshot Mode.
-    #[must_use]
-    pub fn capture_reference_screenshot(&self, config: &ReferenceConfig) -> LinearHdrImage {
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the reference image could not be fully accumulated or read.
+    pub fn capture_reference_screenshot(
+        &self,
+        config: &ReferenceConfig,
+    ) -> Result<ReferenceScreenshot, crate::reference::ReferenceError> {
         self.presenter
             .capture_reference_screenshot(&self.device, &self.queue, config)
     }

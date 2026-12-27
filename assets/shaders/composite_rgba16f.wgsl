@@ -2,6 +2,7 @@
 // Bypasses LDR [0, 1] AgX clamping and writes exposure-scaled linear scRGB
 // radiance directly so highlights retain HDR headroom above 1.0.
 
+//!include "common/radiance.wgsl"
 //!include "common/types.wgsl"
 //!include "common/tonemap.wgsl"
 //!include "common/selection.wgsl"
@@ -24,7 +25,6 @@ struct ExposureState {
 @group(0) @binding(8) var linear_sampler: sampler;
 
 const BLOOM_INTENSITY: f32 = 0.045;
-const MAX_F16_RADIANCE: f32 = 65504.0;
 
 @compute @workgroup_size(8, 8, 1)
 fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
@@ -71,7 +71,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         (f32(gid.x) + 0.5) / f32(params.width),
         (f32(gid.y) + 0.5) / f32(params.height),
     );
-    var scrgb = clamp(exposed * vignette(uv), vec3<f32>(0.0), vec3<f32>(MAX_F16_RADIANCE));
+    var scrgb = half_radiance(exposed * vignette(uv));
     let pos_depth = textureLoad(pos_depth_in, coord, 0);
     let normal_material = textureLoad(normal_material_in, coord, 0);
     scrgb = apply_voxel_selection_outline(scrgb, pos_depth, normal_material, true);

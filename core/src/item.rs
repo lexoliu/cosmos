@@ -2,7 +2,7 @@ use bitcode::{Decode, Encode};
 use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
 
-use crate::text::GameStr;
+use crate::text::{GameSlice, GameStr, static_slice};
 use crate::voxel::MaterialId;
 
 /// Registry index identifying an item definition.
@@ -120,6 +120,10 @@ pub struct ItemDef {
     pub max_stack: u16,
     /// Associated voxel material, if any.
     pub material: Option<MaterialId>,
+    /// Additional natural materials that yield this item when gathered.
+    /// Placement and crafting always use the canonical material above.
+    #[serde(default, skip_serializing_if = "<[MaterialId]>::is_empty")]
+    pub harvest_from: GameSlice<MaterialId>,
 }
 
 /// Concrete item stack stored in an inventory slot or cursor.
@@ -153,6 +157,7 @@ pub struct Inventory {
 pub struct ItemRegistry {
     items: Vec<ItemDef>,
     by_name: FxHashMap<String, ItemId>,
+    by_material: FxHashMap<MaterialId, ItemId>,
 }
 
 /// Compile-time static representation of an [`ItemDef`].
@@ -166,6 +171,8 @@ pub struct StaticItemDef {
     pub max_stack: u16,
     /// Associated voxel material, if any.
     pub material: Option<MaterialId>,
+    /// Natural material variants harvested as this item.
+    pub harvest_from: &'static [MaterialId],
 }
 
 impl ItemRegistry {
@@ -183,6 +190,7 @@ impl ItemRegistry {
                 kind: item.kind.clone(),
                 max_stack: item.max_stack,
                 material: item.material,
+                harvest_from: static_slice(item.harvest_from),
             })
             .collect();
         Self::new(owned)
@@ -193,11 +201,12 @@ impl ItemRegistry {
     /// # Panics
     ///
     /// Panics if the registry exceeds `u16::MAX` items, any item has an empty or
-    /// duplicate name, `max_stack == 0`, mismatched block material, or invalid tool/
+    /// duplicate name, `max_stack == 0`, mismatched block material, vacuum or conflicting harvest sources, or invalid tool/
     /// equipment stack/durability invariants.
     #[must_use]
     pub fn new(items: Vec<ItemDef>) -> Self {
         let mut by_name = FxHashMap::default();
+        let mut by_material = FxHashMap::default();
         for (index, item) in items.iter().enumerate() {
             let id = u16::try_from(index).expect("item registry index overflowed ItemId");
             assert!(!item.name.is_empty(), "item name must not be empty");
@@ -236,13 +245,24 @@ impl ItemRegistry {
                 }
                 ItemKind::Consumable { .. } | ItemKind::Component | ItemKind::Fuel { .. } => {}
             }
+            for source in item.material.iter().chain(item.harvest_from.iter()) {
+                assert_ne!(*source, 0, "vacuum cannot yield an item");
+                assert!(
+                    by_material.insert(*source, id).is_none(),
+                    "material {source} has conflicting item definitions"
+                );
+            }
             assert!(
                 by_name.insert(item.name.to_string(), id).is_none(),
                 "duplicate item name {}",
                 item.name
             );
         }
-        Self { items, by_name }
+        Self {
+            items,
+            by_name,
+            by_material,
+        }
     }
 
     /// Parses an item registry from TOML text containing `[[item]]` entries.
@@ -301,13 +321,21 @@ impl ItemRegistry {
         Some((id, &self.items[usize::from(id)]))
     }
 
-    /// Finds the first [`ItemId`] associated with `material`, if any.
+    /// Finds the item yielded by a canonical block or a natural variant.
     #[must_use]
     pub fn item_for_material(&self, material: MaterialId) -> Option<ItemId> {
-        self.items
-            .iter()
-            .position(|item| item.material == Some(material))
-            .and_then(|index| u16::try_from(index).ok())
+        self.by_material.get(&material).copied()
+    }
+
+    /// A harvest stack for a voxel or creature drop, including registered aliases.
+    #[must_use]
+    pub fn stack_for_material(&self, material: MaterialId, count: u16) -> Option<ItemStack> {
+        let item = self.item_for_material(material)?;
+        Some(ItemStack {
+            item,
+            count,
+            durability: self[item].default_durability(),
+        })
     }
 
     /// Returns the voxel [`MaterialId`] linked to `item`, if any.
@@ -811,6 +839,7 @@ mod tests {
             },
             max_stack: 1,
             material: None,
+            harvest_from: super::GameSlice::default(),
         }]);
         let mut inventory = Inventory::default_player();
         assert!(
@@ -843,6 +872,7 @@ mod tests {
             },
             max_stack: 1,
             material: None,
+            harvest_from: super::GameSlice::default(),
         }]);
         let mut inventory = Inventory::default_player();
         assert!(

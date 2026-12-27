@@ -14,7 +14,6 @@
 // Callers must include `common/scene.wgsl`, `common/camera.wgsl`,
 // `common/sky.wgsl`, and `common/material.wgsl` before this module.
 
-const SSS_SUN_RADIANCE: vec3<f32> = vec3<f32>(10.8, 9.8, 8.2);
 const SSS_INV_PI: f32 = 0.31830988618;
 const SSS_MAX_THICKNESS_M: f32 = 8.0;
 const SSS_MAX_STEPS: u32 = 16u;
@@ -128,9 +127,9 @@ fn evaluate_sss_with_sun_vis(
                 surface_world + geom_n * 0.005,
                 l,
                 32.0,
-            );
+            ) * cloud_visibility(surface_world, l);
         }
-        let sun_irradiance = SSS_SUN_RADIANCE * sun_strength() * SSS_INV_PI;
+        let sun_irradiance = params.solar * SSS_INV_PI;
         return max(
             sss_color * subsurface * exp(-1.5) * front_sun_vis * (front_wrap * 0.35) * sun_irradiance,
             vec3<f32>(0.0),
@@ -159,7 +158,8 @@ fn evaluate_sss_with_sun_vis(
         if (has_front_vis && dot(geom_n, l) > 0.0) {
             front_sun_vis = known_front_vis;
         } else {
-            front_sun_vis = trace_shadow_transmittance_coarse(surface_world + geom_n * 0.005, l, 32.0);
+            front_sun_vis = trace_shadow_transmittance_coarse(surface_world + geom_n * 0.005, l, 32.0)
+                * cloud_visibility(surface_world, l);
         }
     }
 
@@ -172,14 +172,15 @@ fn evaluate_sss_with_sun_vis(
         let forward_lobe = pow(clamp(dot(v, -h_back), 0.0, 1.0), 2.5);
         let back_drive = back_wrap * 0.65 + forward_lobe * max(dot(-geom_n, l) + subsurface, 0.0) * 0.45;
         if (back_drive > 1e-4) {
-            let back_vis = trace_shadow_transmittance_coarse(thick.exit_pos, l, 32.0);
+            let back_vis = trace_shadow_transmittance_coarse(thick.exit_pos, l, 32.0)
+                * cloud_visibility(thick.exit_pos, l);
             back_term = back_vis * back_drive;
         }
     }
 
     let is_foliage = material_is_porous_foliage(material);
     let back_scale = select(0.85, 0.50, is_foliage);
-    let sun_irradiance = SSS_SUN_RADIANCE * sun_strength() * SSS_INV_PI;
+    let sun_irradiance = params.solar * SSS_INV_PI;
     let sss_direct = sss_color
         * subsurface
         * transmittance
@@ -189,10 +190,14 @@ fn evaluate_sss_with_sun_vis(
     // Diffuse sky transmittance through thin slabs whose back face opens to air
     // (zero when backed by solid opaque matter so sealed interiors stay dark).
     var sss_ambient = vec3<f32>(0.0);
-    if (thick.exited_to_air) {
-        let sky_back = sky_radiance_indirect(-geom_n);
-        let amb_scale = select(0.15, 0.12, is_foliage);
-        sss_ambient = sss_color * subsurface * transmittance * sky_back * amb_scale;
+    if (thick.exited_to_air && any(params.sky_filter > vec3<f32>(0.0))) {
+        // Integrate the visible fraction of the back hemisphere. In a sealed
+        // chamber even a thin slab has no access to diffuse skylight.
+        let sky_fraction = 0.5 - 0.5 * dot(geom_n, params.local_up);
+        let probe = normalize(params.local_up - geom_n + 0.05 * params.local_up);
+        let sky_vis = trace_shadow_transmittance_coarse(thick.exit_pos, probe, 32.0);
+        let sky = sky_radiance_indirect(probe) * sky_fraction * sky_vis;
+        sss_ambient = sss_color * subsurface * transmittance * sky * back_scale;
     }
 
     return max(sss_direct + sss_ambient, vec3<f32>(0.0));

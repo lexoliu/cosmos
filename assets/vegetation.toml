@@ -17,7 +17,7 @@ growth_stages = [
 
 [[species]]
 name = "birch"
-trunk_material = 6
+trunk_material = 57
 leaf_material = 24
 min_spacing = 4
 biomes = ["grassland", "temperate_forest"]
@@ -33,27 +33,28 @@ growth_stages = [
 
 [[species]]
 name = "cactus"
-trunk_material = 6
-leaf_material = 6
+trunk_material = 59
+leaf_material = 0
 min_spacing = 8
 biomes = ["desert"]
 lsystem = { axiom = "F", iterations = 2, segment_length = 2, branch_angle = 0.55851, trunk_radius = 1, randomness = 0.05, rules = [
-  { symbol = "F", expansion = "FF[+F][-F]" },
+  { symbol = "F", expansion = "FF" },
 ] }
 canopy_algorithm = { attraction_points = 8, influence_radius = 2.0, kill_distance = 1.0, leaf_radius = 0 }
 growth_stages = [
-  { duration_ticks = 300, trunk_height = 2, canopy_radius = 0, lsystem_iterations = 1, min_light = 0.8, min_temperature = 300, water_per_tick = 0.01 },
+  { duration_ticks = 300, trunk_height = 3, canopy_radius = 0, lsystem_iterations = 1, min_light = 0.8, min_temperature = 300, water_per_tick = 0.01 },
   { duration_ticks = 700, trunk_height = 5, canopy_radius = 0, lsystem_iterations = 2, min_light = 0.8, min_temperature = 300, water_per_tick = 0.02 },
 ]
 
 [[species]]
 name = "frost_pine"
 trunk_material = 6
-leaf_material = 24
+leaf_material = 58
 min_spacing = 7
 biomes = ["boreal_forest", "snow_forest", "taiga"]
-lsystem = { axiom = "FA", iterations = 4, segment_length = 2, branch_angle = 0.24435, trunk_radius = 2, randomness = 0.07, rules = [
-  { symbol = "A", expansion = "F[+A][-A]FA" },
+lsystem = { axiom = "FA", iterations = 4, segment_length = 2, branch_angle = 1.309, trunk_radius = 2, randomness = 0.07, rules = [
+  { symbol = "A", expansion = "[+FB][-FB][&FB][^FB]/FA" },
+  { symbol = "B", expansion = "FB" },
 ] }
 canopy_algorithm = { attraction_points = 64, influence_radius = 4.0, kill_distance = 1.0, leaf_radius = 2 }
 growth_stages = [
@@ -65,11 +66,11 @@ growth_stages = [
 [[species]]
 name = "mangrove"
 trunk_material = 6
-leaf_material = 24
+leaf_material = 60
 min_spacing = 6
 biomes = ["tropical_forest", "swamp"]
-lsystem = { axiom = "FA", iterations = 3, segment_length = 2, branch_angle = 0.34907, trunk_radius = 2, randomness = 0.1, rules = [
-  { symbol = "A", expansion = "F[+FA][-FA]F" },
+lsystem = { axiom = "RRRRRFA", iterations = 3, segment_length = 2, branch_angle = 0.34907, trunk_radius = 2, randomness = 0.1, rules = [
+  { symbol = "A", expansion = "F[+FA][-FA]/F" },
 ] }
 canopy_algorithm = { attraction_points = 80, influence_radius = 5.5, kill_distance = 1.2, leaf_radius = 3 }
 growth_stages = [

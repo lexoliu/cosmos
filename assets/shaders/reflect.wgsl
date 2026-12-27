@@ -23,6 +23,10 @@
 
 @group(0) @binding(5) var surface_in: texture_2d<u32>;
 //!include "common/camera.wgsl"
+@group(0) @binding(6) var<uniform> atmo: AtmosphereParams;
+@group(0) @binding(8) var linear_sampler: sampler;
+//!include "common/cloud_projection.wgsl"
+//!include "common/cloud_light.wgsl"
 //!include "common/sky.wgsl"
 //!include "common/material.wgsl"
 //!include "common/noise.wgsl"
@@ -39,19 +43,18 @@ const REFL_BOUNCE2_MAX_DISTANCE: f32 = 48.0;
 /// hit surface (for bounce 1 or bounce 2).
 fn shade_reflection_hit_diffuse(hit: RayHit, hit_world: vec3<f32>) -> vec3<f32> {
     let hit_n = normalize(vec3<f32>(hit.normal));
-    let albedo = bounce_color(hit.material, hit_world);
-    let metallic = material_metallic_of(hit.material);
+    let albedo = bounce_color(hit, hit_world, hit_n);
     let emission = material_emission_of(hit.material);
 
     let l = sun_dir();
     let n_dot_l = max(dot(hit_n, l), 0.0);
     var sun_vis = vec3<f32>(0.0);
     if (n_dot_l > 0.0) {
-        sun_vis = trace_shadow_transmittance(hit_world + hit_n * 0.005, l, 48.0);
+        sun_vis = trace_shadow_transmittance(hit_world + hit_n * 0.005, l, 48.0) * cloud_visibility(hit_world, l);
     }
 
-    let diffuse_albedo = albedo * (1.0 - metallic) * (1.0 - fresnel_avg(surface_f0(hit.material, albedo)));
-    let direct = (diffuse_albedo * BRDF_INV_PI) * SUN_RADIANCE * sun_strength() * n_dot_l * sun_vis;
+    let diffuse_albedo = diffuse_reflectance(hit.material, albedo);
+    let direct = (diffuse_albedo * BRDF_INV_PI) * params.solar * n_dot_l * sun_vis;
 
     // Gate ambient sky fill on local outward sky visibility so reflective
     // surfaces inside sealed underground caves never leak outdoor daylight.
@@ -77,7 +80,7 @@ fn trace_reflection_radiance(
 ) -> vec3<f32> {
     let hit = trace_scene(origin, dir, max_dist);
     if (!hit.hit) {
-        return sky_radiance_indirect(dir);
+        return cloud_reflection(dir, sky_radiance_indirect(dir));
     }
 
     let hit_world = origin + dir * hit.distance;
@@ -86,10 +89,10 @@ fn trace_reflection_radiance(
     if (allow_second_bounce) {
         let hit_rough = material_roughness_of(hit.material);
         let hit_metal = material_metallic_of(hit.material);
-        if (hit_metal > 0.0 || hit_rough < 0.5) {
+        if (traces_reflection(hit_metal, hit_rough)) {
             let hit_n = normalize(vec3<f32>(hit.normal));
             let hit_v = -dir;
-            let hit_f0 = surface_f0(hit.material, bounce_color(hit.material, hit_world));
+            let hit_f0 = surface_f0(hit.material, bounce_color(hit, hit_world, hit_n));
             let u2 = stbn_vec2(pixel, params.frame_index, 3u);
             let s2 = sample_ggx_vndf(hit_n, hit_v, hit_rough, u2);
             let n2_dot_v2 = max(dot(hit_n, hit_v), 1e-4);
@@ -106,7 +109,7 @@ fn trace_reflection_radiance(
                 let hit2_world = hit_world + hit_n * 0.004 + bounce2_dir * hit2.distance;
                 li2 = shade_reflection_hit_diffuse(hit2, hit2_world);
             } else {
-                li2 = sky_radiance_indirect(bounce2_dir);
+                li2 = cloud_reflection(bounce2_dir, sky_radiance_indirect(bounce2_dir));
             }
 
             let v2_dot_h2 = max(dot(hit_v, s2.h), 0.0);
@@ -138,12 +141,11 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 
     let normal_material = textureLoad(normal_material_in, read, 0);
     let surface_material = unpack_gbuffer_material(normal_material.w);
-    let roughness = material_roughness_of(surface_material);
+    let surface = unpack_surface(textureLoad(surface_in, read, 0).xy);
     let metallic = material_metallic_of(surface_material);
 
     // The water pass traces its own wave-normal reflection.
-    if ((surface_material == params.water_material_id && material_opacity_of(surface_material) < 0.95)
-        || !(metallic > 0.0 || roughness < 0.5)) {
+    if (is_liquid_water(surface_material) || !traces_reflection(metallic, surface.roughness)) {
         textureStore(reflect_out, coord, vec4<f32>(0.0));
         return;
     }
@@ -153,14 +155,12 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let v = -ray_dir;
     let surface_world = camera_origin() + pos_depth.xyz;
 
-    let surface = unpack_surface(textureLoad(surface_in, read, 0).xy);
     let n = surface.normal;
-    let eff_roughness = surface.roughness;
     let f0 = surface_f0(surface_material, surface.color);
 
     // STBN-driven GGX VNDF importance sampling.
     let u = stbn_vec2(gid.xy, params.frame_index, 2u);
-    let sample = sample_ggx_vndf(n, v, eff_roughness, u);
+    let sample = sample_ggx_vndf(n, v, surface.roughness, u);
     let n_dot_v = max(dot(n, v), 1e-4);
     let v_dot_h = max(dot(v, sample.h), 0.0);
     let allow_second_bounce = params.reflection_bounces >= 2u;
@@ -189,7 +189,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 
     let fresnel = F_Schlick(v_dot_h, f0);
     let single_scatter = select(vec3<f32>(0.0), fresnel * sample.weight_g, valid_ss);
-    let multi_scatter = kulla_conty_indirect_ms(n_dot_v, eff_roughness, f0);
+    let multi_scatter = kulla_conty_indirect_ms(n_dot_v, surface.roughness, f0);
     let contribution = max((single_scatter + multi_scatter) * li, vec3<f32>(0.0));
 
     textureStore(reflect_out, coord, vec4<f32>(contribution, 1.0));

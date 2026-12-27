@@ -16,6 +16,8 @@ surface_pressure_pa = 101325.0
 surface_temperature_k = 288.0
 sea_level = 4992
 sea_material = 5
+# 120 Earth days of conductive cooling before the simulation starts.
+initial_ice = { material = 16, freezing_seconds = 10368000 }
 axial_tilt_rad = 0.4091
 rotation_period_seconds = 1200.0
 spawn_column = { x = 0, z = 0 }
@@ -47,7 +49,7 @@ axial_tilt_rad = 0.4363
 rotation_period_seconds = 1480.0
 spawn_column = { x = 60000, z = 0 }
 noise_params = { frequency = 0.014, amplitude = 18.0, octaves = 3, lacunarity = 2.1, gain = 0.48 }
-biome_table = ["desert", "savanna"]
+biome_table = ["desert", "stony_desert"]
 cave_params = { frequency = 0.03, threshold = -0.02, warp_amplitude = 14.0, min_depth = 18, max_depth = 120, lake_chance = 0.02, crystal_chance = 0.06, mushroom_chance = 0.0 }
 satellites = []
 
@@ -69,11 +71,13 @@ surface_pressure_pa = 85000.0
 surface_temperature_k = 205.0
 sea_level = 4696
 sea_material = 5
+# 120 Earth days of conductive cooling before the simulation starts.
+initial_ice = { material = 16, freezing_seconds = 10368000 }
 axial_tilt_rad = 0.5236
 rotation_period_seconds = 1800.0
 spawn_column = { x = -60000, z = 0 }
 noise_params = { frequency = 0.012, amplitude = 20.0, octaves = 4, lacunarity = 2.0, gain = 0.5 }
-biome_table = ["tundra", "boreal_forest", "snow_forest", "ice_desert", "taiga", "glacier"]
+biome_table = ["tundra", "ice_desert", "glacier"]
 cave_params = { frequency = 0.028, threshold = -0.04, warp_amplitude = 10.0, min_depth = 10, max_depth = 150, lake_chance = 0.18, crystal_chance = 0.12, mushroom_chance = 0.04 }
 satellites = []
 
@@ -98,7 +102,7 @@ axial_tilt_rad = 0.1745
 rotation_period_seconds = 960.0
 spawn_column = { x = 0, z = 60000 }
 noise_params = { frequency = 0.02, amplitude = 30.0, octaves = 5, lacunarity = 2.2, gain = 0.55 }
-biome_table = ["desert", "savanna", "ice_desert"]
+biome_table = ["volcanic_ash", "lava_field"]
 cave_params = { frequency = 0.04, threshold = -0.03, warp_amplitude = 15.0, min_depth = 8, max_depth = 160, lake_chance = 0.0, crystal_chance = 0.15, mushroom_chance = 0.0 }
 satellites = []
 
@@ -123,8 +127,8 @@ axial_tilt_rad = 0.6109
 rotation_period_seconds = 1080.0
 spawn_column = { x = 0, z = -60000 }
 noise_params = { frequency = 0.016, amplitude = 22.0, octaves = 4, lacunarity = 2.15, gain = 0.5 }
-biome_table = ["desert", "ice_desert", "glacier"]
-cave_params = { frequency = 0.032, threshold = -0.03, warp_amplitude = 11.0, min_depth = 14, max_depth = 132, lake_chance = 0.01, crystal_chance = 0.18, mushroom_chance = 0.02 }
+biome_table = ["mineral_badlands", "exposed_rock"]
+cave_params = { frequency = 0.032, threshold = -0.03, warp_amplitude = 11.0, min_depth = 14, max_depth = 132, lake_chance = 0.01, crystal_chance = 0.18, mushroom_chance = 0.0 }
 satellites = []
 
 [planets.gas_giant]
@@ -147,7 +151,7 @@ sea_material = 0
 axial_tilt_rad = 0.0541
 rotation_period_seconds = 600.0
 noise_params = { frequency = 0.004, amplitude = 48.0, octaves = 3, lacunarity = 2.0, gain = 0.5 }
-biome_table = ["ice_desert", "glacier"]
+biome_table = ["deep_ice", "deep_rock"]
 cave_params = { frequency = 0.02, threshold = 1.0, warp_amplitude = 0.0, min_depth = 0, max_depth = 0, lake_chance = 0.0, crystal_chance = 0.0, mushroom_chance = 0.0 }
 satellites = [
   { name = "europa_minor", orbit_radius_m = 52000.0, orbital_period_seconds = 9600.0, radius_m = 900, mass_kg = 2.4e16, inclination_rad = 0.03, initial_phase_rad = 1.2, surface_material = 16 },
@@ -174,6 +178,6 @@ axial_tilt_rad = 0.7854
 rotation_period_seconds = 420.0
 spawn_column = { x = -140000, z = 0 }
 noise_params = { frequency = 0.022, amplitude = 42.0, octaves = 4, lacunarity = 2.2, gain = 0.52 }
-biome_table = ["ice_desert", "desert"]
+biome_table = ["regolith", "impact_breccia"]
 cave_params = { frequency = 0.045, threshold = -0.05, warp_amplitude = 8.0, min_depth = 10, max_depth = 120, lake_chance = 0.0, crystal_chance = 0.22, mushroom_chance = 0.0 }
 satellites = []

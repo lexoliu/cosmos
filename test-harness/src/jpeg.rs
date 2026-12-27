@@ -122,10 +122,18 @@ pub async fn render_present_shader_to_frame(
     } = request;
     let gpu = HeadlessGpu::new().await?;
 
-    let planets = PlanetRegistry::from_toml_str(include_str!(concat!(
+    let materials = cosmos_core::material::MaterialRegistry::from_toml_str(include_str!(concat!(
         env!("CARGO_MANIFEST_DIR"),
-        "/../assets/planets.toml"
+        "/../assets/materials.toml"
     )))
+    .expect("parse materials.toml");
+    let planets = PlanetRegistry::from_toml_str(
+        include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../assets/planets.toml"
+        )),
+        &materials,
+    )
     .expect("parse planets.toml");
     let biomes = BiomeRegistry::from_toml_str(include_str!(concat!(
         env!("CARGO_MANIFEST_DIR"),
@@ -152,11 +160,6 @@ pub async fn render_present_shader_to_frame(
         "/../assets/behavior_trees.toml"
     )))
     .expect("parse behavior_trees.toml");
-    let materials = cosmos_core::material::MaterialRegistry::from_toml_str(include_str!(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../assets/materials.toml"
-    )))
-    .expect("parse materials.toml");
     let active_planet = planets.get_by_name("start").expect("start planet").clone();
     let mut world = GameWorld::new(planets, biomes, vegetation, pois, creatures, behaviors);
     world.prewarm_spawn_area(&active_planet, SpawnArea::new(1, 2));
@@ -198,8 +201,8 @@ pub async fn render_present_shader_to_frame(
         width,
         height,
     );
-    presenter.set_render_scale(&gpu.device, &gpu.queue, render_scale);
-    presenter.set_quality(quality, &gpu.queue);
+    presenter.set_render_scale(&gpu.device, render_scale);
+    presenter.set_quality(quality);
     presenter.set_frame_index(0);
     presenter.set_camera_origin(
         i32::try_from(camera_origin.x).expect("camera x overflowed i32"),

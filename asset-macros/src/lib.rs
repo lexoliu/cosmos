@@ -62,15 +62,32 @@ fn expand_asset(spec: &AssetSpec) -> Result<proc_macro2::TokenStream, syn::Error
     let source = fs::read_to_string(&asset_path)
         .map_err(|error| syn::Error::new(spec.path.span(), error.to_string()))?;
     let kind = spec.kind.value();
+    let mut dependencies = Vec::new();
+    let mut sibling = |name: &str| -> Result<String, syn::Error> {
+        let path = PathBuf::from(spec.path.value()).with_file_name(name);
+        let raw = fs::read_to_string(manifest_dir.join(&path))
+            .map_err(|error| syn::Error::new(spec.path.span(), format!("{name}: {error}")))?;
+        dependencies.push(syn::LitStr::new(&path.to_string_lossy(), spec.path.span()));
+        Ok(raw)
+    };
+    let parse_error = |error: toml::de::Error| syn::Error::new(spec.path.span(), error.to_string());
+    let materials = |raw: &str| {
+        MaterialRegistry::from_toml_str(raw)
+            .map_err(|error| syn::Error::new(spec.path.span(), error.to_string()))
+    };
     let expanded = match kind.as_str() {
         "materials" => expand_materials(&source),
-        "items" => expand_items(&source),
+        "items" => expand_items(&source, &materials(&sibling("materials.toml")?)?),
         "machines" => expand_machines(&source),
         "recipes" => expand_recipes(&source),
         "crops" => expand_crops(&source),
         "achievements" => expand_achievements(&source),
-        "biomes" => expand_biomes(&source),
-        "planets" => expand_planets(&source),
+        "biomes" => expand_biomes(&source, &materials(&sibling("materials.toml")?)?),
+        "planets" => {
+            let biomes =
+                BiomeRegistry::from_toml_str(&sibling("biomes.toml")?).map_err(parse_error)?;
+            expand_planets(&source, &biomes, &materials(&sibling("materials.toml")?)?)
+        }
         "vegetation" => expand_vegetation(&source),
         "pois" => expand_pois(&source),
         "creatures" => expand_creatures(&source),
@@ -87,6 +104,7 @@ fn expand_asset(spec: &AssetSpec) -> Result<proc_macro2::TokenStream, syn::Error
     let expanded = expanded.map_err(|error| syn::Error::new(spec.path.span(), error))?;
     let rel_path = &spec.path;
     Ok(quote! {{
+        #(const _: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/", #dependencies));)*
         const _: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/", #rel_path));
         #expanded
     }})
@@ -180,7 +198,10 @@ fn expand_material_def(def: &MaterialDef) -> proc_macro2::TokenStream {
     }
 }
 
-fn expand_items(source: &str) -> Result<proc_macro2::TokenStream, String> {
+fn expand_items(
+    source: &str,
+    materials: &MaterialRegistry,
+) -> Result<proc_macro2::TokenStream, String> {
     let registry = ItemRegistry::from_toml_str(source).map_err(|error| error.to_string())?;
     let mut entries = Vec::new();
     let mut index = 0usize;
@@ -189,12 +210,22 @@ fn expand_items(source: &str) -> Result<proc_macro2::TokenStream, String> {
         let kind = expand_item_kind(&item.kind);
         let max_stack = item.max_stack;
         let material = option_u16(item.material);
+        for &id in item.material.iter().chain(item.harvest_from.iter()) {
+            if materials.get(id).is_none() {
+                return Err(format!(
+                    "item {} references unknown material {id}",
+                    item.name
+                ));
+            }
+        }
+        let harvest_from = item.harvest_from.iter();
         entries.push(quote! {
             cosmos_core::item::StaticItemDef {
                 name: #name,
                 kind: #kind,
                 max_stack: #max_stack,
                 material: #material,
+                harvest_from: &[#(#harvest_from),*],
             }
         });
         index += 1;
@@ -323,17 +354,47 @@ fn expand_achievements(source: &str) -> Result<proc_macro2::TokenStream, String>
     Ok(quote! { const { &[#(#entries),*] } })
 }
 
-fn expand_biomes(source: &str) -> Result<proc_macro2::TokenStream, String> {
+fn expand_biomes(
+    source: &str,
+    materials: &MaterialRegistry,
+) -> Result<proc_macro2::TokenStream, String> {
     let registry = BiomeRegistry::from_toml_str(source).map_err(|error| error.to_string())?;
     let mut entries = Vec::new();
     for (_, biome) in registry.iter() {
+        for id in [
+            biome.surface_material,
+            biome.subsurface_material,
+            biome.shore_material,
+            biome.seabed_material,
+        ]
+        .into_iter()
+        .chain(biome.ore_weights.iter().map(|w| w.material))
+        {
+            if !materials
+                .get(id)
+                .is_some_and(|mat| mat.phase_at_293k == Phase::Solid)
+            {
+                return Err(format!(
+                    "biome {} requires solid terrain, invalid material {id}",
+                    biome.name
+                ));
+            }
+        }
         entries.push(expand_static_biome(biome));
     }
     Ok(quote! { const { &[#(#entries),*] } })
 }
 
-fn expand_planets(source: &str) -> Result<proc_macro2::TokenStream, String> {
-    let registry = PlanetRegistry::from_toml_str(source).map_err(|error| error.to_string())?;
+fn expand_planets(
+    source: &str,
+    biomes: &BiomeRegistry,
+    materials: &MaterialRegistry,
+) -> Result<proc_macro2::TokenStream, String> {
+    let registry =
+        PlanetRegistry::from_toml_str(source, materials).map_err(|error| error.to_string())?;
+    registry
+        .validate_references(biomes, materials)
+        .map_err(|error| error.to_string())?;
     let mut entries = Vec::new();
     for planet in registry.iter() {
         entries.push(expand_static_planet(planet));
@@ -447,6 +508,8 @@ fn expand_static_biome(biome: &BiomeDef) -> proc_macro2::TokenStream {
     let name = syn::LitStr::new(&biome.name, Span::call_site());
     let surface_material = biome.surface_material;
     let subsurface_material = biome.subsurface_material;
+    let shore_material = biome.shore_material;
+    let seabed_material = biome.seabed_material;
     let vegetation_density = biome.vegetation_density;
     let tree_species = expand_str_slice(&biome.tree_species);
     let creature_species = expand_str_slice(&biome.creature_species);
@@ -458,6 +521,8 @@ fn expand_static_biome(biome: &BiomeDef) -> proc_macro2::TokenStream {
             name: #name,
             surface_material: #surface_material,
             subsurface_material: #subsurface_material,
+            shore_material: #shore_material,
+            seabed_material: #seabed_material,
             vegetation_density: #vegetation_density,
             tree_species: #tree_species,
             creature_species: #creature_species,
@@ -486,6 +551,17 @@ fn expand_static_planet(planet: &cosmos_planet::PlanetDef) -> proc_macro2::Token
     let surface_temperature_k = f32_const(planet.surface_temperature_k);
     let sea_level = option_i64(planet.sea_level);
     let sea_material = planet.sea_material;
+    let sea_ice = planet.sea_ice.map_or_else(
+        || quote! { None },
+        |ice| {
+            let material = ice.material;
+            let coefficient = f32_const(ice.depth_squared_per_kelvin);
+            quote! { Some(cosmos_planet::SeaIce {
+                material: #material,
+                depth_squared_per_kelvin: #coefficient,
+            }) }
+        },
+    );
     let axial_tilt_rad = f32_const(planet.axial_tilt_rad);
     let rotation_period_seconds = f32_const(planet.rotation_period_seconds);
     let noise_params = expand_noise_params(planet.noise_params);
@@ -512,6 +588,7 @@ fn expand_static_planet(planet: &cosmos_planet::PlanetDef) -> proc_macro2::Token
             surface_temperature_k: #surface_temperature_k,
             sea_level: #sea_level,
             sea_material: #sea_material,
+            sea_ice: #sea_ice,
             axial_tilt_rad: #axial_tilt_rad,
             rotation_period_seconds: #rotation_period_seconds,
             noise_params: #noise_params,
@@ -716,6 +793,7 @@ fn expand_locomotion(
 fn expand_creature_senses(
     senses: cosmos_core::creature::CreatureSenses,
 ) -> proc_macro2::TokenStream {
+    let eye_height_m = senses.eye_height_m;
     let sight_range = senses.sight_range;
     let sight_fov = senses.sight_fov;
     let hearing_range = senses.hearing_range;
@@ -724,6 +802,7 @@ fn expand_creature_senses(
     let temperature_preference = senses.temperature_preference;
     quote! {
         cosmos_core::creature::CreatureSenses {
+            eye_height_m: #eye_height_m,
             sight_range: #sight_range,
             sight_fov: #sight_fov,
             hearing_range: #hearing_range,

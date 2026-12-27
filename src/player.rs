@@ -297,13 +297,9 @@ pub struct MoveIntent {
 }
 
 impl MoveIntent {
-    /// Requested horizontal velocity in the tangent plane perpendicular to `local_up`,
-    /// at `speed` metres per second.
-    ///
-    /// Yaw is used in full rather than rounded to an axis, which is the whole
-    /// point: the player walks where the camera looks.
-    fn desired_tangent_velocity(self, speed: f32, local_up: Vec3) -> Vec3 {
-        let (forward, right) = tangent_basis(self.yaw, local_up);
+    /// Tangent velocity in the same transported frame as the view, in metres per second.
+    fn desired_tangent_velocity(self, speed: f32, frame: Quat) -> Vec3 {
+        let (forward, right) = tangent_basis(self.yaw, frame);
         let requested = forward * self.forward + right * self.right;
         let length = requested.length();
         if length <= f32::EPSILON {
@@ -332,18 +328,13 @@ fn rotation_from_y_to(local_up: Vec3) -> Quat {
     Quat::from_xyzw(u.z, 0.0, -u.x, w).normalize()
 }
 
-/// Computes `(forward, right)` unit vectors in the local tangent plane orthogonal to `local_up`.
-fn tangent_basis(yaw: f32, local_up: Vec3) -> (Vec3, Vec3) {
+/// Heading in the parallel-transported tangent plane.
+fn tangent_basis(yaw: f32, frame: Quat) -> (Vec3, Vec3) {
     let (sin_yaw, cos_yaw) = yaw.sin_cos();
-    // Matches `forward_dir` in common/camera.wgsl with pitch removed when `local_up == +Y`.
-    let base_forward = Vec3::new(sin_yaw, 0.0, -cos_yaw);
-    let base_right = Vec3::new(cos_yaw, 0.0, sin_yaw);
-    let q = rotation_from_y_to(local_up);
-    if q == Quat::IDENTITY {
-        (base_forward, base_right)
-    } else {
-        (q * base_forward, q * base_right)
-    }
+    (
+        frame * Vec3::new(sin_yaw, 0.0, -cos_yaw),
+        frame * Vec3::new(cos_yaw, 0.0, sin_yaw),
+    )
 }
 
 /// A player with a radial collision capsule in the voxel world.
@@ -357,6 +348,7 @@ pub struct PlayerBody {
     velocity: Vec3,
     /// Current local radial-outward unit vector (`+Y` in flat-world / north pole).
     local_up: Vec3,
+    frame: Quat,
     /// Radial distance already climbed on the current ledge.
     step_lift: f32,
     jump_held: bool,
@@ -379,6 +371,7 @@ impl PlayerBody {
             offset: Vec3::new(0.5, 0.0, 0.5),
             velocity: Vec3::ZERO,
             local_up: Vec3::Y,
+            frame: Quat::IDENTITY,
             step_lift: 0.0,
             jump_held: false,
             swimming: false,
@@ -418,7 +411,7 @@ impl PlayerBody {
         let mut body = Self::spawn_at(spawn);
         let initial_pos = body.world_position_dvec3();
         let up = gravity.local_up(initial_pos);
-        body.local_up = up;
+        body.align_up(up);
         body.in_microgravity = gravity.is_microgravity(initial_pos);
         (body.voxel, body.offset) =
             cosmos_engine::player_sim::normalise_pos(spawn, (DVec3::ONE - up.as_dvec3()) * 0.5);
@@ -427,7 +420,7 @@ impl PlayerBody {
             materials,
             gravity,
         });
-        body.local_up = gravity.local_up(body.world_position_dvec3());
+        body.align_up(gravity.local_up(body.world_position_dvec3()));
         body
     }
 
@@ -459,6 +452,23 @@ impl PlayerBody {
     /// Overrides the body's world-space linear velocity (`m/s`), e.g. when unboarding a moving ship.
     pub const fn set_velocity(&mut self, velocity: Vec3) {
         self.velocity = velocity;
+    }
+
+    // Transport the previous tangent frame by the shortest rotation between
+    // consecutive normals. Rebuilding it from world Y every frame would spin
+    // the camera around the antipodal singularity when crossing the south pole.
+    fn align_up(&mut self, up: Vec3) {
+        if self.local_up != up {
+            let relative = self.frame.conjugate() * up;
+            self.frame = (self.frame * rotation_from_y_to(relative)).normalize();
+            self.local_up = up;
+        }
+    }
+
+    /// Rotation taking the local walking and viewing axes into world space.
+    #[must_use]
+    pub const fn frame(self) -> Quat {
+        self.frame
     }
 
     /// Current unit radial-outward ("local up") vector.
@@ -602,7 +612,7 @@ impl PlayerBody {
         for _ in 0..step_count {
             self.integrate(world, materials, intent, pitch, gravity, sub_dt);
         }
-        self.local_up = gravity.local_up(self.world_position_dvec3());
+        self.align_up(gravity.local_up(self.world_position_dvec3()));
     }
 
     fn integrate(
@@ -618,7 +628,7 @@ impl PlayerBody {
         self.jump_held = intent.jump;
         let world_pos = self.world_position_dvec3();
         let up = gravity.local_up(world_pos);
-        self.local_up = up;
+        self.align_up(up);
         self.in_microgravity = gravity.is_microgravity(world_pos);
         self.swimming = false;
 
@@ -628,7 +638,7 @@ impl PlayerBody {
             gravity,
         };
         self.resolve_penetration(&terrain);
-        let frame_rot = rotation_from_y_to(up);
+        let frame_rot = self.frame;
         let axis_x = frame_rot * Vec3::X;
         let axis_z = frame_rot * Vec3::Z;
 
@@ -643,7 +653,7 @@ impl PlayerBody {
             } else {
                 FLY_VERTICAL_SPEED
             };
-            let desired_horiz = intent.desired_tangent_velocity(horiz_speed, up);
+            let desired_horiz = intent.desired_tangent_velocity(horiz_speed, self.frame);
             let vertical_input =
                 f32::from(u8::from(intent.jump)) - f32::from(u8::from(intent.crouch));
             let desired = desired_horiz + up * (vertical_input * vert_speed);
@@ -664,7 +674,7 @@ impl PlayerBody {
         if immersion.swimming() {
             self.swimming = true;
             self.on_ground = false;
-            let tangent = intent.desired_tangent_velocity(1.0, up);
+            let tangent = intent.desired_tangent_velocity(1.0, self.frame);
             let vertical = f64::from(intent.jump) - f64::from(intent.crouch);
             self.velocity = immersion
                 .swim_velocity(
@@ -684,7 +694,7 @@ impl PlayerBody {
         } else {
             WALK_SPEED
         };
-        let desired_tangent = intent.desired_tangent_velocity(ground_speed, up);
+        let desired_tangent = intent.desired_tangent_velocity(ground_speed, self.frame);
         let accel = if self.on_ground || self.step_lift > 0.0 {
             GROUND_ACCEL
         } else {
@@ -726,7 +736,7 @@ impl PlayerBody {
         dt: f32,
     ) {
         self.on_ground = false;
-        let (h_fwd, h_right) = tangent_basis(intent.yaw, axis_y);
+        let (h_fwd, h_right) = tangent_basis(intent.yaw, self.frame);
         let (sin_p, cos_p) = pitch.sin_cos();
         let cam_forward = (h_fwd * cos_p + axis_y * sin_p).normalize_or_zero();
         let cam_up = (axis_y * cos_p - h_fwd * sin_p).normalize_or_zero();
@@ -852,7 +862,7 @@ mod tests {
                         body.step_with_gravity(&world, &materials, idle(yaw), &gravity, 1.0 / 60.0);
                     }
                     let start = body.world_position_dvec3();
-                    let forward = super::tangent_basis(yaw, body.local_up()).0.as_dvec3();
+                    let forward = super::tangent_basis(yaw, body.frame()).0.as_dvec3();
                     let mut last = start;
                     for i in 0..ticks * 2 {
                         let dt = pattern[i % 2] / if ticks == 60 { 60.0 } else { 120.0 };
@@ -1022,11 +1032,31 @@ mod tests {
     }
 
     #[test]
+    fn a_south_pole_crossing_preserves_the_players_heading() {
+        let mut body = PlayerBody::spawn_at(ORIGIN);
+        let mut previous: Option<glam::Vec3> = None;
+        // Pass 1 cm from the pole on a five-kilometre planet.
+        for i in -50_i16..=50 {
+            let up = glam::Vec3::new(f32::from(i) * 0.04, -5000.0, 0.01).normalize();
+            body.align_up(up);
+            let (forward, right) = super::tangent_basis(0.4, body.frame());
+            assert!((right.cross(forward) - up).length() < 1e-5);
+            if let Some(last) = previous {
+                assert!(
+                    last.distance(forward) < 1e-4,
+                    "{i}: {last:?} -> {forward:?}"
+                );
+            }
+            previous = Some(forward);
+        }
+    }
+
+    #[test]
     fn tangent_motion_remains_orthogonal_to_gravity_near_both_poles() {
         for pole in [-1.0, 1.0] {
             for offset in [0.0, 0.000_01, 0.001, 0.002] {
                 let up = glam::Vec3::new(offset, pole, -offset * 0.5).normalize();
-                let (forward, right) = super::tangent_basis(1.0, up);
+                let (forward, right) = super::tangent_basis(1.0, super::rotation_from_y_to(up));
                 assert!(forward.dot(up).abs() < 1e-6 && right.dot(up).abs() < 1e-6);
                 assert!((right.cross(forward) - up).length() < 1e-6);
             }

@@ -11,6 +11,7 @@ name = "aggressive_herbivore"
 root = { Selector = [
   { Sequence = [ { HealthBelow = 0.3 }, { AttackMelee = { damage = 8.0, range = 2.0 } } ] },
   { Sequence = [ "CanSeeTarget", "FleeFromTarget" ] },
+  { Sequence = [ "CanHearTarget", "FleeFromTarget" ] },
   { Sequence = [ { HungerAbove = 0.7 }, { Eat = { target_material = 24 } } ] },
   { Wander = { radius = 20.0 } },
 ] }
@@ -18,14 +19,21 @@ root = { Selector = [
 [[behavior_tree]]
 name = "pack_hunter"
 root = { Selector = [
-  { Sequence = [ "CanSeeTarget", { CallAllies = { radius = 18.0 } }, { AttackMelee = { damage = 10.0, range = 2.5 } } ] },
+  { Sequence = [ { Selector = [ { HealthBelow = 1.0 }, { HungerAbove = 0.7 } ] }, { Selector = [
+    { Sequence = [ "CanSeeTarget", { CallAllies = { radius = 18.0 } }, { AttackMelee = { damage = 10.0, range = 2.5 } } ] },
+    { Sequence = [ "CanHearTarget", "ChaseTarget" ] },
+    { Sequence = [ "CanSmellTrail", "ChaseTarget" ] },
+  ] } ] },
+  { Sequence = [ "CanSeeTarget", "FleeFromTarget" ] },
+  { Sequence = [ "CanHearTarget", "FleeFromTarget" ] },
   { Wander = { radius = 28.0 } },
 ] }
 
 [[behavior_tree]]
 name = "ambush_burrower"
 root = { Selector = [
-  { Sequence = [ "CanHearTarget", { Dig = { direction = "PosY" } }, { AttackMelee = { damage = 14.0, range = 3.0 } } ] },
+  { Sequence = [ "CanSeeTarget", { AttackMelee = { damage = 14.0, range = 3.0 } } ] },
+  { Sequence = [ "CanHearTarget", { Dig = { direction = "PosY" } }, "ChaseTarget" ] },
   "Hide",
 ] }
 

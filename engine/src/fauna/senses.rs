@@ -58,6 +58,36 @@ pub fn sight_fov_half_angle_rad(sight_fov: f32) -> f32 {
     }
 }
 
+/// An eye in the local voxel grid, including its displacement from the voxel centre.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct EyePoint {
+    pub voxel: WorldPos,
+    pub offset: Vec3,
+}
+
+impl EyePoint {
+    pub const fn centre(voxel: WorldPos) -> Self {
+        Self {
+            voxel,
+            offset: Vec3::ZERO,
+        }
+    }
+
+    pub fn from_pose(pose: cosmos_core::actor::ActorPose, frame: &PlanetaryFrame) -> Self {
+        let up = frame.radial_up_direction(pose.position);
+        let (x, y, z) = up.offset();
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "whole metres above the foot voxel"
+        )]
+        let height = pose.eye_height.floor() as i64;
+        Self {
+            voxel: up.surface_offset(pose.position, 0, height, 0),
+            offset: glam::IVec3::new(x, y, z).as_vec3() * (pose.eye_height.fract() - 0.5),
+        }
+    }
+}
+
 /// Evaluates whether a creature at `observer_head` facing `facing` can see `target_pos` using
 /// effective range, FOV cone gating, and CPU 3D DDA voxel ray casting (centre + 4 jittered rays).
 #[must_use]
@@ -70,13 +100,34 @@ pub fn evaluate_sight(
     world: &VoxelWorld,
     materials: &MaterialRegistry,
 ) -> SightResult {
+    evaluate_sight_from(
+        EyePoint::centre(observer_head),
+        facing,
+        target_pos,
+        senses,
+        perception_multiplier,
+        world,
+        materials,
+    )
+}
+
+pub(super) fn evaluate_sight_from(
+    eye: EyePoint,
+    facing: Vec3,
+    target_pos: WorldPos,
+    senses: &CreatureSenses,
+    perception_multiplier: f32,
+    world: &VoxelWorld,
+    materials: &MaterialRegistry,
+) -> SightResult {
+    let observer_head = eye.voxel;
     let effective_range = (senses.sight_range * perception_multiplier.clamp(0.0, 1.0)).max(0.0);
     #[allow(clippy::cast_precision_loss)]
     let delta = Vec3::new(
         (target_pos.x - observer_head.x) as f32,
         (target_pos.y - observer_head.y) as f32,
         (target_pos.z - observer_head.z) as f32,
-    );
+    ) - eye.offset;
     let distance_m = delta.length();
 
     if effective_range <= 0.0 || distance_m > effective_range {
@@ -123,7 +174,7 @@ pub fn evaluate_sight(
         observer_head.x as f64 + 0.5,
         observer_head.y as f64 + 0.5,
         observer_head.z as f64 + 0.5,
-    );
+    ) + eye.offset.as_dvec3();
     #[allow(clippy::cast_precision_loss)]
     let target_center = DVec3::new(
         target_pos.x as f64 + 0.5,
@@ -131,14 +182,9 @@ pub fn evaluate_sight(
         target_pos.z as f64 + 0.5,
     );
 
-    // Centre ray + 4 deterministic jittered rays for partial visibility (specs/04b).
-    let offsets = [
-        DVec3::ZERO,
-        DVec3::new(0.32, 0.25, 0.0),
-        DVec3::new(-0.32, 0.25, 0.0),
-        DVec3::new(0.0, -0.25, 0.32),
-        DVec3::new(0.0, -0.25, -0.32),
-    ];
+    // Sample a 0.4 m target disc perpendicular to the sightline on every hemisphere.
+    let (right, up) = dir_norm.as_dvec3().normalize().any_orthonormal_pair();
+    let offsets = [DVec3::ZERO, right * 0.4, right * -0.4, up * 0.4, up * -0.4];
 
     let mut clear_rays = 0_u32;
     let mut centre_obstruction = None;
@@ -499,16 +545,19 @@ impl ScentTrailStore {
     }
 
     /// Advances scent decay by one tick; rain accelerates decay proportionally (`specs/04b`).
-    pub fn step_decay(&mut self, base_decay_per_tick: f32, env: ScentEnvironment) {
-        let rain_multiplier = env.rain_intensity.clamp(0.0, 1.0).mul_add(4.0, 1.0);
-        let delta = base_decay_per_tick.max(0.0) * rain_multiplier;
-        for sample in &mut self.samples {
-            sample.strength = (sample.strength - delta).max(0.0);
-        }
-        while self.samples.front().is_some_and(|s| s.strength <= 1e-4) {
-            self.samples.pop_front();
-        }
-        self.samples.retain(|s| s.strength > 1e-4);
+    pub fn step_decay(
+        &mut self,
+        base_decay_per_tick: f32,
+        scent_at: impl Fn(WorldPos) -> ScentEnvironment,
+    ) {
+        let base = base_decay_per_tick.max(0.0);
+        self.samples.retain_mut(|sample| {
+            let rain = scent_at(sample.pos).rain_intensity.clamp(0.0, 1.0);
+            // Driving rain erases tracks five times as fast as dry air.
+            let delta = base * rain.mul_add(4.0, 1.0);
+            sample.strength -= delta;
+            sample.strength > 1e-4
+        });
     }
 
     /// Returns read-only view of active scent samples.

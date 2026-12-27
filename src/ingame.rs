@@ -2,14 +2,10 @@ use std::collections::VecDeque;
 
 use cosmos_core::achievement::AchievementId;
 use cosmos_core::achievement::{AchievementRegistry, PlayerAchievements};
-use cosmos_core::actor::{ActorPose, MoveOutcome, WorldActor, can_interact_with, can_see_target};
-use cosmos_core::behavior::BehaviorNode;
+use cosmos_core::actor::{ActorPose, MoveOutcome, WorldActor, can_interact_with};
 use cosmos_core::behavior::behavior_tree_can_attack;
 use cosmos_core::coord::{CHUNK_SIZE, ChunkCoord, LocalPos, WorldPos};
-use cosmos_core::creature::{
-    CreatureDef, LocomotionType, creature_display_material_runtime,
-    spawn_allows_planet_type_runtime,
-};
+use cosmos_core::creature::{CreatureDef, creature_display_material_runtime};
 use cosmos_core::crop::CropRegistry;
 use cosmos_core::direction::Direction;
 use cosmos_core::identity::IdentityCode;
@@ -20,6 +16,12 @@ use cosmos_core::material::{MaterialRegistry, Phase};
 use cosmos_core::recipe::{HAND_CRAFT_MACHINE_MATERIAL, RecipeId, RecipeRegistry};
 use cosmos_core::script::{ComputeChip, ScriptLanguage};
 use cosmos_core::voxel::MaterialId;
+use cosmos_engine::config::TICK_RATE;
+use cosmos_engine::fauna::{
+    CreatureNeeds, FaunaPlayerTarget,
+    habitat::{HabitatActor, HabitatBehaviour, HabitatState, HabitatTick, creature_death},
+    terrain::{self, HabitatTerrain},
+};
 use cosmos_engine::player_sim::{
     CORE_TEMP_NORM_K, CORE_TEMP_SAFE_MAX_K, CORE_TEMP_SAFE_MIN_K, EquipmentLoadout, EquippedPiece,
     MineOutcome, MiningSession, PlayerStats, SuitEquipStats, SurvivalEnvironment,
@@ -50,8 +52,7 @@ use cosmos_physics::{
 };
 use cosmos_planet::{
     GameWorld, PlanetDef, PlanetRegistry, extract_stack, gather_event_for_material, insert_stack,
-    place_voxel_for_player, remove_voxel_for_player, remove_voxel_or_liquid_for_player,
-    starter_inventory, starter_quickbar,
+    place_voxel_for_player, remove_voxel_for_player, starter_inventory, starter_quickbar,
 };
 use cosmos_script::{
     CellOffset, ContainerItemSample, CreatureSensorSample, GlobalScriptBudget,
@@ -61,9 +62,9 @@ use cosmos_script::{
     sensor_distance_ahead,
 };
 use cosmos_storage::{
-    ChatRecord, CreatureNeedsRecord, CreatureRecord, MachineRecord, PlayerAchievementRecord,
-    PlayerBodyPartRecord, PlayerBodyRecord, PlayerEquipmentRecord, PlayerRecord, PlayerStatsRecord,
-    ScriptDiskPageRecord, ScriptRecord,
+    ChatRecord, CreatureRecord, MachineRecord, PlayerAchievementRecord, PlayerBodyPartRecord,
+    PlayerBodyRecord, PlayerEquipmentRecord, PlayerRecord, PlayerStatsRecord, ScriptDiskPageRecord,
+    ScriptRecord,
 };
 use glam::DVec3;
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -87,8 +88,6 @@ use crate::scripting::{
 pub const QUICKBAR_SIZE: usize = HOTBAR_SIZE;
 /// Default starting and maximum value for survival meters.
 pub const DEFAULT_SURVIVAL_VALUE: u16 = 100;
-const FAUNA_TICK_RATE: std::num::NonZeroU32 =
-    std::num::NonZeroU32::new(cosmos_engine::TICK_RATE_HZ).expect("positive simulation rate");
 const MAX_BUILD_BRUSH_DIMENSION: u8 = 8;
 const MAX_BLUEPRINT_DIMENSION: u16 = {
     assert!(CHUNK_SIZE <= u16::MAX as usize);
@@ -227,7 +226,7 @@ pub struct DeathState {
 }
 
 /// Lightweight snapshot of an active creature for GPU dynamic-body rendering.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct CreatureRenderSnapshot {
     /// Stable creature actor identifier.
     pub id: ActorId,
@@ -237,6 +236,10 @@ pub struct CreatureRenderSnapshot {
     pub position: WorldPos,
     /// Current horizontal facing direction.
     pub facing: Direction,
+    /// Authoritative drives used to animate posture between position updates.
+    pub needs: CreatureNeeds,
+    /// Linear albedo of intact soil covering the animal, if buried.
+    pub cover_albedo: Option<[f32; 3]>,
 }
 
 /// Player survival state across all five physiological axes.
@@ -279,81 +282,56 @@ struct ProcessorBlockState {
     target_creature: Option<ActorId>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
-struct CreatureNeeds {
-    hunger: f32,
-    thirst: f32,
-    fear: f32,
-    fatigue: f32,
-}
-
-impl Default for CreatureNeeds {
-    fn default() -> Self {
-        Self {
-            hunger: 0.15,
-            thirst: 0.1,
-            fear: 0.0,
-            fatigue: 0.0,
-        }
-    }
-}
-
 #[derive(Debug, Clone, PartialEq)]
 struct CreatureState {
     actor: CreatureActorState,
     species_name: String,
     home: WorldPos,
     health: f32,
-    needs: CreatureNeeds,
-    patrol_index: usize,
+    activity: HabitatState,
 }
 
-#[derive(Debug, Clone, PartialEq)]
-enum BehaviorEval {
-    Success,
-    Failure,
-    Action(BehaviorNode),
-}
+fn resolve_clear_spawn_stand(
+    world: &GameWorld,
+    planet: &PlanetDef,
+    materials: &MaterialRegistry,
+    spawn: WorldPos,
+) -> WorldPos {
+    use cosmos_engine::player_sim::{body::Immersion, is_solid_voxel};
 
-fn resolve_clear_spawn_stand(world: &GameWorld, spawn: WorldPos) -> WorldPos {
-    let is_clear_ground = |pos: WorldPos| {
-        let voxels = world.voxels();
-        let below = voxels.get_voxel(WorldPos {
-            x: pos.x,
-            y: pos.y - 1,
-            z: pos.z,
-        });
-        let feet = voxels.get_voxel(pos);
-        let head = voxels.get_voxel(WorldPos {
-            x: pos.x,
-            y: pos.y + 1,
-            z: pos.z,
-        });
-        let sky = voxels.get_voxel(WorldPos {
-            x: pos.x,
-            y: pos.y + 2,
-            z: pos.z,
-        });
-        below.material != 0 && feet.material == 0 && head.material == 0 && sky.material == 0
+    let voxels = world.voxels();
+    let clear = |pos| {
+        !is_solid_voxel(voxels, materials, pos)
+            && Immersion::liquid_height(&voxels.get_voxel(pos), materials).is_none()
     };
-    if is_clear_ground(spawn) {
-        return spawn;
-    }
-    for radius in 1_i64..=12 {
-        for (dx, dz) in spiral_ring(radius) {
-            for dy in -4_i64..=8 {
-                let candidate = WorldPos {
-                    x: spawn.x + dx,
-                    y: spawn.y + dy,
-                    z: spawn.z + dz,
-                };
-                if is_clear_ground(candidate) {
-                    return candidate;
+    let up = planet.surface_up(spawn);
+    // Prefer the authored column, then nearby stands on the same surface.
+    // A single empty shaft can put the player's face against a trunk. Leave
+    // a body-width of clearance on all sides without cutting down vegetation.
+    let mut sheltered = None;
+    for radius in 0..=12 {
+        for (east, north) in spiral_ring(radius) {
+            for height in -4..=8 {
+                let pos = up.surface_offset(spawn, east, height, north);
+                let local = planet.surface_up(pos);
+                if !is_solid_voxel(voxels, materials, local.surface_offset(pos, 0, -1, 0))
+                    || !(0..=2).all(|h| clear(local.surface_offset(pos, 0, h, 0)))
+                {
+                    continue;
+                }
+                sheltered.get_or_insert(pos);
+                let open = (-1..=1).all(|x| {
+                    (-1..=1).all(|z| (0..=2).all(|h| clear(local.surface_offset(pos, x, h, z))))
+                });
+                if open {
+                    return pos;
                 }
             }
         }
     }
-    spawn
+    // A narrow but dry ledge is usable on steep terrain. Open ocean has
+    // no dry stand at all and starts at its authored surface.
+    sheltered.unwrap_or(spawn)
 }
 
 fn move_materialized_actor<A: WorldActor>(
@@ -459,7 +437,7 @@ pub struct InGameSession {
     death_count: u32,
     respawn_fade_seconds: f32,
     pending_respawn: Option<WorldPos>,
-    scent_trail: VecDeque<WorldPos>,
+    fauna: HabitatBehaviour,
     machine_panel: Option<MachinePanelState>,
     crafting_station: Option<CraftingStationState>,
     mining: MiningSession,
@@ -853,7 +831,7 @@ impl InGameSession {
         let spawn = active_planet
             .spawn_point
             .expect("in-game sessions require a planet spawn point");
-        let spawn = resolve_clear_spawn_stand(&world, spawn);
+        let spawn = resolve_clear_spawn_stand(&world, &active_planet, &materials, spawn);
         active_planet.spawn_point = Some(spawn);
         let starter_planet_name = active_planet.name.clone();
         let mut visited_planets = FxHashSet::default();
@@ -861,11 +839,13 @@ impl InGameSession {
         let crops = cosmos_compiled_assets::crops();
         let script_validator = ScriptValidator::new().expect("create local script validator");
         let script_runtime = ScriptRuntime::new(script_validator.engine().clone());
-        let simulation =
-            AuthoritativeSimulation::new(&materials).expect("init authoritative simulation");
+        let simulation = AuthoritativeSimulation::new(&materials, &active_planet, world.biomes())
+            .expect("init authoritative simulation");
         let power_bindings = Self::default_power_bindings(&materials);
         let equipment = Self::starter_equipment_loadout(&items);
+        let world_tick = crate::world_time::new_world_tick(&active_planet);
         let mut session = Self {
+            fauna: HabitatBehaviour::new(&world),
             world,
             simulation,
             sim_config: SimulationConfig::default(),
@@ -924,7 +904,6 @@ impl InGameSession {
             death_count: 0,
             respawn_fade_seconds: 0.0,
             pending_respawn: None,
-            scent_trail: VecDeque::new(),
             machine_panel: None,
             crafting_station: None,
             mining: MiningSession::default(),
@@ -940,13 +919,12 @@ impl InGameSession {
             space_travel_distance_accum_m: 0.0,
             has_left_atmosphere: false,
             visited_planets,
-            world_tick: crate::world_time::NEW_WORLD_TICK,
+            world_tick,
             remote_input_tick: 0,
             remote_prediction: PredictionHistory::new(),
             remote_swim: RemoteSwim::default(),
             pending_remote_authoritative_ticks: VecDeque::new(),
         };
-        session.record_player_scent(spawn);
         session.populate_habitat(true);
         session
     }
@@ -1024,6 +1002,26 @@ impl InGameSession {
     #[must_use]
     pub const fn active_planet(&self) -> &PlanetDef {
         &self.active_planet
+    }
+
+    /// Current surface circulation and cloud columns without copying the simulation grid.
+    #[must_use]
+    pub const fn weather(&self) -> &cosmos_simulate::WeatherState {
+        &self.simulation.weather
+    }
+
+    /// Surface wind in world axes, tangent to the local gravity field.
+    #[must_use]
+    pub fn local_wind(&self) -> [f32; 3] {
+        self.simulation
+            .surface_wind(&self.active_planet, self.player_position())
+            .to_array()
+    }
+
+    /// Exact deposits produced by the most recent weather update.
+    #[must_use]
+    pub fn precipitation(&self) -> &[cosmos_simulate::PrecipitationEvent] {
+        &self.simulation.precipitation
     }
 
     /// Returns the active game mode.
@@ -1415,7 +1413,8 @@ impl InGameSession {
             self.mining.reset();
             return MineOutcome::EmptyTarget;
         }
-        let Some(mat_def) = self.materials.get(voxel.material) else {
+        let broken_material = self.materials.solid_form(voxel.material);
+        let Some(mat_def) = self.materials.get(broken_material) else {
             self.mining.reset();
             return MineOutcome::EmptyTarget;
         };
@@ -1448,7 +1447,6 @@ impl InGameSession {
                 progress_fraction: self.mining.progress_fraction(),
             };
         }
-        let broken_material = voxel.material;
         let had_tool = self.selected_item().and_then(|s| s.durability).is_some();
         self.mining.reset();
         if !self.break_target() {
@@ -1936,6 +1934,11 @@ impl InGameSession {
         };
         if self.active_planet.name != dominant.name {
             self.active_planet = dominant.clone();
+            self.simulation.enter_atmosphere(
+                &self.active_planet,
+                self.world.biomes(),
+                &self.materials,
+            );
         }
         let dominant = &self.active_planet;
         let center = world_pos_to_dvec3(dominant.center);
@@ -2283,7 +2286,6 @@ impl InGameSession {
         }
         self.player.pose.position = position;
         self.player_eye = None;
-        self.record_player_scent(position);
     }
 
     /// Publish the local player's precise view for targeting and breathing.
@@ -2321,22 +2323,18 @@ impl InGameSession {
         self.player.pose().position
     }
 
-    /// Teleports the player to `position`, clearing the active target and recording scent.
+    /// Teleports the player to `position`, clearing the active target.
     pub fn teleport_player_to(&mut self, position: WorldPos) {
         let pose = self.player.pose();
         self.player.set_pose(ActorPose { position, ..pose });
         self.remote_swim = RemoteSwim::default();
         self.player_eye = None;
         self.target = None;
-        self.record_player_scent(position);
     }
 
     fn apply_predicted_player_movement(&mut self, direction: Direction) -> bool {
         match cosmos_core::actor::try_move_actor(&mut self.player, &self.world, direction) {
-            MoveOutcome::Moved(next) => {
-                self.record_player_scent(next);
-                true
-            }
+            MoveOutcome::Moved(_) => true,
             MoveOutcome::Blocked(_) | MoveOutcome::Immobile => false,
         }
     }
@@ -2482,7 +2480,6 @@ impl InGameSession {
             record.achievements.unlocked,
             record.achievements.progress,
         );
-        self.record_player_scent(record.position);
     }
 
     /// Restores the tracked set of player-placed voxel coordinates.
@@ -2503,13 +2500,8 @@ impl InGameSession {
                 material: creature.actor.material,
                 home: creature.home,
                 health: creature.health,
-                needs: CreatureNeedsRecord {
-                    hunger_milli: quantize_need(creature.needs.hunger),
-                    thirst_milli: quantize_need(creature.needs.thirst),
-                    fear_milli: quantize_need(creature.needs.fear),
-                    fatigue_milli: quantize_need(creature.needs.fatigue),
-                },
-                patrol_index: creature.patrol_index,
+                needs: creature.activity.needs.into(),
+                patrol_index: creature.activity.patrol_index,
                 variation: self
                     .find_creature_def(&creature.species_name)
                     .body_plan
@@ -2526,25 +2518,21 @@ impl InGameSession {
     /// spawn cell is already occupied by a different material.
     pub fn restore_creature_records(&mut self, creatures: &[CreatureRecord]) {
         for creature in self.creatures.values() {
-            let _ = self.world.set_voxel_lazy(
+            let _ = terrain::vacate(
+                &mut self.world,
                 creature.actor.pose().position,
-                cosmos_core::voxel::Voxel::VACUUM,
+                creature.actor.material,
             );
         }
         self.creatures.clear();
         for record in creatures {
             let def = self.find_creature_def(&record.species_name);
-            let replaced = self.world.set_voxel_lazy(
+            let _ = terrain::occupy(
+                &mut self.world,
                 record.pose.position,
-                cosmos_core::voxel::Voxel::solid(record.material),
-            );
-            assert!(
-                replaced.material == 0
-                    || replaced.material == record.material
-                    || matches!(def.locomotion, LocomotionType::Burrowing { .. }),
-                "restored creature at {:?} replaced non-empty voxel {}",
-                record.pose.position,
-                replaced.material
+                record.material,
+                &def,
+                &self.materials,
             );
             self.next_actor_id = self.next_actor_id.max(record.id + 1);
             self.creatures.insert(
@@ -2558,13 +2546,7 @@ impl InGameSession {
                     species_name: record.species_name.clone(),
                     home: record.home,
                     health: record.health,
-                    needs: CreatureNeeds {
-                        hunger: restore_need(record.needs.hunger_milli),
-                        thirst: restore_need(record.needs.thirst_milli),
-                        fear: restore_need(record.needs.fear_milli),
-                        fatigue: restore_need(record.needs.fatigue_milli),
-                    },
-                    patrol_index: record.patrol_index,
+                    activity: HabitatState::restore(record.needs, record.patrol_index),
                 },
             );
         }
@@ -2835,7 +2817,9 @@ impl InGameSession {
             if !can_interact_with(&self.player, target.hit) {
                 return None;
             }
-            target.material = self.world.voxels().get_voxel(target.hit).material;
+            target.material = self
+                .materials
+                .solid_form(self.world.voxels().get_voxel(target.hit).material);
             if target.material == 0 {
                 return None;
             }
@@ -3121,11 +3105,22 @@ impl InGameSession {
     pub fn creature_render_snapshots(&self) -> Vec<CreatureRenderSnapshot> {
         self.creatures
             .iter()
-            .map(|(&id, creature)| CreatureRenderSnapshot {
-                id,
-                species_name: creature.species_name.clone(),
-                position: creature.actor.pose().position,
-                facing: creature.actor.pose().facing,
+            .filter_map(|(&id, creature)| {
+                let pose = creature.actor.pose();
+                let material = self.world.voxels().get_voxel(pose.position).material;
+                // An unloaded cell has neither an occupancy marker nor cover.
+                if material == 0 {
+                    return None;
+                }
+                Some(CreatureRenderSnapshot {
+                    id,
+                    species_name: creature.species_name.clone(),
+                    position: pose.position,
+                    facing: pose.facing,
+                    needs: creature.activity.needs,
+                    cover_albedo: (material != creature.actor.material)
+                        .then(|| self.materials[material].optical.albedo),
+                })
             })
             .collect()
     }
@@ -3276,32 +3271,14 @@ impl InGameSession {
     #[must_use]
     pub fn debug_overlay_snapshot(&mut self) -> DebugOverlaySnapshot {
         let player_position = self.player_position();
-        let ground = self
-            .world
-            .get_voxel_lazy(WorldPos {
-                x: player_position.x,
-                y: player_position.y - 1,
-                z: player_position.z,
-            })
-            .material;
-        let biome_name = self
-            .active_planet
-            .biome_table
-            .iter()
-            .find_map(|biome_name| {
-                self.world
-                    .biomes()
-                    .get_by_name(biome_name)
-                    .filter(|biome| biome.surface_material == ground)
-                    .map(|_| biome_name.clone())
-            })
-            .unwrap_or_else(|| {
-                self.active_planet
-                    .biome_table
-                    .first()
-                    .unwrap_or_else(|| panic!("active planet must reference at least one biome"))
-                    .clone()
-            });
+        let biome_name = cosmos_planet::generator::surface_habitat(
+            &self.active_planet,
+            self.world.biomes(),
+            player_position,
+        )
+        .biome
+        .name
+        .clone();
         DebugOverlaySnapshot {
             player_position,
             biome_name,
@@ -3319,18 +3296,15 @@ impl InGameSession {
 
     /// Integrate held swim strokes on a remote client. The network represents
     /// motion in metres, so only completed steps enter prediction and replay.
-    ///
-    /// # Panics
-    ///
-    /// Panics if the terrain generator returns a non-cardinal up step.
     pub fn advance_remote_swim(&mut self, intent: crate::player::MoveIntent, dt: f32) {
         if !self.is_remote() || intent.jump == intent.crouch {
             self.remote_swim = RemoteSwim::default();
             return;
         }
         let feet = self.player_position();
-        let step = glam::I64Vec3::from_array(self.active_planet.radial_up_step(feet));
-        let up = step.as_dvec3();
+        let outward = self.active_planet.surface_up(feet);
+        let (x, y, z) = outward.offset();
+        let up = glam::IVec3::new(x, y, z).as_dvec3();
         let (base, offset) = cosmos_engine::player_sim::normalise_pos(feet, (1.0 - up) * 0.5);
         let immersion = cosmos_engine::player_sim::body::Immersion::sample(
             self.world.voxels(),
@@ -3345,13 +3319,12 @@ impl InGameSession {
             self.remote_swim = RemoteSwim::default();
             return;
         }
-        let sign = if intent.jump { 1 } else { -1 };
-        let travel = step * sign;
-        let ahead = |distance| WorldPos {
-            x: feet.x + travel.x * distance,
-            y: feet.y + travel.y * distance,
-            z: feet.z + travel.z * distance,
+        let direction = if intent.jump {
+            outward
+        } else {
+            outward.opposite()
         };
+        let ahead = |distance| direction.surface_offset(feet, 0, distance, 0);
         if self.world.voxels().get_voxel(ahead(1)).material != 0
             || (intent.jump && self.world.voxels().get_voxel(ahead(2)).material != 0)
         {
@@ -3372,13 +3345,6 @@ impl InGameSession {
         stroke.velocity = velocity;
         if stroke.travel_m * effort >= 1.0 {
             stroke.travel_m -= effort;
-            let direction = Direction::all()
-                .into_iter()
-                .find(|dir| {
-                    let (x, y, z) = dir.offset();
-                    glam::IVec3::new(x, y, z).as_i64vec3() == travel
-                })
-                .expect("radial_up_step is cardinal");
             self.move_player(direction);
         }
     }
@@ -3435,12 +3401,7 @@ impl InGameSession {
         burst.size_m = if props.granular { 0.045 } else { 0.095 };
         burst.drag = if props.granular { 1.4 } else { 0.4 };
         burst.bounce_restitution = props.hardness * 0.45;
-        #[expect(
-            clippy::cast_possible_truncation,
-            reason = "particle physics uses f32 metres per second squared"
-        )]
-        let gravity = self.local_gravity_magnitude_at(center) as f32;
-        burst.gravity_scale = gravity / 9.81;
+        // The particle pass applies the planet's inverse-square gravity at each grain.
         let [red, green, blue] = props.optical.albedo;
         burst.color = [red, green, blue, 1.0];
         self.break_effects.push(burst);
@@ -3452,10 +3413,20 @@ impl InGameSession {
         let Some(target) = self.target else {
             return false;
         };
+        // A completed dig can reveal a different target at the same coordinates
+        // before a new probe arrives. Never transfer the old hit to that actor.
+        if self.creature_id_at(target.hit).is_some()
+            && self.world.voxels().get_voxel(target.hit).material != target.material
+        {
+            self.target = None;
+            return false;
+        }
         if self.is_remote() {
             let mut queued = false;
             for pos in self.build_target_positions(target.hit, target.face) {
-                if !can_interact_with(&self.player, pos) {
+                if !can_interact_with(&self.player, pos)
+                    || (pos != target.hit && self.creature_id_at(pos).is_some())
+                {
                     continue;
                 }
                 // Rejections can be silent. Bound outstanding visual hints to a burst batch.
@@ -3521,31 +3492,8 @@ impl InGameSession {
                 pos,
                 gravity_m_s2,
             );
-            if let Some(item) = self.items.item_for_material(material) {
-                let _leftover = self.inventory.insert_stack(
-                    &self.items,
-                    ItemStack {
-                        item,
-                        count: 1,
-                        durability: self.items[item].default_durability(),
-                    },
-                );
-            } else {
-                debug_assert!(
-                    false,
-                    "missing item definition for broken material {material}"
-                );
-                tracing::error!(
-                    material,
-                    "missing item definition for broken voxel material"
-                );
-            }
-            self.pending_packets
-                .push(ServerPacket::VoxelChange(cosmos_net::VoxelChange {
-                    pos,
-                    material: 0,
-                }));
-            self.apply_material_event(material, 1);
+            self.collect_material(material, 1);
+            self.publish_voxel_change(pos);
             removed_count = removed_count.saturating_add(1);
             changed = true;
         }
@@ -3661,6 +3609,7 @@ impl InGameSession {
             &self.active_planet,
             &self.sim_config,
         );
+        let observer = self.player_position();
         let sim_updates = self.simulation.step_voxel_simulation(
             self.world.voxels_mut(),
             &self.materials,
@@ -3668,6 +3617,7 @@ impl InGameSession {
             &self.sim_config,
             self.active_planet.seed,
             self.world_tick,
+            std::iter::once(observer),
             None,
         );
         let _power_stats = self.simulation.step_power_grid(
@@ -3820,11 +3770,14 @@ impl InGameSession {
             .iter()
             .position(|&(hit, _)| hit == pos)
             && let Some((_, face)) = self.pending_break_faces.remove(index)
-            && material == 0
             && previous.material != 0
+            && (material == 0
+                || self
+                    .creature_at(pos)
+                    .is_some_and(|(_, marker)| marker == material))
             && self.creature_id_at(pos).is_none()
         {
-            self.record_break(pos, previous.material, face);
+            self.record_break(pos, self.materials.solid_form(previous.material), face);
         }
         let processor_material = self.processor_material();
         if previous.material == processor_material && material != processor_material {
@@ -3832,7 +3785,11 @@ impl InGameSession {
         } else if previous.material != material {
             self.clear_remote_block_state(pos);
         }
-        let voxel = if material == 0 {
+        let voxel = if material == 0 && self.creature_id_at(pos).is_some() {
+            let mut cell = previous;
+            cell.material = 0;
+            cell
+        } else if material == 0 {
             cosmos_core::voxel::Voxel::VACUUM
         } else if self.materials.get(material).is_some_and(|def| {
             matches!(
@@ -3876,23 +3833,19 @@ impl InGameSession {
 
     fn apply_remote_creature_spawn(&mut self, spawn: &cosmos_net::CreatureSpawn) {
         let def = self.find_creature_def(&spawn.species_name);
-        let replaced = self.world.set_voxel_lazy(
+        let _ = terrain::occupy(
+            &mut self.world,
             spawn.pose.position,
-            cosmos_core::voxel::Voxel::solid(spawn.material),
+            spawn.material,
+            &def,
+            &self.materials,
         );
-        assert!(
-            replaced.material == 0 || replaced.material == spawn.material,
-            "remote creature spawn at {:?} replaced non-empty voxel {}",
-            spawn.pose.position,
-            replaced.material
-        );
-        let mut actor = CreatureActorState::new(
-            spawn.pose.position,
+        let actor = CreatureActorState::new(
+            spawn.pose,
             spawn.material,
             def.stats.speed,
             def.senses.sight_range,
         );
-        actor.set_pose(spawn.pose);
         let previous = self.creatures.insert(
             spawn.creature_id,
             CreatureState {
@@ -3900,8 +3853,7 @@ impl InGameSession {
                 species_name: spawn.species_name.clone(),
                 home: spawn.pose.position,
                 health: spawn.health,
-                needs: CreatureNeeds::default(),
-                patrol_index: 0,
+                activity: HabitatState::default(),
             },
         );
         assert!(
@@ -3920,19 +3872,26 @@ impl InGameSession {
         };
         let origin = creature.actor.pose().position;
         if origin != update.pose.position {
-            let _ = self
+            let def = self
                 .world
-                .set_voxel_lazy(origin, cosmos_core::voxel::Voxel::VACUUM);
-            let _ = self.world.set_voxel_lazy(
+                .creatures()
+                .get_by_name(&creature.species_name)
+                .expect("registered creature")
+                .clone();
+            let _ = terrain::vacate(&mut self.world, origin, creature.actor.material);
+            let _ = terrain::occupy(
+                &mut self.world,
                 update.pose.position,
-                cosmos_core::voxel::Voxel::solid(creature.actor.material),
+                creature.actor.material,
+                &def,
+                &self.materials,
             );
         }
         creature.actor.set_pose(update.pose);
         creature.health = update.health;
-        creature.needs.hunger = update.hunger;
-        creature.needs.fear = update.fear;
-        creature.needs.fatigue = update.fatigue;
+        creature.activity.needs.hunger = update.hunger;
+        creature.activity.needs.fear = update.fear;
+        creature.activity.needs.fatigue = update.fatigue;
     }
 
     fn apply_remote_creature_death(&mut self, death: &cosmos_net::CreatureDeath) {
@@ -3947,9 +3906,11 @@ impl InGameSession {
             death.pose.position,
             "remote creature death position mismatched stored creature position"
         );
-        let _ = self
-            .world
-            .set_voxel_lazy(death.pose.position, cosmos_core::voxel::Voxel::VACUUM);
+        let _ = terrain::vacate(
+            &mut self.world,
+            death.pose.position,
+            creature.actor.material,
+        );
         self.clear_creature_target_references(death.creature_id);
     }
 
@@ -4458,6 +4419,16 @@ impl InGameSession {
         true
     }
 
+    fn collect_material(&mut self, material: MaterialId, count: u8) {
+        if let Some(stack) = self.items.stack_for_material(material, u16::from(count)) {
+            let _leftover = self.inventory.insert_stack(&self.items, stack);
+            self.apply_material_event(material, u64::from(count));
+        } else {
+            debug_assert!(false, "missing item definition for material {material}");
+            tracing::error!(material, "missing item definition for harvested material");
+        }
+    }
+
     fn apply_material_event(&mut self, material: MaterialId, amount: u64) {
         if let Some(event) = gather_event_for_material(&self.materials, material) {
             self.apply_event(event, amount);
@@ -4823,6 +4794,14 @@ impl InGameSession {
         true
     }
 
+    fn publish_voxel_change(&mut self, pos: WorldPos) {
+        self.pending_packets
+            .push(ServerPacket::VoxelChange(cosmos_net::VoxelChange {
+                pos,
+                material: self.world.voxels().get_voxel(pos).material,
+            }));
+    }
+
     fn remove_world_actor_or_voxel(&mut self, pos: WorldPos) -> Option<MaterialId> {
         if let Some(robot_id) = self.robot_id_at(pos) {
             let robot = self
@@ -4836,7 +4815,8 @@ impl InGameSession {
             return Some(robot.material);
         }
         let previous = self.world.get_voxel_lazy(pos);
-        let removed = remove_voxel_or_liquid_for_player(&mut self.world, &self.materials, pos);
+        let occupant = self.creature_at(pos).map(|(_, marker)| marker);
+        let removed = terrain::excavate(&mut self.world, &self.materials, pos, occupant);
         if removed == Some(self.processor_material()) {
             self.remove_processor_block(pos);
         }
@@ -4993,8 +4973,8 @@ impl InGameSession {
         if self.is_remote() {
             return true;
         }
-        if pos == direct_hit && self.creature_id_at(pos).is_some() {
-            return true;
+        if self.creature_id_at(pos).is_some() {
+            return pos == direct_hit;
         }
         let voxel = self.world.voxels().get_voxel(pos);
         let has_liquid = voxel.material == 0
@@ -5866,18 +5846,10 @@ impl InGameSession {
             }
             ScriptEffect::RemoveVoxel { offset } => {
                 let target = Self::offset_world_pos(processor_pos, offset);
-                if self.world.get_voxel_lazy(target).material == 0 {
-                    return Err(format!("script remove target {target:?} is empty"));
+                if self.remove_world_actor_or_voxel(target).is_none() {
+                    return Err(format!("script remove target {target:?} has no terrain"));
                 }
-                let _ = self
-                    .world
-                    .set_voxel_lazy(target, cosmos_core::voxel::Voxel::VACUUM);
-                self.placed_voxels.remove(&target);
-                self.pending_packets
-                    .push(ServerPacket::VoxelChange(cosmos_net::VoxelChange {
-                        pos: target,
-                        material: 0,
-                    }));
+                self.publish_voxel_change(target);
                 Ok(())
             }
             _ => unreachable!("non-voxel script effect routed to voxel handler"),
@@ -5936,7 +5908,14 @@ impl InGameSession {
                     ));
                 };
                 let def = self.find_creature_def(&creature.species_name);
-                self.queue_creature_death(target_id, &creature, &def);
+                self.pending_packets
+                    .push(ServerPacket::CreatureDeath(creature_death(
+                        &self.active_planet,
+                        self.world_tick,
+                        target_id,
+                        creature.actor.pose(),
+                        &def,
+                    )));
                 Ok(())
             }
             _ => unreachable!("non-combat script effect routed to combat handler"),
@@ -6363,125 +6342,27 @@ impl InGameSession {
         );
     }
 
-    fn record_player_scent(&mut self, pos: WorldPos) {
-        if self.scent_trail.back().copied() == Some(pos) {
-            return;
-        }
-        self.scent_trail.push_back(pos);
-        while self.scent_trail.len() > 64 {
-            let _ = self.scent_trail.pop_front();
-        }
-    }
-
     fn populate_habitat(&mut self, initial: bool) -> bool {
         let before = self.creatures.len();
         let origin = self.player_position();
-        let chunk = origin.to_chunk_and_local().0;
-        let mut eligible = self
-            .world
-            .creatures()
-            .iter()
-            .filter(|def| {
-                let conditions = &def.spawn_conditions;
-                spawn_allows_planet_type_runtime(conditions, self.active_planet.planet_kind.tag())
-                    && (initial
-                        || self
-                            .world_tick
-                            .is_multiple_of(u64::from(conditions.spawn_interval_ticks)))
-            })
-            .map(|def| def.name.clone())
-            .collect::<Vec<_>>();
-        eligible.sort_unstable();
-        for name in eligible {
-            let def = self.find_creature_def(&name);
-            let roll = cosmos_engine::fauna::chunk_spawn_rng_u64(
-                self.active_planet.seed,
-                chunk,
-                self.world_tick,
-                &name,
-            );
-            let [min, max] = def.spawn_conditions.group_size.map(usize::from);
-            let count = min
-                + usize::try_from(roll % u64::try_from(max - min + 1).expect("group size"))
-                    .expect("bounded group");
-            let mut anchor = origin;
-            // Independent groups outside interaction reach, then pack members
-            // within a few metres of their first successful candidate.
-            for ordinal in 0..count {
-                if self.creatures.len() >= cosmos_engine::fauna::DEFAULT_POPULATION_CAP {
-                    break;
-                }
-                let Some(pos) = self.find_habitat(
-                    &def,
-                    anchor,
-                    roll.rotate_left(u32::try_from(ordinal).expect("group size")),
-                    ordinal == 0,
-                ) else {
-                    break;
-                };
+        let tick = self.world_tick;
+        for def in terrain::spawning_species(&self.world, &self.active_planet, tick, |_| initial) {
+            let remaining =
+                cosmos_engine::fauna::DEFAULT_POPULATION_CAP.saturating_sub(self.creatures.len());
+            let residents = self
+                .creatures
+                .values()
+                .filter(|c| c.species_name == def.name)
+                .map(|c| c.actor.pose().position)
+                .collect::<Vec<_>>();
+            let group = self
+                .habitat_terrain()
+                .spawn_group(&def, origin, tick, residents, remaining);
+            for pos in group {
                 self.spawn_creature(&def, pos);
-                anchor = pos;
             }
         }
         self.creatures.len() != before
-    }
-
-    fn find_habitat(
-        &mut self,
-        def: &CreatureDef,
-        anchor: WorldPos,
-        roll: u64,
-        first: bool,
-    ) -> Option<WorldPos> {
-        let conditions = &def.spawn_conditions;
-        // A group gets a bounded set of radial columns per spawn attempt.
-        for attempt in 0..32_u32 {
-            let Some(column) = self.active_planet.habitat_column(
-                self.world.biomes(),
-                def,
-                anchor,
-                roll.rotate_left(attempt * 2),
-                first,
-            ) else {
-                continue;
-            };
-            let [cold, hot] = conditions.temperature_range;
-            for pos in column {
-                let altitude = self.active_planet.altitude_m(pos);
-                if !(conditions.altitude_range[0]..=conditions.altitude_range[1])
-                    .contains(&altitude)
-                    || !self.creature_step_allowed(def, pos)
-                {
-                    continue;
-                }
-                let coord = pos.to_chunk_and_local().0;
-                let occupied = self
-                    .creatures
-                    .values()
-                    .filter(|c| {
-                        c.species_name == def.name
-                            && c.actor.pose().position.to_chunk_and_local().0 == coord
-                    })
-                    .count();
-                if occupied >= usize::from(conditions.max_per_chunk) {
-                    break;
-                }
-                let [low, high] = conditions.light_range;
-                if (low..=high).contains(&self.estimate_light_level(pos)) {
-                    let local = cosmos_planet::generator::surface_habitat(
-                        &self.active_planet,
-                        self.world.biomes(),
-                        pos,
-                    );
-                    if local.biome.creature_species.contains(&def.name)
-                        && (cold..=hot).contains(&local.temperature_k)
-                    {
-                        return Some(pos);
-                    }
-                }
-            }
-        }
-        None
     }
 
     fn find_creature_def(&self, species_name: &str) -> CreatureDef {
@@ -6492,25 +6373,19 @@ impl InGameSession {
             .clone()
     }
 
-    fn local_daylight(&self, pos: WorldPos) -> f32 {
-        let sun = glam::Vec3::from_array(crate::world_time::sun_direction(self.world_tick));
-        sun.dot(self.radial_up_at(world_pos_center_dvec3(pos)).as_vec3())
-            .max(0.0)
-    }
-
-    fn estimate_light_level(&mut self, pos: WorldPos) -> f32 {
-        let mut light = self.local_daylight(pos);
-        for step in 1..=16 {
-            let sample = self.active_planet.habitat_offset(pos, 0, step, 0);
-            let material = self.world.get_voxel_lazy(sample).material;
-            if material != 0 {
-                light *= 1.0 - self.materials[material].optical.opacity;
-                if light <= 0.0 {
-                    break;
-                }
-            }
-        }
-        light
+    fn estimate_light_level(&self, pos: WorldPos) -> f32 {
+        let sun = cosmos_engine::power_net::sun_direction_for_planet(
+            self.world_tick,
+            &self.active_planet,
+            TICK_RATE,
+        );
+        cosmos_engine::fauna::habitat::habitat_light(
+            &self.active_planet,
+            sun,
+            pos,
+            self.world.voxels(),
+            &self.materials,
+        )
     }
 
     fn sample_voxel_temperature_kelvin(&mut self, pos: WorldPos) -> f32 {
@@ -6673,23 +6548,20 @@ impl InGameSession {
 
     fn spawn_creature(&mut self, def: &CreatureDef, pos: WorldPos) {
         let material = creature_display_material_runtime(def, self.active_planet.surface_material);
-        let replaced = self
-            .world
-            .set_voxel_lazy(pos, cosmos_core::voxel::Voxel::solid(material));
-        assert!(
-            replaced.material == 0 || matches!(def.locomotion, LocomotionType::Burrowing { .. }),
-            "creature spawn at {pos:?} replaced non-empty voxel {}",
-            replaced.material
-        );
+        let _ = terrain::occupy(&mut self.world, pos, material, def, &self.materials);
         let id = self.next_actor_id;
         self.next_actor_id += 1;
         let creature = CreatureState {
-            actor: CreatureActorState::new(pos, material, def.stats.speed, def.senses.sight_range),
+            actor: CreatureActorState::new(
+                cosmos_engine::fauna::habitat::initial_pose(id, def, &self.active_planet, pos),
+                material,
+                def.stats.speed,
+                def.senses.sight_range,
+            ),
             species_name: def.name.clone(),
             home: pos,
             health: def.stats.max_health,
-            needs: CreatureNeeds::default(),
-            patrol_index: 0,
+            activity: HabitatState::default(),
         };
         self.queue_creature_spawn(id, &creature, def);
         self.creatures.insert(id, creature);
@@ -6700,14 +6572,15 @@ impl InGameSession {
             }));
     }
 
-    fn creature_id_at(&self, pos: WorldPos) -> Option<ActorId> {
-        self.creatures.iter().find_map(|(id, creature)| {
-            if creature.actor.pose().position == pos {
-                Some(*id)
-            } else {
-                None
-            }
+    fn creature_at(&self, pos: WorldPos) -> Option<(ActorId, MaterialId)> {
+        self.creatures.iter().find_map(|(&id, creature)| {
+            (creature.actor.pose().position == pos).then_some((id, creature.actor.material))
         })
+    }
+
+    fn creature_id_at(&self, pos: WorldPos) -> Option<ActorId> {
+        let (id, marker) = self.creature_at(pos)?;
+        (self.world.voxels().get_voxel(pos).material == marker).then_some(id)
     }
 
     fn remove_creature_at(&mut self, pos: WorldPos) -> Option<(ActorId, CreatureState)> {
@@ -6728,15 +6601,13 @@ impl InGameSession {
 
     fn remove_creature_by_id(&mut self, id: ActorId) -> Option<CreatureState> {
         let creature = self.creatures.remove(&id)?;
-        let _ = self.world.set_voxel_lazy(
-            creature.actor.pose().position,
-            cosmos_core::voxel::Voxel::VACUUM,
-        );
+        let pos = creature.actor.pose().position;
+        let material = terrain::vacate(&mut self.world, pos, creature.actor.material);
         self.clear_creature_target_references(id);
         self.pending_packets
             .push(ServerPacket::VoxelChange(cosmos_net::VoxelChange {
-                pos: creature.actor.pose().position,
-                material: 0,
+                pos,
+                material,
             }));
         Some(creature)
     }
@@ -6746,475 +6617,73 @@ impl InGameSession {
             return false;
         };
         let def = self.find_creature_def(&creature.species_name);
-        self.queue_creature_death(id, &creature, &def);
-        for drop in &def.drops {
-            let passes = drop.chance >= 0.5
-                || ((self.world_tick + pos.x.unsigned_abs() + pos.z.unsigned_abs()) % 100)
-                    < u64::from(trunc_clamped_u8(drop.chance * 100.0, 100));
-            if !passes {
-                continue;
-            }
-            if let Some(item) = self.items.item_for_material(drop.material) {
-                for _ in 0..drop.count {
-                    let _leftover = self.inventory.insert_stack(
-                        &self.items,
-                        ItemStack {
-                            item,
-                            count: 1,
-                            durability: self.items[item].default_durability(),
-                        },
-                    );
-                }
-            }
-            self.apply_material_event(drop.material, u64::from(drop.count));
+        let death = creature_death(
+            &self.active_planet,
+            self.world_tick,
+            id,
+            creature.actor.pose(),
+            &def,
+        );
+        for drop in &death.drops {
+            self.collect_material(drop.material, drop.count);
         }
+        self.pending_packets
+            .push(ServerPacket::CreatureDeath(death));
         true
     }
 
-    fn nearest_material_voxel(
-        &self,
-        origin: WorldPos,
-        radius: i64,
-        material: MaterialId,
-    ) -> Option<WorldPos> {
-        // Visit Manhattan shells within the search cube without generating terrain.
-        for distance in 0..=3 * radius {
-            let z_limit = radius.min(distance);
-            for dz in -z_limit..=z_limit {
-                let remaining = distance - dz.abs();
-                let y_limit = radius.min(remaining);
-                for dy in -y_limit..=y_limit {
-                    let x = remaining - dy.abs();
-                    if x > radius {
-                        continue;
-                    }
-                    for dx in [-x, x].into_iter().take(if x == 0 { 1 } else { 2 }) {
-                        let pos = WorldPos {
-                            x: origin.x + dx,
-                            y: origin.y + dy,
-                            z: origin.z + dz,
-                        };
-                        let voxel = self.world.voxels().get_voxel(pos);
-                        if voxel.material == material
-                            || (voxel.fluid_type == material && voxel.fluid_level > 0)
-                        {
-                            return Some(pos);
-                        }
-                    }
-                }
-            }
+    fn apply_player_damage(&mut self, attacker: ActorPose, damage: f32) {
+        use cosmos_engine::player_sim::{
+            armor_damage_reduction, armor_for_body_part, route_directional_hit,
+        };
+        if self.game_mode != GameMode::Survival || self.death_state.is_some() {
+            return;
         }
-        None
+        let pose = self.player.pose();
+        let feet = world_pos_center_dvec3(pose.position);
+        let up = self.radial_up_at(feet);
+        let direction = |facing: Direction| {
+            let (x, y, z) = facing.offset();
+            DVec3::new(f64::from(x), f64::from(y), f64::from(z))
+        };
+        let forward = direction(pose.facing);
+        let right = up.cross(forward).normalize_or_zero();
+        let attack = world_pos_center_dvec3(attacker.position) - feet;
+        let lateral = (attack - up * attack.dot(up)).normalize_or_zero();
+        // Project contact onto the player's 0.3 m shoulder radius, at the jaw height.
+        let contact = feet + up * (attack.dot(up) + f64::from(attacker.eye_height)) + lateral * 0.3;
+        let part = route_directional_hit(contact, feet, up, right);
+        let armor = armor_for_body_part(&self.equipment, part);
+        let damage = damage * (1.0 - armor_damage_reduction(armor));
+        self.player_stats.health = (self.player_stats.health - damage).max(0.0);
+        let target = damage_body_part(&mut self.player.body, part);
+        target.health =
+            target
+                .health
+                .saturating_sub(round_clamped_u16(damage, 0, DEFAULT_SURVIVAL_VALUE));
+        self.sync_survival_meters();
     }
 
-    fn call_nearby_allies(&mut self, species_name: &str, origin: WorldPos, radius: f32) {
-        let radius_sq = radius * radius;
-        for ally in self.creatures.values_mut() {
-            if ally.species_name != species_name {
-                continue;
-            }
-            let dx = i64_to_f32(ally.actor.pose().position.x - origin.x);
-            let dy = i64_to_f32(ally.actor.pose().position.y - origin.y);
-            let dz = i64_to_f32(ally.actor.pose().position.z - origin.z);
-            if dz.mul_add(dz, dy.mul_add(dy, dx * dx)) <= radius_sq {
-                ally.needs.fear = (ally.needs.fear + 0.2).clamp(0.0, 1.0);
-            }
-        }
-    }
-
-    fn evaluate_behavior_condition(
-        &mut self,
-        creature: &CreatureState,
-        def: &CreatureDef,
-        node: &BehaviorNode,
-    ) -> bool {
-        match node {
-            BehaviorNode::CanSeeTarget => {
-                can_see_target(&creature.actor, &self.world, self.player_position()).visible
-            }
-            BehaviorNode::CanHearTarget => {
-                let player = self.player_position();
-                let pos = creature.actor.pose().position;
-                let distance =
-                    (player.x - pos.x).abs() + (player.y - pos.y).abs() + (player.z - pos.z).abs();
-                i64_to_f32(distance) <= def.senses.hearing_range
-            }
-            BehaviorNode::CanSmellTrail => self.scent_trail.iter().any(|scent| {
-                let pos = creature.actor.pose().position;
-                let distance =
-                    (scent.x - pos.x).abs() + (scent.y - pos.y).abs() + (scent.z - pos.z).abs();
-                i64_to_f32(distance) <= def.senses.smell_range
-            }),
-            BehaviorNode::HealthBelow(threshold) => {
-                creature.health / def.stats.max_health < *threshold
-            }
-            BehaviorNode::HungerAbove(threshold) => creature.needs.hunger > *threshold,
-            BehaviorNode::IsNighttime => self.local_daylight(creature.actor.pose().position) <= 0.0,
-            BehaviorNode::LightLevelBelow(threshold) => {
-                self.estimate_light_level(creature.actor.pose().position) < *threshold
-            }
-            BehaviorNode::TemperatureInRange => {
-                let temperature = self.approximate_temperature(creature.actor.pose().position);
-                temperature >= def.senses.temperature_preference[0]
-                    && temperature <= def.senses.temperature_preference[1]
-            }
-            BehaviorNode::NearNest => {
-                let pos = creature.actor.pose().position;
-                (pos.x - creature.home.x).abs()
-                    + (pos.y - creature.home.y).abs()
-                    + (pos.z - creature.home.z).abs()
-                    <= 6
-            }
-            BehaviorNode::AlliesNearby(target) => {
-                let count = self
-                    .creatures
-                    .values()
-                    .filter(|ally| {
-                        ally.species_name == creature.species_name
-                            && ally.actor.pose().position != creature.actor.pose().position
-                            && {
-                                let pos = ally.actor.pose().position;
-                                let here = creature.actor.pose().position;
-                                (pos.x - here.x).abs()
-                                    + (pos.y - here.y).abs()
-                                    + (pos.z - here.z).abs()
-                                    <= 8
-                            }
-                    })
-                    .count();
-                count >= usize::from(*target)
-            }
-            _ => panic!("non-condition node passed to condition evaluator: {node:?}"),
-        }
-    }
-
-    fn evaluate_behavior_node(
-        &mut self,
-        creature: &CreatureState,
-        def: &CreatureDef,
-        node: &BehaviorNode,
-    ) -> BehaviorEval {
-        match node {
-            BehaviorNode::CanSeeTarget
-            | BehaviorNode::CanHearTarget
-            | BehaviorNode::CanSmellTrail
-            | BehaviorNode::HealthBelow(_)
-            | BehaviorNode::HungerAbove(_)
-            | BehaviorNode::IsNighttime
-            | BehaviorNode::LightLevelBelow(_)
-            | BehaviorNode::TemperatureInRange
-            | BehaviorNode::NearNest
-            | BehaviorNode::AlliesNearby(_) => {
-                if self.evaluate_behavior_condition(creature, def, node) {
-                    BehaviorEval::Success
-                } else {
-                    BehaviorEval::Failure
-                }
-            }
-            BehaviorNode::Eat { target_material }
-                if self
-                    .nearest_material_voxel(creature.actor.pose().position, 8, *target_material)
-                    .is_none() =>
-            {
-                BehaviorEval::Failure
-            }
-            BehaviorNode::CallAllies { radius } => {
-                self.call_nearby_allies(
-                    &creature.species_name,
-                    creature.actor.pose().position,
-                    *radius,
-                );
-                BehaviorEval::Success
-            }
-            BehaviorNode::Sequence(children) => {
-                for child in children {
-                    match self.evaluate_behavior_node(creature, def, child) {
-                        BehaviorEval::Success => {}
-                        BehaviorEval::Failure => return BehaviorEval::Failure,
-                        BehaviorEval::Action(action) => return BehaviorEval::Action(action),
-                    }
-                }
-                BehaviorEval::Success
-            }
-            BehaviorNode::Selector(children) => {
-                for child in children {
-                    match self.evaluate_behavior_node(creature, def, child) {
-                        BehaviorEval::Failure => {}
-                        other => return other,
-                    }
-                }
-                BehaviorEval::Failure
-            }
-            BehaviorNode::Parallel(children) => {
-                for child in children {
-                    if let BehaviorEval::Action(action) =
-                        self.evaluate_behavior_node(creature, def, child)
-                    {
-                        return BehaviorEval::Action(action);
-                    }
-                }
-                BehaviorEval::Success
-            }
-            BehaviorNode::RepeatUntilFail(child) => {
-                match self.evaluate_behavior_node(creature, def, child) {
-                    BehaviorEval::Failure => BehaviorEval::Success,
-                    other => other,
-                }
-            }
-            BehaviorNode::Inverter(child) => {
-                match self.evaluate_behavior_node(creature, def, child) {
-                    BehaviorEval::Success => BehaviorEval::Failure,
-                    BehaviorEval::Failure => BehaviorEval::Success,
-                    BehaviorEval::Action(action) => BehaviorEval::Action(action),
-                }
-            }
-            action => BehaviorEval::Action(action.clone()),
-        }
-    }
-
-    fn select_creature_action(
-        &mut self,
-        creature: &CreatureState,
-        def: &CreatureDef,
-    ) -> Option<BehaviorNode> {
-        let root = self
-            .world
-            .behaviors()
-            .get(&def.behavior)
-            .unwrap_or_else(|| panic!("missing behavior tree {}", def.behavior))
-            .root
-            .clone();
-        match self.evaluate_behavior_node(creature, def, &root) {
-            BehaviorEval::Action(action) => Some(action),
-            BehaviorEval::Success | BehaviorEval::Failure => None,
-        }
-    }
-
-    fn apply_player_damage(&mut self, damage: f32) {
-        use cosmos_engine::player_sim::{BodyPart, armor_damage_reduction, armor_for_body_part};
-        let raw = round_clamped_u16(damage, 1, 100);
-        let selector = usize::from(self.stats.health.value().saturating_sub(raw) % 6);
-        let armor = armor_for_body_part(&self.equipment, BodyPart::ALL[selector]);
-        let damage_points =
-            round_clamped_u16(damage * (1.0 - armor_damage_reduction(armor)), 1, 100);
-        let next = self.stats.health.value().saturating_sub(damage_points);
-        self.stats.health = SurvivalMeter::new(next);
-        let target = damage_body_part(&mut self.player.body, selector);
-        target.health = target.health.saturating_sub(damage_points);
-    }
-
-    fn execute_creature_forage_or_dig(
-        &mut self,
-        id: ActorId,
-        creature: &CreatureState,
-        def: &CreatureDef,
-        action: &BehaviorNode,
-    ) -> bool {
-        let pos = creature.actor.pose().position;
-        match *action {
-            BehaviorNode::Eat { target_material } => {
-                let Some(food_pos) = self.nearest_material_voxel(pos, 8, target_material) else {
-                    return false;
-                };
-                if can_interact_with(&creature.actor, food_pos) {
-                    let _ = remove_voxel_for_player(&mut self.world, food_pos);
-                    if let Some(state) = self.creatures.get_mut(&id) {
-                        state.needs.hunger = (state.needs.hunger - 0.45).max(0.0);
-                    }
-                    self.pending_packets
-                        .push(ServerPacket::VoxelChange(cosmos_net::VoxelChange {
-                            pos: food_pos,
-                            material: 0,
-                        }));
-                    true
-                } else {
-                    self.move_creature_actor(id, food_pos)
-                }
-            }
-            BehaviorNode::Drink => {
-                let Some(water_pos) =
-                    self.nearest_material_voxel(pos, 6, self.active_planet.sea_material)
-                else {
-                    return false;
-                };
-                if can_interact_with(&creature.actor, water_pos) {
-                    if let Some(state) = self.creatures.get_mut(&id) {
-                        state.needs.thirst = (state.needs.thirst - 0.6).max(0.0);
-                    }
-                    true
-                } else {
-                    self.move_creature_actor(id, water_pos)
-                }
-            }
-            BehaviorNode::Dig { direction } => {
-                let (dx, dy, dz) = direction.offset();
-                let target = self.active_planet.habitat_offset(
-                    pos,
-                    i64::from(dx),
-                    i64::from(dy),
-                    i64::from(dz),
-                );
-                let voxel = self.world.get_voxel_lazy(target);
-                if voxel.material == 0 {
-                    self.move_creature_actor(id, target)
-                } else if let LocomotionType::Burrowing { max_hardness } = def.locomotion
-                    && self.materials[voxel.material].hardness <= max_hardness
-                {
-                    let _ = self
-                        .world
-                        .set_voxel_lazy(target, cosmos_core::voxel::Voxel::VACUUM);
-                    self.pending_packets
-                        .push(ServerPacket::VoxelChange(cosmos_net::VoxelChange {
-                            pos: target,
-                            material: 0,
-                        }));
-                    true
-                } else {
-                    false
-                }
-            }
-            _ => unreachable!("non-forage/dig action routed to forage/dig handler"),
-        }
-    }
-
-    fn execute_creature_action(
-        &mut self,
-        id: ActorId,
-        creature: &CreatureState,
-        def: &CreatureDef,
-        action: BehaviorNode,
-    ) -> bool {
-        match action {
-            BehaviorNode::Wander { radius } => {
-                let target = cosmos_engine::fauna::wander_target(
-                    &self.active_planet,
-                    def,
-                    id,
-                    creature.home,
-                    self.world_tick,
-                    FAUNA_TICK_RATE,
-                    radius,
-                );
-                self.move_creature_actor(id, target)
-            }
-            BehaviorNode::Patrol { waypoints } => {
-                if waypoints.is_empty() {
-                    return false;
-                }
-                let Some(state) = self.creatures.get_mut(&id) else {
-                    return false;
-                };
-                let waypoint = waypoints[state.patrol_index % waypoints.len()];
-                let target = WorldPos {
-                    x: state.home.x + waypoint.x,
-                    y: state.home.y + waypoint.y,
-                    z: state.home.z + waypoint.z,
-                };
-                if state.actor.pose().position == target {
-                    state.patrol_index = (state.patrol_index + 1) % waypoints.len();
-                    return false;
-                }
-                self.move_creature_actor(id, target)
-            }
-            BehaviorNode::ChaseTarget => self.move_creature_actor(id, self.player_position()),
-            BehaviorNode::FleeFromTarget => {
-                let player = self.player_position();
-                let pos = creature.actor.pose().position;
-                let target = WorldPos {
-                    x: pos.x + (pos.x - player.x).signum() * 4,
-                    y: pos.y + (pos.y - player.y).signum() * 4,
-                    z: pos.z + (pos.z - player.z).signum() * 4,
-                };
-                self.move_creature_actor(id, target)
-            }
-            BehaviorNode::AttackMelee { damage, range } => {
-                if can_interact_with(&creature.actor, self.player_position()) || {
-                    let pos = creature.actor.pose().position;
-                    let player = self.player_position();
-                    let distance = (player.x - pos.x).abs()
-                        + (player.y - pos.y).abs()
-                        + (player.z - pos.z).abs();
-                    i64_to_f32(distance) <= range
-                } {
-                    self.apply_player_damage(damage);
-                    true
-                } else {
-                    self.move_creature_actor(id, self.player_position())
-                }
-            }
-            BehaviorNode::AttackRanged { range, .. } => {
-                let pos = creature.actor.pose().position;
-                let player = self.player_position();
-                let distance =
-                    (player.x - pos.x).abs() + (player.y - pos.y).abs() + (player.z - pos.z).abs();
-                if i64_to_f32(distance) <= range {
-                    self.apply_player_damage(def.stats.damage * 0.5);
-                    true
-                } else {
-                    self.move_creature_actor(id, self.player_position())
-                }
-            }
-            BehaviorNode::ReturnToNest { pos } => self.move_creature_actor(id, pos),
-            BehaviorNode::Eat { .. } | BehaviorNode::Drink | BehaviorNode::Dig { .. } => {
-                self.execute_creature_forage_or_dig(id, creature, def, &action)
-            }
-            BehaviorNode::Sleep => {
-                if let Some(state) = self.creatures.get_mut(&id) {
-                    state.needs.fatigue = (state.needs.fatigue - 0.35).max(0.0);
-                }
-                false
-            }
-            BehaviorNode::Hide => self.move_creature_actor(id, creature.home),
-            other => panic!("unsupported direct creature action {other:?}"),
-        }
-    }
-
-    fn occupies_player_body(&self, pos: WorldPos) -> bool {
-        let player = self.player_position();
-        pos == player || pos == self.active_planet.habitat_offset(player, 0, 1, 0)
-    }
-
-    fn is_creature_step_blocked_by_entity(&self, pos: WorldPos) -> bool {
-        self.occupies_player_body(pos)
-            || self.creature_id_at(pos).is_some()
-            || self.robot_id_at(pos).is_some()
-            || self.machine_blocks.contains_key(&pos)
-            || self.processor_blocks.contains_key(&pos)
-    }
-
-    fn creature_step_allowed(&mut self, def: &CreatureDef, next: WorldPos) -> bool {
-        if self.is_creature_step_blocked_by_entity(next) {
-            return false;
-        }
-        let voxel = self.world.get_voxel_lazy(next);
-        let support = self.active_planet.habitat_offset(next, 0, -1, 0);
-        let below = self.world.get_voxel_lazy(support);
-        match def.locomotion {
-            LocomotionType::Walking { .. } | LocomotionType::Climbing { .. } => {
-                voxel.material == 0
-                    && below.material != 0
-                    && self.creature_id_at(support).is_none()
-                    && !self.occupies_player_body(support)
-                    && (voxel.fluid_level == 0
-                        || voxel.fluid_type != self.active_planet.sea_material)
-            }
-            LocomotionType::Flying { .. } => {
-                let [low, high] = def.spawn_conditions.altitude_range;
-                voxel.material == 0 && (low..=high).contains(&self.active_planet.altitude_m(next))
-            }
-            LocomotionType::Aquatic { .. } => {
-                let sea = self.active_planet.sea_material;
-                sea != 0
-                    && (voxel.material == sea
-                        || (voxel.material == 0
-                            && voxel.fluid_type == sea
-                            && voxel.fluid_level > 0))
-            }
-            LocomotionType::Burrowing { max_hardness } => {
-                (voxel.material == 0 && below.material != 0)
-                    || (voxel.material != 0
-                        && self.materials[voxel.material].hardness <= max_hardness)
-            }
+    fn habitat_terrain(&mut self) -> HabitatTerrain<'_, impl Fn(WorldPos) -> bool> {
+        let feet = self.player_position();
+        let head = self.active_planet.habitat_offset(feet, 0, 1, 0);
+        let creatures = &self.creatures;
+        let robots = &self.robots;
+        let machines = &self.machine_blocks;
+        let processors = &self.processor_blocks;
+        HabitatTerrain {
+            rate: TICK_RATE,
+            world: &mut self.world,
+            planet: &self.active_planet,
+            materials: &self.materials,
+            occupied: move |pos| {
+                pos == feet
+                    || pos == head
+                    || creatures.values().any(|c| c.actor.pose().position == pos)
+                    || robots.values().any(|r| r.pose().position == pos)
+                    || machines.contains_key(&pos)
+                    || processors.contains_key(&pos)
+            },
         }
     }
 
@@ -7223,36 +6692,27 @@ impl InGameSession {
             return false;
         };
         let def = self.find_creature_def(&creature.species_name);
-        let origin = creature.actor.pose().position;
-        let material = creature.actor.material;
-        let moved = if let Some(next) =
-            cosmos_engine::fauna::step_candidates(&self.active_planet, &def, origin, target)
-                .find(|&pos| self.creature_step_allowed(&def, pos))
-        {
-            let _ = self
-                .world
-                .set_voxel_lazy(origin, cosmos_core::voxel::Voxel::VACUUM);
-            let _ = self
-                .world
-                .set_voxel_lazy(next, cosmos_core::voxel::Voxel::solid(material));
+        let mut pose = creature.actor.pose();
+        let tick = self.world_tick;
+        let changes = creature.activity.stride(
+            &mut self.habitat_terrain(),
+            tick,
+            &def,
+            &mut pose,
+            creature.actor.material,
+            target,
+        );
+        let moved = if let Some(changes) = changes {
+            creature.actor.set_pose(pose);
+            for (pos, material) in changes {
+                self.pending_packets
+                    .push(ServerPacket::VoxelChange(cosmos_net::VoxelChange {
+                        pos,
+                        material,
+                    }));
+            }
             self.pending_packets
-                .push(ServerPacket::VoxelChange(cosmos_net::VoxelChange {
-                    pos: origin,
-                    material: 0,
-                }));
-            self.pending_packets
-                .push(ServerPacket::VoxelChange(cosmos_net::VoxelChange {
-                    pos: next,
-                    material,
-                }));
-            let facing = cosmos_engine::fauna::step_facing(&self.active_planet, origin, next);
-            creature.actor.set_pose(ActorPose {
-                position: next,
-                facing,
-                ..creature.actor.pose()
-            });
-            creature.needs.fatigue = (creature.needs.fatigue + 0.04).clamp(0.0, 1.0);
-            self.queue_creature_update(id, &creature);
+                .push(Self::creature_update(id, &creature));
             true
         } else {
             false
@@ -7273,25 +6733,15 @@ impl InGameSession {
             }));
     }
 
-    fn queue_creature_update(&mut self, id: ActorId, creature: &CreatureState) {
-        self.pending_packets
-            .push(ServerPacket::CreatureUpdate(cosmos_net::CreatureUpdate {
-                creature_id: id,
-                pose: creature.actor.pose(),
-                health: creature.health,
-                hunger: creature.needs.hunger,
-                fear: creature.needs.fear,
-                fatigue: creature.needs.fatigue,
-            }));
-    }
-
-    fn queue_creature_death(&mut self, id: ActorId, creature: &CreatureState, def: &CreatureDef) {
-        self.pending_packets
-            .push(ServerPacket::CreatureDeath(cosmos_net::CreatureDeath {
-                creature_id: id,
-                pose: creature.actor.pose(),
-                drops: def.drops.clone(),
-            }));
+    fn creature_update(id: ActorId, creature: &CreatureState) -> ServerPacket {
+        ServerPacket::CreatureUpdate(cosmos_net::CreatureUpdate {
+            creature_id: id,
+            pose: creature.actor.pose(),
+            health: creature.health,
+            hunger: creature.activity.needs.hunger,
+            fear: creature.activity.needs.fear,
+            fatigue: creature.activity.needs.fatigue,
+        })
     }
 
     fn move_robot_actor(&mut self, id: ActorId, target: WorldPos) -> bool {
@@ -7384,61 +6834,80 @@ impl InGameSession {
     }
 
     fn tick_creatures(&mut self) -> bool {
-        let mut creature_ids = self.creatures.keys().copied().collect::<Vec<_>>();
-        creature_ids.sort_unstable();
-        let mut changed = false;
-        for id in creature_ids {
-            let Some(snapshot) = self.creatures.get(&id) else {
-                continue;
-            };
-            let def = self
-                .world
-                .creatures()
-                .get_by_name(&snapshot.species_name)
-                .expect("registered creature");
-            if !cosmos_engine::fauna::movement_due(def, id, self.world_tick, FAUNA_TICK_RATE) {
-                continue;
-            }
-            let def = def.clone();
-            let light = self.estimate_light_level(snapshot.actor.pose().position);
-            if let Some(state) = self.creatures.get_mut(&id) {
-                state.needs.hunger = (state.needs.hunger + 0.01).clamp(0.0, 1.0);
-                state.needs.thirst = (state.needs.thirst + 0.008).clamp(0.0, 1.0);
-                state.needs.fatigue = (state.needs.fatigue + 0.004).clamp(0.0, 1.0);
-                if light > 1.0 - def.senses.light_sensitivity {
-                    state.needs.fear = def
-                        .senses
-                        .light_sensitivity
-                        .mul_add(0.05, state.needs.fear)
-                        .clamp(0.0, 1.0);
-                } else {
-                    state.needs.fear = (state.needs.fear - 0.02).max(0.0);
-                }
-            }
-            let refreshed = self
-                .creatures
-                .get(&id)
-                .cloned()
-                .expect("creature must still exist after need update");
-            let action = self.select_creature_action(&refreshed, &def);
-            let urgent = matches!(
-                action,
-                Some(
-                    BehaviorNode::AttackMelee { .. }
-                        | BehaviorNode::ChaseTarget
-                        | BehaviorNode::FleeFromTarget
+        let mut animals: Vec<_> = self
+            .creatures
+            .iter()
+            .map(|(&id, c)| {
+                let pose = c.actor.pose();
+                let def = self
+                    .world
+                    .creatures()
+                    .get_by_name(&c.species_name)
+                    .expect("registered creature");
+                (
+                    HabitatActor {
+                        id,
+                        def,
+                        pose,
+                        home: c.home,
+                        health: c.health,
+                    },
+                    c.activity,
                 )
-            );
-            if !urgent && refreshed.needs.fatigue > 0.85 {
-                changed |= self.execute_creature_action(id, &refreshed, &def, BehaviorNode::Sleep);
-            } else if !urgent
-                && refreshed.needs.thirst > 0.7
-                && self.active_planet.sea_material != 0
-                && self.execute_creature_action(id, &refreshed, &def, BehaviorNode::Drink)
+            })
+            .collect();
+        animals.sort_unstable_by_key(|(actor, _)| actor.id);
+        // Armour is evaluated on the struck limb once the direction of attack is known.
+        let player = FaunaPlayerTarget {
+            id: 0,
+            position: self.player_position(),
+            armor: 0.0,
+        };
+        let steps = self.fauna.step(
+            &HabitatTick {
+                world: &self.world,
+                weather: &self.simulation.weather,
+                planet: &self.active_planet,
+                materials: &self.materials,
+                items: &self.items,
+                players: &[player],
+                tick: self.world_tick,
+                rate: TICK_RATE,
+            },
+            &animals,
+        );
+        let mut changed = false;
+        for mut step in steps {
+            if let Some(pos) = step.consume(&mut self.world) {
+                self.pending_packets
+                    .push(ServerPacket::VoxelChange(cosmos_net::VoxelChange {
+                        pos,
+                        material: 0,
+                    }));
+                changed = true;
+            }
+            let creature = self
+                .creatures
+                .get_mut(&step.id)
+                .expect("scheduled creature");
+            creature.activity = step.state;
+            if !step.due {
+                continue;
+            }
+            let pose = creature.actor.pose();
+            if let Some((_, damage)) = step.strike {
+                self.apply_player_damage(pose, damage);
+                changed = true;
+            }
+            if step
+                .destination
+                .is_some_and(|target| self.move_creature_actor(step.id, target))
             {
                 changed = true;
-            } else if let Some(action) = action {
-                changed |= self.execute_creature_action(id, &refreshed, &def, action);
+            } else {
+                let creature = self.creatures.get(&step.id).expect("stationary creature");
+                self.pending_packets
+                    .push(Self::creature_update(step.id, creature));
             }
         }
         changed
@@ -7469,8 +6938,6 @@ fn spiral_ring(radius: i64) -> impl Iterator<Item = (i64, i64)> {
     offsets.into_iter()
 }
 
-const NEED_SCALE: f32 = 1000.0;
-
 #[derive(Default)]
 struct ScriptSensorSamples {
     sensed_voxels: FxHashMap<CellOffset, MaterialId>,
@@ -7499,14 +6966,6 @@ fn round_clamped_u8(value: f32, max: u8) -> u8 {
 }
 
 #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-fn trunc_clamped_u8(value: f32, max: u8) -> u8 {
-    if !value.is_finite() {
-        return 0;
-    }
-    value.clamp(0.0, f32::from(max)) as u8
-}
-
-#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
 fn round_clamped_u16(value: f32, min: u16, max: u16) -> u16 {
     if !value.is_finite() {
         return min;
@@ -7524,17 +6983,10 @@ const fn i32_to_f32(value: i32) -> f32 {
     value as f32
 }
 
+#[cfg(test)]
 #[allow(clippy::cast_precision_loss)]
 const fn i64_to_f32(value: i64) -> f32 {
     value as f32
-}
-
-fn quantize_need(value: f32) -> u16 {
-    round_clamped_u16(value.clamp(0.0, 1.0) * NEED_SCALE, 0, 1000)
-}
-
-fn restore_need(value: u16) -> f32 {
-    f32::from(value) / NEED_SCALE
 }
 
 fn player_body_record(body: PlayerBodyParts) -> PlayerBodyRecord {
@@ -7573,15 +7025,18 @@ fn restore_player_body_part(part: PlayerBodyPartRecord) -> BodyPartState {
     }
 }
 
-fn damage_body_part(body: &mut PlayerBodyParts, selector: usize) -> &mut BodyPartState {
-    match selector {
-        0 => &mut body.head,
-        1 => &mut body.torso,
-        2 => &mut body.left_arm,
-        3 => &mut body.right_arm,
-        4 => &mut body.left_leg,
-        5 => &mut body.right_leg,
-        unexpected => panic!("body part selector out of range: {unexpected}"),
+const fn damage_body_part(
+    body: &mut PlayerBodyParts,
+    part: cosmos_engine::player_sim::BodyPart,
+) -> &mut BodyPartState {
+    use cosmos_engine::player_sim::BodyPart;
+    match part {
+        BodyPart::Head => &mut body.head,
+        BodyPart::Torso => &mut body.torso,
+        BodyPart::LeftArm => &mut body.left_arm,
+        BodyPart::RightArm => &mut body.right_arm,
+        BodyPart::LeftLeg => &mut body.left_leg,
+        BodyPart::RightLeg => &mut body.right_leg,
     }
 }
 
@@ -7785,6 +7240,83 @@ mod tests {
         (active_planet, session)
     }
 
+    #[test]
+    fn weather_tracks_loaded_surface_and_wakes_only_real_deposits() {
+        let (planet, mut session) = survival_session();
+        let start = session.weather().snapshot();
+        let low = start
+            .cloud_water_column
+            .iter()
+            .copied()
+            .reduce(f32::min)
+            .unwrap();
+        let high = start
+            .cloud_water_column
+            .iter()
+            .copied()
+            .reduce(f32::max)
+            .unwrap();
+        assert!(high > low && low >= 0.0);
+        let up =
+            cosmos_engine::power_net::local_radial_up(session.player_position(), planet.center);
+        let initial_wind = glam::Vec3::from_array(session.local_wind());
+        assert!(initial_wind.length() > 0.0 && initial_wind.dot(up).abs() < 0.001);
+        session.simulation.weather.set_all_cloud_water(2.0);
+        let cadence = session.sim_config.weather_interval_ticks;
+        session.world_tick = cadence - 2;
+        session.tick_world();
+        assert_eq!(session.precipitation(), []);
+        session.tick_world();
+        assert_eq!(session.weather().last_updated_tick(), cadence);
+        assert_ne!(session.precipitation(), []);
+        for deposit in session.precipitation() {
+            let coord = deposit.pos.to_chunk_and_local().0;
+            let voxel = session.world().voxels().get_voxel(deposit.pos);
+            assert!(
+                session
+                    .simulation
+                    .active_chunks
+                    .is_active(cosmos_simulate::SimKind::Thermal, coord)
+            );
+            match deposit.kind {
+                cosmos_simulate::PrecipitationKind::Rain => {
+                    assert_eq!(
+                        voxel.fluid_level,
+                        session.sim_config.weather.rain_drop_fluid_level
+                    );
+                    assert!(
+                        session
+                            .simulation
+                            .active_chunks
+                            .is_active(cosmos_simulate::SimKind::Fluid, coord)
+                    );
+                }
+                _ => assert_ne!(voxel.material, 0),
+            }
+        }
+        for name in ["desert", "asteroid_belt"] {
+            let other = session.planets().get_by_name(name).unwrap().clone();
+            session
+                .simulation
+                .enter_atmosphere(&other, session.world.biomes(), &session.materials);
+            assert_eq!(session.precipitation(), []);
+            assert!(
+                session
+                    .weather()
+                    .snapshot()
+                    .cloud_water_column
+                    .iter()
+                    .all(|&m| m == 0.0)
+            );
+            if !other.has_atmosphere {
+                assert_eq!(
+                    session.simulation.surface_wind(&other, other.center),
+                    glam::Vec3::ZERO
+                );
+            }
+        }
+    }
+
     fn survival_session_with_processor() -> (InGameSession, WorldPos) {
         let (_, mut session) = survival_session();
         let processor_pos = offset(session.player_position(), 0, 2, 0);
@@ -7962,57 +7494,112 @@ mod tests {
                     step_candidates(planet, wolf, pos, target).next(),
                     Some(target)
                 );
-                let facing: [i32; 3] = step_facing(planet, pos, target).offset().into();
+                let facing: [i32; 3] =
+                    step_facing(planet, pos, target, cosmos_core::direction::Direction::PosZ)
+                        .offset()
+                        .into();
                 assert_eq!(facing[axis], 0);
                 assert_eq!(planet.altitude_m(target), planet.altitude_m(pos) + 1);
             }
         }
     }
 
+    fn assert_spawn_site(session: &InGameSession, species: &str, pos: WorldPos) {
+        let planet = session.active_planet();
+        let habitat =
+            cosmos_planet::generator::surface_habitat(planet, session.world().biomes(), pos);
+        let def = session.find_creature_def(species);
+        let conditions = &def.spawn_conditions;
+        let [cold, hot] = conditions.temperature_range;
+        let [low, high] = conditions.altitude_range;
+        let [dark, bright] = conditions.light_range;
+        assert!(habitat.biome.creature_species.contains(&def.name));
+        assert!((cold..=hot).contains(&habitat.temperature_k));
+        assert!((low..=high).contains(&planet.altitude_m(pos)));
+        assert!((dark..=bright).contains(&session.estimate_light_level(pos)));
+        let support = planet.habitat_offset(pos, 0, -1, 0);
+        assert_ne!(session.world().voxels().get_voxel(support).material, 0);
+        assert!(session.creature_id_at(support).is_none());
+        let in_chunk = session
+            .creatures
+            .values()
+            .filter(|other| {
+                other.species_name == species
+                    && other.actor.pose.position.to_chunk_and_local().0
+                        == pos.to_chunk_and_local().0
+            })
+            .count();
+        assert!(in_chunk <= usize::from(conditions.max_per_chunk));
+    }
+
+    #[test]
+    fn starter_world_populates_local_desert_and_polar_habitats() {
+        use cosmos_planet::generator::surface_habitat;
+        let (planet, mut session) = survival_session();
+        let spawn = session.player_position();
+        // Surface sites on seed 1. Wait for the next spawn interval
+        // where the first draw is obstructed by the terrain or canopy.
+        for (biome, species, [x, y, z], attempt) in [
+            ("desert", "sand_worm", [4755, -355, -1503], 1),
+            ("tundra", "ice_bear", [-754, 700, 4890], 1),
+            ("ice_desert", "ice_bear", [-538, -1559, -4734], 1),
+            ("snow_forest", "ice_bear", [-63, 4395, 2417], 1),
+            ("glacier", "ice_bear", [438, 2115, 4518], 1),
+            ("taiga", "ice_bear", [942, -3407, -3554], 2),
+        ] {
+            let def = session.find_creature_def(species);
+            let observer = WorldPos { x, y, z };
+            assert_eq!(
+                surface_habitat(&planet, session.world().biomes(), observer)
+                    .biome
+                    .name,
+                biome
+            );
+            let tick = u64::from(def.spawn_conditions.spawn_interval_ticks) * attempt;
+            let [lo, hi] = def.spawn_conditions.group_size.map(usize::from);
+            session.set_world_tick(tick);
+            // The same species at the same time needs a suitable local biome.
+            assert_eq!(
+                session
+                    .habitat_terrain()
+                    .spawn_group(&def, spawn, tick, Vec::new(), hi),
+                [] as [cosmos_core::coord::WorldPos; 0]
+            );
+            let existing = session.creatures.keys().copied().collect::<Vec<_>>();
+            session.teleport_player_to(observer);
+            assert!(session.populate_habitat(false), "{biome} at {observer:?}");
+            let group = session
+                .creatures
+                .iter()
+                .filter(|(id, c)| !existing.contains(id) && c.species_name == species)
+                .map(|(_, c)| c.actor.pose.position)
+                .collect::<Vec<_>>();
+            assert!((lo..=hi).contains(&group.len()), "{species} in {biome}");
+            for pos in group {
+                assert_eq!(
+                    surface_habitat(&planet, session.world().biomes(), pos)
+                        .biome
+                        .name,
+                    biome
+                );
+                assert_spawn_site(&session, species, pos);
+            }
+        }
+    }
+
     #[test]
     fn session_bootstraps_surface_fauna_for_new_worlds() {
-        let registry = registry();
-        let active_planet = registry.get_by_name("start").expect("start planet").clone();
-        let mut world = world(&registry);
-        world.prewarm_spawn_area(&active_planet, SpawnArea::new(1, 1));
-        let session = InGameSession::new(
-            world,
-            active_planet,
-            GameMode::Survival,
-            items(),
-            materials(),
-            machines(),
-            recipes(),
-            achievements(),
-        );
+        let (_, session) = survival_session();
         assert!(
             session.creature_count() > 0,
             "new sessions must bootstrap at least one creature near the playable surface"
         );
         for creature in session.creatures.values() {
-            let pos = creature.actor.pose.position;
-            let site = cosmos_planet::generator::surface_habitat(
-                session.active_planet(),
-                session.world().biomes(),
-                pos,
+            assert_spawn_site(
+                &session,
+                &creature.species_name,
+                creature.actor.pose.position,
             );
-            assert!(site.biome.creature_species.contains(&creature.species_name));
-            let def = session.find_creature_def(&creature.species_name);
-            let [min, max] = def.spawn_conditions.temperature_range;
-            assert!((min..=max).contains(&site.temperature_k));
-            let support = session.active_planet.habitat_offset(pos, 0, -1, 0);
-            assert_ne!(session.world().voxels().get_voxel(support).material, 0);
-            assert!(session.creature_id_at(support).is_none());
-            let in_chunk = session
-                .creatures
-                .values()
-                .filter(|other| {
-                    other.species_name == creature.species_name
-                        && other.actor.pose.position.to_chunk_and_local().0
-                            == pos.to_chunk_and_local().0
-                })
-                .count();
-            assert!(in_chunk <= usize::from(def.spawn_conditions.max_per_chunk));
         }
     }
 
@@ -8032,11 +7619,12 @@ mod tests {
             recipes(),
             achievements(),
         );
+        let stone = session.materials.id_of("stone").unwrap();
         let origin = session.player_position();
         let hit = offset(origin, 0, 1, 0);
         let _ = session
             .world_mut()
-            .set_voxel_lazy(hit, cosmos_core::voxel::Voxel::solid(5));
+            .set_voxel_lazy(hit, cosmos_core::voxel::Voxel::solid(stone));
         session.apply_probe(InteractionProbeResult {
             hit: Some(InteractionTarget {
                 hit,
@@ -8047,7 +7635,7 @@ mod tests {
         });
         let target = session.target().expect("target from probe");
         assert_eq!(target.place.y, origin.y + 2);
-        assert_eq!(target.material, 5);
+        assert_eq!(target.material, stone);
     }
 
     #[test]
@@ -8774,6 +8362,60 @@ mod tests {
     }
 
     #[test]
+    fn mining_frozen_water_uses_ice_hardness_drop_and_debris() {
+        use super::{MineOutcome, TargetActionPromptKind};
+        use cosmos_core::voxel::Voxel;
+        let (_, mut session) = survival_session();
+        let water = session.materials.id_of("water").unwrap();
+        let ice = session.materials.id_of("ice").unwrap();
+        let hit = offset(session.player_position(), 0, 1, -1);
+        let place = offset(hit, 0, 0, 1);
+        session
+            .world
+            .set_voxel_lazy(hit, Voxel::new(water, 0, 0, 260.0, 101_325.0));
+        session.apply_probe(InteractionProbeResult {
+            hit: Some(InteractionTarget {
+                hit,
+                place,
+                material: ice,
+                face: Direction::PosZ,
+            }),
+        });
+        let target = session.target().unwrap();
+        assert_eq!(target.material, ice);
+        assert_eq!(
+            session.target_break_action_kind(target),
+            Some(TargetActionPromptKind::HoldToMine)
+        );
+        let before = |s: &InGameSession, m| s.inventory().count_material(s.items(), m);
+        let ice_count = before(&session, ice);
+        let water_count = before(&session, water);
+        assert!(matches!(
+            session.step_mining_target(0.01),
+            MineOutcome::InProgress { .. }
+        ));
+        assert_eq!(session.world.voxels().get_voxel(hit).material, water);
+        let remaining = session.mining_session().required_seconds;
+        assert!(
+            matches!(session.step_mining_target(remaining), MineOutcome::Harvested{material,..} if material == ice)
+        );
+        assert_eq!(before(&session, ice), ice_count + 1);
+        assert_eq!(before(&session, water), water_count);
+        assert_eq!(session.world.voxels().get_voxel(hit).material, 0);
+        let bursts = session.take_break_effects();
+        assert_eq!(bursts.len(), 1);
+        assert_eq!(bursts[0].color[..3], session.materials[ice].optical.albedo);
+        assert!(matches!(
+            session.step_mining_target(remaining),
+            MineOutcome::EmptyTarget
+        ));
+        assert_eq!(
+            session.take_break_effects(),
+            [] as [cosmos_render::ParticleEmitterRequest; 0]
+        );
+    }
+
+    #[test]
     fn mining_prompt_and_required_tool_tier_agree() {
         use super::{MineOutcome, TargetActionPromptKind};
         use cosmos_core::voxel::Voxel;
@@ -8887,7 +8529,15 @@ mod tests {
             achievements(),
         );
 
-        session.apply_player_damage(7.0);
+        let position = session.player_position();
+        session.player.pose.facing = Direction::PosZ;
+        let attacker = cosmos_core::actor::ActorPose {
+            position: session.active_planet.habitat_offset(position, 1, 0, 0),
+            facing: Direction::NegX,
+            eye_height: 1.0,
+        };
+        session.apply_player_damage(attacker, 7.0);
+        let _ = session.tick_survival();
 
         assert_eq!(session.stats().health.value(), 93);
         let body = session.player_body_parts();
@@ -10528,6 +10178,77 @@ mod tests {
     }
 
     #[test]
+    fn mining_above_a_burrow_collects_the_cover_before_exposing_its_occupant() {
+        use super::MineOutcome;
+        use cosmos_core::voxel::Voxel;
+        let (_, mut session) = survival_session();
+        let pos = offset(session.player_position(), 1, 0, 0);
+        let home = offset(pos, 0, 1, 0);
+        let sand = session.materials.id_of("sand").unwrap();
+        let worm = session.find_creature_def("sand_worm");
+        let _ = session.world.set_voxel_lazy(home, Voxel::VACUUM);
+        let _ = session.world.set_voxel_lazy(pos, Voxel::solid(sand));
+        session.spawn_creature(&worm, home);
+        let id = session.creature_id_at(home).unwrap();
+        assert!(session.move_creature_actor(id, pos));
+        assert_eq!(session.creature_id_at(pos), None);
+        let snapshot = |s: &InGameSession| {
+            s.creature_render_snapshots()
+                .into_iter()
+                .find(|c| c.id == id)
+                .unwrap()
+        };
+        assert_eq!(
+            snapshot(&session).cover_albedo,
+            Some(session.materials[sand].optical.albedo)
+        );
+        let marker = session.creatures[&id].actor.material;
+        let _ = session.drain_packets();
+        let before = session.inventory.count_material(&session.items, sand);
+        session.apply_probe(InteractionProbeResult {
+            hit: Some(InteractionTarget {
+                hit: pos,
+                place: home,
+                face: Direction::PosY,
+                material: sand,
+            }),
+        });
+        assert!(matches!(
+            session.step_mining_target(0.01),
+            MineOutcome::InProgress { .. }
+        ));
+        assert!(
+            matches!(session.step_mining_target(60.0), MineOutcome::Harvested { material, .. } if material == sand)
+        );
+        assert_eq!(
+            session.inventory.count_material(&session.items, sand),
+            before + 1
+        );
+        let grains = session.take_break_effects();
+        assert_eq!(grains.len(), 1);
+        assert!((grains[0].gravity_scale - 1.0).abs() < f32::EPSILON);
+        assert_eq!(session.creature_id_at(pos), Some(id));
+        assert!(snapshot(&session).cover_albedo.is_none());
+        assert!(matches!(
+            session.step_mining_target(0.01),
+            MineOutcome::EmptyTarget
+        ));
+        assert_eq!(session.remove_world_actor_or_voxel(pos), None);
+        let packets = session.drain_packets();
+        assert!(packets.iter().any(|packet| matches!(packet,
+            ServerPacket::VoxelChange(change) if change.pos == pos && change.material == marker
+        )));
+        assert!(
+            !packets
+                .iter()
+                .any(|packet| matches!(packet, ServerPacket::CreatureDeath(_)))
+        );
+        assert!(session.harvest_creature(pos));
+        assert!(!session.harvest_creature(pos));
+        assert_eq!(session.world.get_voxel_lazy(pos).material, 0);
+    }
+
+    #[test]
     fn harvesting_creature_queues_creature_death_packet() {
         let registry = registry();
         let active_planet = registry.get_by_name("start").expect("start planet").clone();
@@ -12006,6 +11727,31 @@ mod tests {
     #[test]
     fn start_spawn_is_temperate_with_starter_clothing_and_multiple_creatures() {
         let (_, mut session) = survival_session();
+        let spawn = session.player_position();
+        let up = session.active_planet().surface_up(spawn);
+        let voxels = session.world.voxels();
+        assert!(cosmos_engine::player_sim::is_solid_voxel(
+            voxels,
+            &session.materials,
+            up.surface_offset(spawn, 0, -1, 0)
+        ));
+        for east in -1..=1 {
+            for north in -1..=1 {
+                for height in 0..=2 {
+                    let pos = up.surface_offset(spawn, east, height, north);
+                    let voxel = voxels.get_voxel(pos);
+                    assert!(
+                        !cosmos_engine::player_sim::is_solid_voxel(voxels, &session.materials, pos)
+                            && cosmos_engine::player_sim::body::Immersion::liquid_height(
+                                &voxel,
+                                &session.materials,
+                            )
+                            .is_none(),
+                        "spawn at {spawn:?} obstructed by {voxel:?} at {pos:?}"
+                    );
+                }
+            }
+        }
         let ambient_k = session.environment_temperature_kelvin();
         assert!(
             (278.0..=308.0).contains(&ambient_k),

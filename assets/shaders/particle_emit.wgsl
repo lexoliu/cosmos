@@ -112,7 +112,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     ) * cmd.vel_jitter.w;
 
     let life = max(cmd.size_life_drag_grav.y, 0.05);
-    let size = max(cmd.size_life_drag_grav.x, 0.02);
+    let size = cmd.size_life_drag_grav.x;
 
     particles[slot] = Particle(
         vec4<f32>(cmd.origin_spread.xyz + pos_jitter, size),

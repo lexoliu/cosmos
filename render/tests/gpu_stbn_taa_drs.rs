@@ -175,7 +175,7 @@ fn zero_allocation_drs_across_repeated_scale_steps_and_sub_viewports() {
     let scales = [0.5f32, 1.0, 0.65, 0.85, 0.5, 0.72, 1.0, 0.65];
     for (frame_idx, &scale) in scales.iter().enumerate() {
         presenter.set_frame_index(u32::try_from(frame_idx).expect("frame_idx fits u32"));
-        presenter.set_render_scale(&gpu.device, &gpu.queue, RenderScale::new(scale));
+        presenter.set_render_scale(&gpu.device, RenderScale::new(scale));
         let (rw, rh) = presenter.render_extent();
         #[expect(
             clippy::cast_possible_truncation,
@@ -220,6 +220,23 @@ fn zero_allocation_drs_across_repeated_scale_steps_and_sub_viewports() {
     reason = "verifies both hardware TIMESTAMP_QUERY DRS and no-timestamp CPU fallback end to end"
 )]
 fn gpu_timestamp_queries_drive_drs_with_clean_cpu_fallback() {
+    fn menu_timing_is_not_scene_load(gpu: &TestGpu, presenter: &mut ComputePresenter) {
+        let mut control = DynamicResolutionController::with_initial_scale(
+            1000.0 / 60.0,
+            RenderScale::full(),
+            RenderScale::new(0.5),
+        );
+        let original = control;
+        for preset in [3, 5, 4] {
+            let _ = presenter.render_to_rgb(&gpu.device, &gpu.queue, preset);
+            let diagnostic = presenter.wait_gpu_frame_ms(&gpu.device, &gpu.queue);
+            assert_eq!(diagnostic.is_some(), presenter.supports_gpu_timestamps());
+            presenter.update_drs(&gpu.device, &gpu.queue, &mut control, 100.0);
+            assert_eq!(control, original);
+        }
+        presenter.set_render_scale(&gpu.device, RenderScale::full());
+    }
+
     // 1. Hardware/driver timestamp path (discrete/integrated GPU or software Vulkan).
     let gpu = create_test_gpu_with_optional_features();
     let negotiated = optional_device_features(&gpu.adapter);
@@ -264,6 +281,11 @@ fn gpu_timestamp_queries_drive_drs_with_clean_cpu_fallback() {
         );
         let allocs_before = presenter.total_texture_allocations();
 
+        menu_timing_is_not_scene_load(&gpu, &mut presenter);
+        let mut controller = DynamicResolutionController::new(0.001, RenderScale::full());
+        let pending = presenter.update_drs(&gpu.device, &gpu.queue, &mut controller, 60.0);
+        assert_eq!(pending.render_scale, RenderScale::full());
+
         // Cold submission can include deferred shader compilation. Its
         // timestamp must still fit within the measured submission and readback
         // interval. Apply the steady-state limit to the next complete frame.
@@ -290,21 +312,25 @@ fn gpu_timestamp_queries_drive_drs_with_clean_cpu_fallback() {
         // Drive DynamicResolutionController with a deliberately ultra-tight target
         // budget (0.001 ms) so real GPU timestamps consistently exceed target and
         // smoothly lower internal resolution without allocating any textures.
-        let mut controller = DynamicResolutionController::new(0.001, RenderScale::full());
-        let mut saw_gpu_timing = false;
+        let first = presenter.update_drs(&gpu.device, &gpu.queue, &mut controller, 60.0);
+        assert_eq!(first.timing_source, TimingSource::GpuTimestamp);
+        let timing = controller.smoothed_frame_ms();
+        presenter.set_frame_index(2);
+        let idle = presenter.update_drs(&gpu.device, &gpu.queue, &mut controller, 60.0);
+        assert_eq!(idle.render_scale, first.render_scale);
+        assert_eq!(controller.smoothed_frame_ms().to_bits(), timing.to_bits());
+        assert_ne!(
+            idle.jitter_offset.map(f32::to_bits),
+            first.jitter_offset.map(f32::to_bits)
+        );
+        assert!(!idle.reset_history);
         for f in 2..=26u32 {
             presenter.set_frame_index(f);
             let _ = presenter.render_to_rgb(&gpu.device, &gpu.queue, 1);
             let _ = presenter.wait_gpu_frame_ms(&gpu.device, &gpu.queue);
             let control = presenter.update_drs(&gpu.device, &gpu.queue, &mut controller, 16.6);
-            if control.timing_source == TimingSource::GpuTimestamp {
-                saw_gpu_timing = true;
-            }
+            assert_eq!(control.timing_source, TimingSource::GpuTimestamp);
         }
-        assert!(
-            saw_gpu_timing,
-            "DRS must consume TimingSource::GpuTimestamp"
-        );
         assert!(
             controller.render_scale().get() < RenderScale::full().get(),
             "real GPU timestamps above tight budget must lower DRS render scale (got {})",
@@ -339,6 +365,7 @@ fn gpu_timestamp_queries_drive_drs_with_clean_cpu_fallback() {
     );
     let allocs_before = fallback_presenter.total_texture_allocations();
 
+    menu_timing_is_not_scene_load(&gpu_no_ts, &mut fallback_presenter);
     let mut fallback_ctrl = DynamicResolutionController::new(16.6, RenderScale::full());
     for f in 0..30u32 {
         fallback_presenter.set_frame_index(f);
@@ -559,7 +586,7 @@ fn compute_taau_converges_drs_and_prevents_disocclusion_ghosting() {
     presenter.flush_scene_arena(&gpu.device, &gpu.queue);
 
     // Run at 0.5x DRS (64x36 internal -> 128x72 ComputeTAAU output).
-    presenter.set_render_scale(&gpu.device, &gpu.queue, RenderScale::new(0.5));
+    presenter.set_render_scale(&gpu.device, RenderScale::new(0.5));
     let allocs_before = presenter.total_texture_allocations();
 
     // Camera directly in front of the red pillar (x = 16, z = 4) looking along -Z.
@@ -601,6 +628,82 @@ fn compute_taau_converges_drs_and_prevents_disocclusion_ghosting() {
 }
 
 #[cfg(all(target_os = "macos", feature = "metalfx"))]
+fn assert_metalfx_registration(gpu: &TestGpu, presenter: &mut ComputePresenter) {
+    // An odd number of output pixels per tile makes the two edge directions
+    // cross different subpixel phases. Compare against an unjittered native view.
+    let (d, q) = (&gpu.device, &gpu.queue);
+    let mut voxels = solid_chunk(1);
+    for y in 0..32u8 {
+        for x in 0..32u8 {
+            voxels[LocalPos::new(x, y, 31).to_index()] = 1 + u16::from((x ^ y) & 1);
+        }
+    }
+    let wall = S64Builder::new().build_for_chunk_material(&voxels);
+    presenter
+        .upsert_chunk_s64(ChunkCoord { x: 0, y: 0, z: -1 }, &wall)
+        .unwrap();
+    presenter.flush_scene_arena(d, q);
+    presenter.set_camera_origin(16, 16, 15);
+    presenter.set_camera_angles(0.0, 0.0);
+    // The wall is 15.5 m away. Project 9 output pixels per metre.
+    let half_fov = (108.0_f32 / (9.0 * 15.5)).atan();
+    presenter.set_camera_fov_degrees(2.0 * half_fov.to_degrees());
+    presenter.set_camera_offset(0.0, 0.0, 0.5);
+    presenter.set_temporal_upscaling_enabled(false);
+    presenter.set_frame_index(0);
+    let native = presenter.render_to_rgb(d, q, 1);
+    let contrast = |[r, g, _]: [u8; 3]| i32::from(r) - i32::from(g);
+    assert!(contrast(rgb_at(&native, 196, 104)) > 30);
+    assert!(contrast(rgb_at(&native, 196, 113)) < -30);
+    presenter.set_temporal_upscaling_enabled(true);
+    let scale = RenderScale::new(0.5);
+    presenter.set_render_scale(d, scale);
+    presenter.reset_temporal_history();
+
+    let mut registered = 0u64;
+    let mut displaced = [0u64; 2];
+    let phases = cosmos_render::jitter_phase_count(scale);
+    for index in 0..phases {
+        // Translate by one output pixel on both axes per frame.
+        let shift = u16::try_from(index).unwrap();
+        let delta = f32::from(shift % 9) / 9.0;
+        let origin = 16 + i32::from(shift / 9);
+        presenter.set_camera_origin(origin, origin, 15);
+        presenter.set_camera_offset(delta, delta, 0.5);
+        presenter.set_frame_index(index + 1);
+        let frame = presenter.render_to_rgb(d, q, 1);
+        if index < phases / 2 {
+            continue;
+        }
+        // Measure red-green contrast against the known motion, excluding
+        // the silhouette. Wrong projection jitter blurs the moving edges.
+        let error = |dx: u32, dy: u32| {
+            let mut total = 0;
+            for y in 40..native.height - 40 {
+                for x in 90..native.width - 90 {
+                    let expected = contrast(rgb_at(&native, x, y));
+                    let actual = contrast(rgb_at(&frame, x - index + dx - 1, y + index + dy - 1));
+                    total += u64::from(expected.abs_diff(actual));
+                }
+            }
+            total
+        };
+        registered += error(1, 1);
+        displaced[0] += error(0, 1).min(error(2, 1));
+        displaced[1] += error(1, 0).min(error(1, 2));
+    }
+    // Require a 15% registration margin on each axis. At 2x on M2 Max
+    // the correct sign gives 26–32%, the opposite sign gives just 5–8%.
+    for neighbor in displaced {
+        assert!(
+            100 * registered < 85 * neighbor,
+            "moving grid lost registration: centered={registered}, displaced={displaced:?}"
+        );
+    }
+    presenter.set_render_scale(d, RenderScale::full());
+}
+
+#[cfg(all(target_os = "macos", feature = "metalfx"))]
 #[test]
 fn metalfx_reconstructs_current_surface_across_scale_resize_and_camera_cut() {
     let gpu = create_test_gpu_without_timestamps();
@@ -622,8 +725,10 @@ fn metalfx_reconstructs_current_surface_across_scale_resize_and_camera_cut() {
         return;
     }
     presenter.upload_material_palette(d, q, &test_palette());
-    presenter.set_camera_origin(16, 16, 4);
     presenter.set_sun_direction(0.0, 0.5, 0.86);
+    assert_metalfx_registration(&gpu, &mut presenter);
+    presenter.set_camera_fov_degrees(cosmos_render::DEFAULT_CAMERA_FOV_DEGREES);
+    presenter.set_camera_origin(16, 16, 4);
     let mut builder = S64Builder::new();
     let mut controller = DynamicResolutionController::new(16.67, RenderScale::full());
     presenter.set_camera_angles(0.0, 0.0);
@@ -649,9 +754,9 @@ fn metalfx_reconstructs_current_surface_across_scale_resize_and_camera_cut() {
         }
         assert!(controller.render_scale().get() <= 0.5);
         if material == 1 {
-            presenter.resize(d, q, 481, 271);
-            presenter.set_render_scale(d, q, RenderScale::new(1.5));
-            presenter.set_render_scale(d, q, controller.render_scale());
+            presenter.resize(d, 481, 271);
+            presenter.set_render_scale(d, RenderScale::new(1.5));
+            presenter.set_render_scale(d, controller.render_scale());
             let (w, h) = presenter.render_extent();
             assert!(w * 3 >= 481 && h * 3 >= 271);
         }

@@ -1,4 +1,4 @@
-//! Persistent GPU storage arena, dirty ring-buffer / UMA zero-copy upload,
+//! Persistent GPU storage arena, incremental staging and shared-memory uploads,
 //! and spherical 4 km S64 LOD residency management.
 //!
 //! The arena preserves the exact `scene_words` binary layout consumed by
@@ -27,7 +27,7 @@ pub const L0_MAX_DISTANCE_M: f32 = 4096.0;
 pub const DEFAULT_INITIAL_HASH_CAPACITY: usize = 256;
 /// Initial payload capacity in `u64` words (32 KiB).
 pub const DEFAULT_INITIAL_PAYLOAD_WORDS: usize = 4096;
-/// Default pre-allocated staging ring buffer size (4 MiB).
+/// Default allocation unit of the reusable staging buffers (4 MiB).
 pub const DEFAULT_RING_BUFFER_BYTES: usize = 4 * 1024 * 1024;
 
 const CHUNK_AXIS_F64: f64 = 32.0;
@@ -216,7 +216,7 @@ pub struct ArenaFlushStats {
     pub dirty_bytes_uploaded: usize,
     /// Number of coalesced dirty ranges uploaded.
     pub dirty_ranges_uploaded: usize,
-    /// Whether the entire arena buffer was resynced (initial upload or growth).
+    /// Whether all resident scene data was uploaded from the CPU.
     pub full_resync: bool,
     /// Total size of the persistent GPU arena buffer in bytes.
     pub arena_bytes: usize,
@@ -224,7 +224,7 @@ pub struct ArenaFlushStats {
     pub resident_chunks: usize,
     /// Per-LOD resident chunk counts after the flush.
     pub lod_counts: LodCounts,
-    /// Active buffer upload path (ring staging vs UMA zero-copy).
+    /// Active buffer upload path (staging or shared primary buffer).
     pub upload_path: BufferUploadPath,
 }
 
@@ -278,15 +278,16 @@ impl SceneArena {
         budget_bytes: usize,
     ) -> Self {
         let hash_capacity = initial_hash_capacity.max(2).next_power_of_two();
-        let hash_base = SCENE_HEADER_WORDS;
-        let payload_base = hash_base + hash_capacity * SCENE_HASH_SLOT_WORDS;
-        let total_u32 = payload_base + initial_payload_words * 2;
+        // Both readers use the offsets in the header. Grow the payload
+        // from the front and the index from the end into the same slack.
+        let hash_base = SCENE_HEADER_WORDS + initial_payload_words * 2;
+        let total_u32 = hash_base + hash_capacity * SCENE_HASH_SLOT_WORDS;
 
         let mut words = vec![0u32; total_u32];
         words[0] = 0;
         words[1] = u32::try_from(hash_capacity).expect("hash capacity overflowed u32");
         words[2] = u32::try_from(hash_base).expect("hash base overflowed u32");
-        words[3] = u32::try_from(payload_base).expect("payload base overflowed u32");
+        words[3] = u32::try_from(SCENE_HEADER_WORDS).expect("header fits in u32");
 
         Self {
             words,
@@ -423,8 +424,27 @@ impl SceneArena {
         self.full_sync_needed || !self.dirty_ranges.is_empty()
     }
 
-    const fn payload_base(&self) -> usize {
-        SCENE_HEADER_WORDS + self.hash_capacity * SCENE_HASH_SLOT_WORDS
+    fn hash_base(&self) -> usize {
+        self.words[2] as usize
+    }
+
+    const fn payload_end(&self) -> usize {
+        SCENE_HEADER_WORDS + self.payload_bump_u64 * 2
+    }
+
+    // Payload and index grow towards one another. The unused gap is
+    // never addressed by the renderer, even on the first upload.
+    fn resident_ranges(&self) -> [DirtyWordRange; 2] {
+        [
+            DirtyWordRange {
+                start_u32: 0,
+                end_u32: self.payload_end(),
+            },
+            DirtyWordRange {
+                start_u32: self.hash_base(),
+                end_u32: self.words.len(),
+            },
+        ]
     }
 
     fn record_dirty(&mut self, start_u32: usize, end_u32: usize) {
@@ -496,15 +516,10 @@ impl SceneArena {
             return Ok(());
         }
 
-        // Ensure hash table stays <= 50% load factor for new insertions.
-        let is_new = !self.slots.contains_key(&coord);
-        if is_new && (self.slots.len() + 1) * 2 > self.hash_capacity {
-            self.grow_hash_table()?;
-        }
-
-        // Allocate new block before mutating the old slot so budget errors leave
-        // the arena consistent.
-        let new_offset = self.alloc_block(new_class)?;
+        // Reserve index and payload together. A failed growth must leave
+        // all old offsets, free lists and dirty ranges intact.
+        let count = self.slots.len() + usize::from(!self.slots.contains_key(&coord));
+        let new_offset = self.alloc_block(new_class, count)?;
         self.write_payload_words(new_offset, source);
 
         if let Some(old) = self.slots.insert(
@@ -593,10 +608,11 @@ impl SceneArena {
         self.bounds_max_chunk = [i32::MIN; 3];
         self.words[0] = 0;
         self.words[4..SCENE_HEADER_WORDS].fill(0);
-        let hash_end = self.payload_base();
-        self.words[SCENE_HEADER_WORDS..hash_end].fill(0);
+        let hash_base = self.hash_base();
+        self.words[hash_base..].fill(0);
         self.dirty_ranges.clear();
-        self.full_sync_needed = true;
+        self.record_dirty(0, SCENE_HEADER_WORDS);
+        self.record_dirty(hash_base, self.words.len());
     }
 
     /// Evict chunks outside the spherical L0 horizon around `camera_m`, keeping
@@ -629,7 +645,8 @@ impl SceneArena {
         needed
     }
 
-    /// Drain and coalesce pending dirty `u32` word ranges.
+    /// Drain and coalesce pending dirty `u32` word ranges. When growing a
+    /// mirror, retain the old prefix before applying these writes.
     pub fn take_dirty_ranges(&mut self) -> Vec<DirtyWordRange> {
         if self.dirty_ranges.is_empty() {
             return Vec::new();
@@ -651,35 +668,42 @@ impl SceneArena {
         merged
     }
 
-    fn alloc_block(&mut self, class_index: usize) -> Result<u32, ArenaError> {
+    fn alloc_block(&mut self, class_index: usize, count: usize) -> Result<u32, ArenaError> {
+        let extra = if self.free_lists[class_index].is_empty() {
+            SIZE_CLASSES_U64[class_index] as usize
+        } else {
+            0
+        };
+        // Linear probing at no more than half occupancy.
+        let capacity = self.hash_capacity.max((2 * count).next_power_of_two());
+        let new_bump = self.payload_bump_u64 + extra;
+        let required = SCENE_HEADER_WORDS + new_bump * 2 + capacity * SCENE_HASH_SLOT_WORDS;
+        if required > self.words.len() {
+            let max_words = self.budget_bytes / size_of::<u32>();
+            if required > max_words {
+                return Err(ArenaError::BudgetExceeded {
+                    requested_bytes: required * size_of::<u32>(),
+                    budget_bytes: self.budget_bytes,
+                });
+            }
+            let grown = required.next_power_of_two().max(self.words.len() * 2);
+            // Keep pending edits, including writes made earlier in this
+            // batch. The existing payload stays at the same offsets.
+            self.words.resize(grown.min(max_words), 0);
+            self.rebuild_index(capacity);
+        } else if capacity != self.hash_capacity {
+            self.rebuild_index(capacity);
+        }
         if let Some(offset) = self.free_lists[class_index].pop() {
             return Ok(offset);
         }
-        let block_u64 = SIZE_CLASSES_U64[class_index] as usize;
         let offset = self.payload_bump_u64;
-        let new_bump = offset + block_u64;
-        let required_u32 = self.payload_base() + new_bump * 2;
-        if required_u32 > self.words.len() {
-            let grown_u32 = required_u32.next_power_of_two().max(self.words.len() * 2);
-            let max_u32 = self.budget_bytes / std::mem::size_of::<u32>();
-            let target_u32 = if required_u32 > max_u32 {
-                return Err(ArenaError::BudgetExceeded {
-                    requested_bytes: required_u32 * std::mem::size_of::<u32>(),
-                    budget_bytes: self.budget_bytes,
-                });
-            } else {
-                grown_u32.min(max_u32)
-            };
-            self.words.resize(target_u32, 0);
-            self.full_sync_needed = true;
-            self.dirty_ranges.clear();
-        }
         self.payload_bump_u64 = new_bump;
         Ok(u32::try_from(offset).expect("arena payload offset overflowed u32"))
     }
 
     fn write_payload_words(&mut self, offset_u64: u32, source: &[u64]) {
-        let start_u32 = self.payload_base() + offset_u64 as usize * 2;
+        let start_u32 = SCENE_HEADER_WORDS + offset_u64 as usize * 2;
         for (i, &word) in source.iter().enumerate() {
             let dst = start_u32 + i * 2;
             #[expect(clippy::cast_possible_truncation, reason = "explicit low-32 split")]
@@ -691,62 +715,38 @@ impl SceneArena {
         self.record_dirty(start_u32, end_u32);
     }
 
-    fn grow_hash_table(&mut self) -> Result<(), ArenaError> {
-        let new_capacity = self.hash_capacity * 2;
-        let old_payload_base = self.payload_base();
-        let new_payload_base = SCENE_HEADER_WORDS + new_capacity * SCENE_HASH_SLOT_WORDS;
-        let payload_u32_len = self.payload_bump_u64 * 2;
-        let required_u32 = new_payload_base + payload_u32_len;
-        let max_u32 = self.budget_bytes / std::mem::size_of::<u32>();
-        if required_u32 > max_u32 {
-            return Err(ArenaError::BudgetExceeded {
-                requested_bytes: required_u32 * std::mem::size_of::<u32>(),
-                budget_bytes: self.budget_bytes,
-            });
+    fn rebuild_index(&mut self, capacity: usize) {
+        let base = self.words.len() - capacity * SCENE_HASH_SLOT_WORDS;
+        self.hash_capacity = capacity;
+        self.words[1] = u32::try_from(capacity).expect("hash capacity overflowed u32");
+        self.words[2] = u32::try_from(base).expect("hash base overflowed u32");
+        let table = &mut self.words[base..];
+        table.fill(0);
+        for (&coord, slot) in &self.slots {
+            Self::write_slot(table, coord, slot.offset_u64);
         }
-        let target_u32 = self
-            .words
-            .len()
-            .max(required_u32.next_power_of_two())
-            .min(max_u32);
-
-        let mut next_words = vec![0u32; target_u32];
-        next_words[0] = u32::try_from(self.slots.len()).expect("chunk count overflowed u32");
-        next_words[1] = u32::try_from(new_capacity).expect("hash capacity overflowed u32");
-        next_words[2] = u32::try_from(SCENE_HEADER_WORDS).expect("header words fit in u32");
-        next_words[3] = u32::try_from(new_payload_base).expect("payload base overflowed u32");
-        next_words[4..SCENE_HEADER_WORDS].copy_from_slice(&self.words[4..SCENE_HEADER_WORDS]);
-        next_words[new_payload_base..new_payload_base + payload_u32_len]
-            .copy_from_slice(&self.words[old_payload_base..old_payload_base + payload_u32_len]);
-
-        self.words = next_words;
-        self.hash_capacity = new_capacity;
-        self.full_sync_needed = true;
-        self.dirty_ranges.clear();
-
-        let entries: Vec<(ChunkCoord, u32)> = self
-            .slots
-            .iter()
-            .map(|(&coord, slot)| (coord, slot.offset_u64))
-            .collect();
-        for (coord, offset_u64) in entries {
-            self.insert_hash_slot(coord, offset_u64);
-        }
-        Ok(())
+        self.record_dirty(1, 3);
+        self.record_dirty(base, self.words.len());
     }
 
     fn insert_hash_slot(&mut self, coord: ChunkCoord, offset_u64: u32) {
-        let mask = self.hash_capacity - 1;
+        let base = self.hash_base();
+        let slot = base + Self::write_slot(&mut self.words[base..], coord, offset_u64);
+        self.record_dirty(slot, slot + SCENE_HASH_SLOT_WORDS);
+    }
+
+    fn write_slot(table: &mut [u32], coord: ChunkCoord, offset_u64: u32) -> usize {
+        let capacity = table.len() / SCENE_HASH_SLOT_WORDS;
+        let mask = capacity - 1;
         let mut index = (chunk_hash(coord) as usize) & mask;
-        for _ in 0..self.hash_capacity {
-            let slot = SCENE_HEADER_WORDS + index * SCENE_HASH_SLOT_WORDS;
-            if self.words[slot + 3] == 0 {
-                self.words[slot] = coord.x.cast_unsigned();
-                self.words[slot + 1] = coord.y.cast_unsigned();
-                self.words[slot + 2] = coord.z.cast_unsigned();
-                self.words[slot + 3] = offset_u64 + 1;
-                self.record_dirty(slot, slot + SCENE_HASH_SLOT_WORDS);
-                return;
+        for _ in 0..capacity {
+            let slot = index * SCENE_HASH_SLOT_WORDS;
+            if table[slot + 3] == 0 {
+                table[slot] = coord.x.cast_unsigned();
+                table[slot + 1] = coord.y.cast_unsigned();
+                table[slot + 2] = coord.z.cast_unsigned();
+                table[slot + 3] = offset_u64 + 1;
+                return slot;
             }
             index = (index + 1) & mask;
         }
@@ -757,7 +757,7 @@ impl SceneArena {
         let mask = self.hash_capacity - 1;
         let mut index = (chunk_hash(coord) as usize) & mask;
         for _ in 0..self.hash_capacity {
-            let slot = SCENE_HEADER_WORDS + index * SCENE_HASH_SLOT_WORDS;
+            let slot = self.hash_base() + index * SCENE_HASH_SLOT_WORDS;
             debug_assert_ne!(
                 self.words[slot + 3],
                 0,
@@ -781,7 +781,7 @@ impl SceneArena {
         let mut index = (chunk_hash(coord) as usize) & mask;
         let mut found = None;
         for _ in 0..self.hash_capacity {
-            let slot = SCENE_HEADER_WORDS + index * SCENE_HASH_SLOT_WORDS;
+            let slot = self.hash_base() + index * SCENE_HASH_SLOT_WORDS;
             if self.words[slot + 3] == 0 {
                 break;
             }
@@ -801,9 +801,9 @@ impl SceneArena {
         // Backward-shift deletion preserves open-addressing probe chains with zero tombstones.
         let mut curr = (hole + 1) & mask;
         loop {
-            let curr_slot = SCENE_HEADER_WORDS + curr * SCENE_HASH_SLOT_WORDS;
+            let curr_slot = self.hash_base() + curr * SCENE_HASH_SLOT_WORDS;
             if self.words[curr_slot + 3] == 0 {
-                let hole_slot = SCENE_HEADER_WORDS + hole * SCENE_HASH_SLOT_WORDS;
+                let hole_slot = self.hash_base() + hole * SCENE_HASH_SLOT_WORDS;
                 self.words[hole_slot..hole_slot + SCENE_HASH_SLOT_WORDS].fill(0);
                 self.record_dirty(hole_slot, hole_slot + SCENE_HASH_SLOT_WORDS);
                 break;
@@ -817,7 +817,7 @@ impl SceneArena {
             let dist_hole = hole.wrapping_sub(bucket) & mask;
             let dist_curr = curr.wrapping_sub(bucket) & mask;
             if dist_hole < dist_curr {
-                let hole_slot = SCENE_HEADER_WORDS + hole * SCENE_HASH_SLOT_WORDS;
+                let hole_slot = self.hash_base() + hole * SCENE_HASH_SLOT_WORDS;
                 let moved = [
                     self.words[curr_slot],
                     self.words[curr_slot + 1],
@@ -833,21 +833,19 @@ impl SceneArena {
     }
 }
 
-/// GPU-backed persistent scene storage arena supporting both ring-buffer
-/// staging uploads and UMA zero-copy (`MAPPABLE_PRIMARY_BUFFERS`).
+/// Persistent scene storage with reusable staging buffers and shared
+/// primary buffers on devices supporting `MAPPABLE_PRIMARY_BUFFERS`.
 #[derive(Debug)]
 pub struct GpuSceneArena {
     arena: SceneArena,
     upload_path: BufferUploadPath,
     gpu_buffer: wgpu::Buffer,
-    ring_buffer: Option<wgpu::Buffer>,
-    ring_capacity: u64,
-    ring_head: u64,
+    staging: wgpu::util::StagingBelt,
     last_flush: ArenaFlushStats,
 }
 
 impl GpuSceneArena {
-    /// Create a GPU scene arena selecting UMA zero-copy automatically when
+    /// Create a GPU scene arena selecting shared primary buffers when
     /// `device` has `MAPPABLE_PRIMARY_BUFFERS` enabled.
     #[must_use]
     pub fn new(device: &wgpu::Device) -> Self {
@@ -868,11 +866,11 @@ impl GpuSceneArena {
     }
 
     /// Create a GPU scene arena with an explicit [`SceneArena`], upload path,
-    /// and ring buffer size (for tuning or testing both upload paths).
+    /// and staging allocation size (for tuning or testing both upload paths).
     #[must_use]
     pub fn with_config(
         device: &wgpu::Device,
-        arena: SceneArena,
+        mut arena: SceneArena,
         upload_path: BufferUploadPath,
         ring_bytes: usize,
     ) -> Self {
@@ -889,21 +887,13 @@ impl GpuSceneArena {
 
         let initial_bytes = arena.buffer_bytes().max(64) as u64;
         let gpu_buffer =
-            Self::create_arena_buffer(device, initial_bytes, actual_path, arena.words());
-
-        let (ring_buffer, ring_capacity) = match actual_path {
-            BufferUploadPath::SharedMappablePrimary => (None, 0),
-            BufferUploadPath::StagingWriteBuffer => {
-                let cap = (ring_bytes.max(4096) as u64).next_multiple_of(4);
-                let buf = device.create_buffer(&wgpu::BufferDescriptor {
-                    label: Some("scene arena staging ring"),
-                    size: cap,
-                    usage: wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST,
-                    mapped_at_creation: false,
-                });
-                (Some(buf), cap)
-            }
-        };
+            Self::create_arena_buffer(device, initial_bytes, actual_path, Some(&arena));
+        // A populated arena passed to with_config is already resident.
+        // A fresh arena still batches the first world load as one sync.
+        if !arena.is_empty() {
+            arena.full_sync_needed = false;
+            arena.dirty_ranges.clear();
+        }
 
         let last_flush = ArenaFlushStats {
             dirty_bytes_uploaded: 0,
@@ -919,9 +909,7 @@ impl GpuSceneArena {
             arena,
             upload_path: actual_path,
             gpu_buffer,
-            ring_buffer,
-            ring_capacity,
-            ring_head: 0,
+            staging: wgpu::util::StagingBelt::new(ring_bytes as u64),
             last_flush,
         }
     }
@@ -930,31 +918,78 @@ impl GpuSceneArena {
         device: &wgpu::Device,
         size: u64,
         upload_path: BufferUploadPath,
-        initial_words: &[u32],
+        initial: Option<&SceneArena>,
     ) -> wgpu::Buffer {
-        let usage = match upload_path {
-            BufferUploadPath::SharedMappablePrimary => {
-                wgpu::BufferUsages::STORAGE
-                    | wgpu::BufferUsages::MAP_WRITE
-                    | wgpu::BufferUsages::COPY_DST
-            }
-            BufferUploadPath::StagingWriteBuffer => {
-                wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST
-            }
-        };
+        let mut usage = wgpu::BufferUsages::STORAGE
+            | wgpu::BufferUsages::COPY_SRC
+            | wgpu::BufferUsages::COPY_DST;
+        if upload_path == BufferUploadPath::SharedMappablePrimary {
+            usage |= wgpu::BufferUsages::MAP_WRITE;
+        }
         let buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("persistent scene arena"),
             size,
             usage,
-            mapped_at_creation: true,
+            mapped_at_creation: initial.is_some(),
         });
-        {
+        if let Some(arena) = initial {
             let mut mapped = buffer.slice(..).get_mapped_range_mut();
-            let src = cast_slice(initial_words);
-            mapped[..src.len()].copy_from_slice(src);
+            for range in arena.resident_ranges() {
+                let words = range.start_u32..range.end_u32;
+                mapped[words.start * size_of::<u32>()..words.end * size_of::<u32>()]
+                    .copy_from_slice(cast_slice(&arena.words()[words]));
+            }
+            drop(mapped);
+            buffer.unmap();
         }
-        buffer.unmap();
         buffer
+    }
+
+    fn stage_writes(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        ranges: &[DirtyWordRange],
+        grow: bool,
+    ) {
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("stream scene payload and index"),
+        });
+        if grow {
+            let next = Self::create_arena_buffer(
+                device,
+                self.arena.buffer_bytes() as u64,
+                self.upload_path,
+                None,
+            );
+            let payload_bytes = (self.arena.payload_end() * size_of::<u32>()) as u64;
+            encoder.copy_buffer_to_buffer(
+                &self.gpu_buffer,
+                0,
+                &next,
+                0,
+                self.gpu_buffer.size().min(payload_bytes),
+            );
+            self.gpu_buffer = next;
+        }
+        // Queue writes precede submitted commands. Encode edits after the
+        // old prefix copy in the same command buffer so they always win.
+        for &range in ranges {
+            let bytes = cast_slice(&self.arena.words()[range.start_u32..range.end_u32]);
+            let size = wgpu::BufferSize::new(bytes.len() as u64).expect("nonempty dirty range");
+            self.staging
+                .write_buffer(
+                    &mut encoder,
+                    &self.gpu_buffer,
+                    range.byte_offset(),
+                    size,
+                    device,
+                )
+                .copy_from_slice(bytes);
+        }
+        self.staging.finish();
+        queue.submit([encoder.finish()]);
+        self.staging.recall();
     }
 
     /// Borrow the underlying persistent GPU storage buffer.
@@ -1014,74 +1049,37 @@ impl GpuSceneArena {
         self.arena.evict_outside_sphere(camera_m, config)
     }
 
-    /// Flush pending dirty byte ranges into the persistent GPU storage buffer
-    /// via the staging ring buffer or UMA zero-copy mapping.
+    /// Flush pending dirty byte ranges without waiting for in-flight readers.
     pub fn flush(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) -> ArenaFlushStats {
         let required_bytes = self.arena.buffer_bytes() as u64;
         let need_realloc = required_bytes > self.gpu_buffer.size();
-        let full_resync = self.arena.take_full_sync_needed() || need_realloc;
-
-        if need_realloc {
-            self.gpu_buffer = Self::create_arena_buffer(
-                device,
-                required_bytes,
-                self.upload_path,
-                self.arena.words(),
-            );
-            let stats = ArenaFlushStats {
-                dirty_bytes_uploaded: self.arena.buffer_bytes(),
-                dirty_ranges_uploaded: 1,
-                full_resync: true,
-                arena_bytes: self.arena.buffer_bytes(),
-                resident_chunks: self.arena.len(),
-                lod_counts: self.arena.lod_counts(),
-                upload_path: self.upload_path,
-            };
-            self.last_flush = stats;
-            return stats;
-        }
-
+        let full_resync = self.arena.take_full_sync_needed();
         let ranges = if full_resync {
-            vec![DirtyWordRange {
-                start_u32: 0,
-                end_u32: self.arena.words().len(),
-            }]
+            self.arena.resident_ranges().to_vec()
         } else {
             self.arena.take_dirty_ranges()
         };
 
-        if ranges.is_empty() {
-            let stats = ArenaFlushStats {
-                dirty_bytes_uploaded: 0,
-                dirty_ranges_uploaded: 0,
-                full_resync: false,
-                arena_bytes: self.arena.buffer_bytes(),
-                resident_chunks: self.arena.len(),
-                lod_counts: self.arena.lod_counts(),
-                upload_path: self.upload_path,
-            };
-            self.last_flush = stats;
-            return stats;
+        if need_realloc && full_resync {
+            self.gpu_buffer = Self::create_arena_buffer(
+                device,
+                required_bytes,
+                self.upload_path,
+                Some(&self.arena),
+            );
+        } else if need_realloc
+            || (self.upload_path == BufferUploadPath::StagingWriteBuffer && !ranges.is_empty())
+        {
+            self.stage_writes(device, queue, &ranges, need_realloc);
+        } else {
+            // Do not map a live buffer while in-flight frames are reading it.
+            for range in &ranges {
+                let bytes = cast_slice(&self.arena.words()[range.start_u32..range.end_u32]);
+                queue.write_buffer(&self.gpu_buffer, range.byte_offset(), bytes);
+            }
         }
-
         let total_dirty_bytes: usize = ranges.iter().map(|r| r.byte_len()).sum();
         let range_count = ranges.len();
-
-        // Always stream dirty slices non-blockingly via `queue.write_buffer`:
-        // - avoids the full CPU/GPU pipeline drain of `map_async + wait_indefinitely()`
-        //   on UMA primary buffers while in-flight frames read the arena;
-        // - avoids the redundant ring-buffer copy + extra `queue.submit` on discrete GPUs.
-        let _ = (
-            device,
-            self.ring_buffer.as_ref(),
-            self.ring_capacity,
-            self.ring_head,
-        );
-        let words = self.arena.words();
-        for range in &ranges {
-            let bytes: &[u8] = cast_slice(&words[range.start_u32..range.end_u32]);
-            queue.write_buffer(&self.gpu_buffer, range.byte_offset(), bytes);
-        }
 
         let stats = ArenaFlushStats {
             dirty_bytes_uploaded: total_dirty_bytes,
@@ -1159,6 +1157,79 @@ mod tests {
             arena.live_payload_bytes()
         );
         assert_eq!(arena.view().sample([2, 2, 2]).material, 12);
+    }
+
+    #[test]
+    fn rehashing_streams_only_the_index_header_and_new_payload() {
+        let mut builder = S64Builder::new();
+        let coord = |x| ChunkCoord { x, y: 0, z: -1 };
+        let sample = |x: i32| [32 * i64::from(x), 0, -1];
+        let stone = builder.build_for_chunk_material(&boxed_chunk(3));
+        let ore = builder.build_for_chunk_material(&boxed_chunk(7));
+        // Leave room for nine size-class blocks and the final 32-slot
+        // table so only the index needs to grow.
+        let block = stone.data.len().max(ore.data.len()).next_power_of_two();
+        let reserve = 9 * block + 32 * super::SCENE_HASH_SLOT_WORDS / 2;
+        let mut arena = SceneArena::new(2, reserve, GPU_VOXEL_BUDGET_BYTES);
+        arena.upsert_chunk(coord(0), &stone).unwrap();
+        assert!(arena.take_full_sync_needed());
+        let mut mirror = arena.words().to_vec();
+        let start = super::SCENE_HEADER_WORDS;
+        let end = start + stone.data.len() * 2;
+        for x in 1..=8 {
+            arena.upsert_chunk(coord(x), &ore).unwrap();
+            assert!(!arena.take_full_sync_needed());
+            for range in arena.take_dirty_ranges() {
+                assert!(range.end_u32 <= start || range.start_u32 >= end);
+                let part = range.start_u32..range.end_u32;
+                mirror[part.clone()].copy_from_slice(&arena.words()[part]);
+            }
+            let view = super::SceneView::new(&mirror);
+            assert_eq!(view.sample(sample(0)).material, 3);
+            for i in 1..=x {
+                assert_eq!(view.sample(sample(i)).material, 7);
+            }
+        }
+        assert!(arena.remove_chunk(coord(4)));
+        assert_eq!(arena.view().sample(sample(4)).material, 0);
+        assert_eq!(arena.view().sample(sample(5)).material, 7);
+        arena.clear();
+        arena.upsert_chunk(coord(-1), &ore).unwrap();
+        assert_eq!(arena.view().sample(sample(-1)).material, 7);
+        assert_eq!(arena.view().sample(sample(0)).material, 0);
+    }
+
+    #[test]
+    fn growing_the_backing_buffer_preserves_lookups_and_failed_inserts_are_atomic() {
+        let stone = S64Builder::new().build_for_chunk_material(&boxed_chunk(3));
+        let block = stone.data.len().next_power_of_two();
+        let coord = |x| ChunkCoord { x, y: 0, z: 0 };
+        let budget = (super::SCENE_HEADER_WORDS + 4 * super::SCENE_HASH_SLOT_WORDS)
+            * size_of::<u32>()
+            + 2 * block * size_of::<u64>();
+        let mut arena = SceneArena::new(2, block, budget);
+        arena.upsert_chunk(coord(0), &stone).unwrap();
+        assert!(arena.take_full_sync_needed());
+        let mut mirror = arena.words().to_vec();
+        arena.upsert_chunk(coord(1), &stone).unwrap();
+        assert!(!arena.take_full_sync_needed());
+        assert_eq!(arena.buffer_bytes(), budget);
+        mirror.resize(arena.words().len(), 0);
+        for range in arena.take_dirty_ranges() {
+            let part = range.start_u32..range.end_u32;
+            mirror[part.clone()].copy_from_slice(&arena.words()[part]);
+        }
+        assert_eq!(mirror, arena.words());
+        let before = arena.words().to_vec();
+        assert!(matches!(
+            arena.upsert_chunk(coord(2), &stone),
+            Err(super::ArenaError::BudgetExceeded { .. })
+        ));
+        assert!(!arena.has_pending_writes());
+        assert_eq!(arena.words(), before);
+        for x in [0, 32] {
+            assert_eq!(arena.view().sample([x, 0, 0]).material, 3);
+        }
     }
 
     #[test]

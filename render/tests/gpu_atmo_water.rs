@@ -33,8 +33,9 @@ use std::thread;
 use cosmos_core::coord::{CHUNK_VOLUME, ChunkCoord, LocalPos};
 use cosmos_render::{
     ComputePresenter, MAX_PARTICLES, MaterialGpu, ParticleEmitterRequest, ParticleEmitterType,
-    PlanetAtmosphereConfig, PlanetImpostorDesc, PlanetImpostorGpu, QualityTier, S64Builder,
-    WeatherTexel, encode_rgb8_png, request_device_with_optional_features,
+    PlanetAtmosphereConfig, PlanetImpostorDesc, PlanetImpostorGpu, QualityTier, ReferenceConfig,
+    ReferenceRenderer, S64Builder, WeatherTexel, encode_rgb8_png,
+    request_device_with_optional_features,
 };
 
 struct ThreadWaker(thread::Thread);
@@ -152,7 +153,14 @@ fn water_and_scene_palette() -> Vec<MaterialGpu> {
     ]
 }
 
-fn mean_rgb(pixels: &[[f32; 4]], width: u32, x0: u32, y0: u32, x1: u32, y1: u32) -> [f32; 3] {
+fn mean_rgb<const CHANNELS: usize>(
+    pixels: &[[f32; CHANNELS]],
+    width: u32,
+    x0: u32,
+    y0: u32,
+    x1: u32,
+    y1: u32,
+) -> [f32; 3] {
     let mut sum = [0.0f64; 3];
     let mut n = 0u64;
     for y in y0..y1 {
@@ -290,6 +298,168 @@ fn atmosphere_noon_sunset_and_distinct_planet_luts() {
 }
 
 #[test]
+fn distant_surface_transmission_matches_the_reference_in_each_band() {
+    let gpu = shared_test_gpu();
+    let (d, q) = (&gpu.device, &gpu.queue);
+    let mut scene = ComputePresenter::new(d, wgpu::TextureFormat::Rgba16Float, 64, 64);
+    scene.set_temporal_upscaling_enabled(false);
+    scene.set_camera_fov_degrees(60.0);
+    scene.set_camera_origin(16, 16, 0);
+    scene.set_camera_offset(0.0, 0.0, 0.0);
+    scene.set_camera_angles(0.0, 0.0);
+    scene.set_sun_direction(0.0, 1.0, 0.0);
+    let mut materials = water_and_scene_palette();
+    materials[3].albedo_roughness = [0.9, 0.9, 0.9, 1.0];
+    scene.upload_material_palette(d, q, &materials);
+    // Face at 256 m. Its middle four pixels are wholly covered at this FOV.
+    let wall = S64Builder::new().build_for_chunk_material(&[3; CHUNK_VOLUME]);
+    scene
+        .upsert_chunk_s64(ChunkCoord { x: 0, y: 0, z: -9 }, &wall)
+        .unwrap();
+    scene.flush_scene_arena(d, q);
+    let renderer = ReferenceRenderer::new(d);
+    let mut signal = |atmosphere| {
+        scene.set_atmosphere(atmosphere);
+        // Subtract the same unlit wall to remove all additive haze and
+        // surface lighting. The remaining signal is the transmitted emission.
+        let mut sample = |power| {
+            materials[3].metallic_emission_opacity_ior[1] = power;
+            scene.upload_material_palette(d, q, &materials);
+            scene.reset_temporal_history();
+            let (w, h, live) = scene.render_and_readback_hdr_buffer(d, q);
+            let config = ReferenceConfig::default()
+                .with_resolution(w, h)
+                .with_spp(1)
+                .with_max_bounces(1);
+            let reference = renderer
+                .render_presenter_scene(d, q, &scene, &config)
+                .expect("complete emitter");
+            [
+                mean_rgb(&live, w, 31, 31, 33, 33),
+                mean_rgb(&reference.pixels, w, 31, 31, 33, 33),
+            ]
+        };
+        let bright = sample(18.0);
+        let dark = sample(0.0);
+        [0, 1].map(|i| [0, 1, 2].map(|c| bright[i][c] - dark[i][c]))
+    };
+    let mut atmosphere = PlanetAtmosphereConfig::earth_like();
+    atmosphere.cloud_density_scale = 0.0;
+    let vacuum = signal(PlanetAtmosphereConfig {
+        has_atmosphere: false,
+        ..atmosphere
+    });
+    let air = signal(atmosphere);
+    let [live, reference] = [0, 1].map(|i| {
+        [0, 1, 2].map(|c| {
+            assert!(vacuum[i][c] > 1.0, "missing emissive wall {vacuum:?}");
+            air[i][c] / vacuum[i][c]
+        })
+    });
+    assert!(
+        live[0] > live[1] && live[1] > live[2] && live[0] - live[2] > 0.06,
+        "transmission lost its spectrum {live:?}"
+    );
+    for c in 0..3 {
+        assert!(
+            (live[c] - reference[c]).abs() < 0.005,
+            "live={live:?} reference={reference:?}"
+        );
+    }
+}
+
+#[test]
+fn solar_disc_keeps_its_spectrum_through_air_and_hdr_storage() {
+    let gpu = shared_test_gpu();
+    let (d, q) = (&gpu.device, &gpu.queue);
+    // At 60 degrees vertically, the four central pixels together resolve
+    // the disc. Its radiance exceeds binary16 in a clear sky.
+    let mut scene = ComputePresenter::new(d, wgpu::TextureFormat::Rgba16Float, 64, 256);
+    scene.upload_material_palette(d, q, &water_and_scene_palette());
+    scene.set_temporal_upscaling_enabled(false);
+    scene.set_camera_origin(0, 20, 0);
+    scene.set_camera_offset(0.0, 0.0, 0.0);
+    scene.set_camera_angles(0.0, 0.0);
+    scene.set_camera_fov_degrees(60.0);
+    scene.set_sun_direction(0.0, 0.0, -1.0);
+    let renderer = ReferenceRenderer::new(d);
+    let mut measure = |mut atmosphere: PlanetAtmosphereConfig| {
+        atmosphere.cloud_density_scale = 0.0;
+        scene.set_atmosphere(atmosphere);
+        scene.reset_temporal_history();
+        let (w, h, hdr) = scene.render_and_readback_hdr_buffer(d, q);
+        let config = ReferenceConfig::default()
+            .with_resolution(w, h)
+            .with_spp(1)
+            .with_max_bounces(1);
+        let reference = renderer
+            .render_presenter_scene(d, q, &scene, &config)
+            .expect("complete solar disc");
+        let live = mean_rgb(&hdr, w, w / 2 - 1, h / 2 - 1, w / 2 + 1, h / 2 + 1);
+        let expected = mean_rgb(
+            &reference.pixels,
+            w,
+            w / 2 - 1,
+            h / 2 - 1,
+            w / 2 + 1,
+            h / 2 + 1,
+        );
+        assert!(
+            expected[0] > 65504.0 && live[0] > 65000.0,
+            "live={live:?} reference={expected:?}"
+        );
+        for channel in 1..3 {
+            assert!(
+                (live[channel] / live[0] - expected[channel] / expected[0]).abs() < 0.01,
+                "solar spectrum live={live:?} reference={expected:?}"
+            );
+        }
+        let (_, _, bloom) = scene.render_and_readback_bloom(d, q);
+        assert!(bloom.iter().flatten().all(|v| v.is_finite()));
+        live[2] / live[0]
+    };
+    let vacuum = PlanetAtmosphereConfig::airless();
+    let clear = measure(vacuum);
+    assert!((clear - vacuum.solar_irradiance[2] / vacuum.solar_irradiance[0]).abs() < 0.01);
+    let grazing = measure(PlanetAtmosphereConfig::earth_like());
+    assert!(
+        grazing < clear * 0.65,
+        "blue fraction in space={clear} vs horizon={grazing}"
+    );
+}
+
+#[test]
+fn daylight_masks_the_star_catalogue_but_night_keeps_it_visible() {
+    let gpu = shared_test_gpu();
+    let mut presenter =
+        ComputePresenter::new(&gpu.device, wgpu::TextureFormat::Rgba16Float, 128, 96);
+    presenter.upload_material_palette(&gpu.device, &gpu.queue, &water_and_scene_palette());
+    presenter.set_temporal_upscaling_enabled(false);
+    presenter.set_atmosphere(PlanetAtmosphereConfig::earth_like());
+    presenter.set_camera_origin(0, 20, 0);
+    presenter.set_camera_angles(0.0, 0.8);
+    let mut contrast = |sun_height| {
+        presenter.set_sun_direction(0.0, sun_height, 0.0);
+        presenter.set_starfield_seed(&gpu.queue, 7);
+        let (_, _, a) = presenter.render_and_readback_hdr_buffer(&gpu.device, &gpu.queue);
+        presenter.set_starfield_seed(&gpu.queue, 23);
+        let (_, _, b) = presenter.render_and_readback_hdr_buffer(&gpu.device, &gpu.queue);
+        a.iter()
+            .zip(b)
+            .map(|(a, b)| (a[2] - b[2]).abs())
+            .fold(0.0, f32::max)
+    };
+    assert!(
+        contrast(1.0) < 1e-4,
+        "stellar peaks leaked into the daytime sky"
+    );
+    assert!(
+        contrast(-1.0) > 0.05,
+        "the night sky lost its visible stars"
+    );
+}
+
+#[test]
 fn atmosphere_space_starfield_and_distant_planets() {
     let gpu = shared_test_gpu();
     let mut presenter =
@@ -368,6 +538,149 @@ fn atmosphere_space_starfield_and_distant_planets() {
 }
 
 #[test]
+fn relief_moves_the_horizon_and_surface_data_expires_when_the_planet_changes() {
+    let gpu = shared_test_gpu();
+    let (d, q) = (&gpu.device, &gpu.queue);
+    let mut presenter = ComputePresenter::new(d, wgpu::TextureFormat::Rgba16Float, 96, 64);
+    presenter.upload_material_palette(d, q, &water_and_scene_palette());
+    presenter.set_temporal_upscaling_enabled(false);
+    presenter.set_atmosphere(PlanetAtmosphereConfig::airless());
+    presenter.set_camera_origin(0, 100, 0);
+    presenter.set_camera_offset(0.0, 0.0, 0.0);
+    presenter.set_camera_angles(0.0, -0.25);
+    presenter.set_camera_fov_degrees(60.0);
+    presenter.set_sun_direction(0.0, 1.0, 0.0);
+    // At 100 m above a 2 km sphere the horizon dips 0.31 radians. Raise
+    // the eastern plateau by 75 m so its horizon dips just 0.15 radians.
+    let map = cosmos_render::PlanetSurfaceMap::from_sampler(|[x, _, _]| {
+        if x > 0.0 {
+            ([0.06, 0.35, 0.06], 75.0)
+        } else {
+            ([0.40, 0.06, 0.06], 0.0)
+        }
+    });
+    presenter.upload_planet_surface(q, &map);
+    let (w, h, frame) = presenter.render_and_readback_hdr_buffer(d, q);
+    let config = cosmos_render::ReferenceConfig::default()
+        .with_resolution(w, h)
+        .with_spp(1)
+        .with_max_bounces(1);
+    let traced = cosmos_render::ReferenceRenderer::new(d)
+        .render_presenter_scene(d, q, &presenter, &config)
+        .expect("complete reference frame");
+    let low = mean_rgb(&frame, w, 20, 42, 34, 50);
+    let east = mean_rgb(&frame, w, 64, 30, 76, 34);
+    let west = mean_rgb(&frame, w, 20, 30, 32, 34);
+    assert!(
+        low[0] > low[1] * 4.0 && low[0] > 0.2,
+        "lower ground {low:?}"
+    );
+    assert!(
+        east[1] > east[0] * 4.0 && east[1] > 0.2,
+        "raised plateau {east:?}"
+    );
+    assert!(west[0] < low[0] * 0.1, "sky above lowland {west:?}");
+    let reference = mean_rgb(&traced.pixels, w, 64, 30, 76, 34);
+    assert!(
+        (east[1] / reference[1] - 1.0).abs() < 0.05,
+        "{east:?} vs {reference:?}"
+    );
+    assert!(mean_rgb(&traced.pixels, w, 20, 30, 32, 34)[0] < low[0] * 0.1);
+    presenter.set_atmosphere(PlanetAtmosphereConfig {
+        planet_center_m: [0, -3000, 0],
+        ..PlanetAtmosphereConfig::airless()
+    });
+    let (_, _, space) = presenter.render_and_readback_hdr_buffer(d, q);
+    let switched = mean_rgb(&space, w, 64, 30, 76, 34);
+    assert!(
+        switched[1] < east[1] * 0.1,
+        "previous plateau still visible {switched:?}"
+    );
+}
+
+#[test]
+fn regional_canopy_resolves_a_narrow_ridge_and_expires_with_the_planet() {
+    use cosmos_core::biome::{PlantLayer, SurfaceColumn};
+    use cosmos_render::PlanetSurfaceRegion;
+
+    let gpu = shared_test_gpu();
+    let (d, q) = (&gpu.device, &gpu.queue);
+    let mut presenter = ComputePresenter::new(d, wgpu::TextureFormat::Rgba16Float, 96, 64);
+    let mut palette = water_and_scene_palette();
+    palette[1].albedo_roughness = [0.35, 0.05, 0.05, 0.9];
+    palette[2].albedo_roughness = [0.04, 0.42, 0.08, 0.8];
+    presenter.upload_material_palette(d, q, &palette);
+    presenter.set_temporal_upscaling_enabled(false);
+    let world = PlanetAtmosphereConfig::airless();
+    presenter.set_atmosphere(world);
+    presenter.set_camera_origin(0, 20, 0);
+    presenter.set_camera_offset(0.0, 0.0, 0.0);
+    presenter.set_camera_angles(0.0, -0.08);
+    presenter.set_camera_fov_degrees(60.0);
+    presenter.set_sun_direction(0.0, 0.8, 0.6);
+    let globe = cosmos_render::PlanetSurfaceMap::from_sampler(|_| ([0.35, 0.05, 0.05], 0.0));
+    presenter.upload_planet_surface(q, &globe);
+    // On this sphere the level horizon dips 0.14 radians. A six-metre
+    // band of 19 m crowns 100 m ahead should break the eastern skyline.
+    let edge = PlanetSurfaceRegion::EDGE as usize;
+    let mut samples = vec![
+        SurfaceColumn {
+            material: 1,
+            elevation_m: 0.0,
+            wood: PlantLayer::default(),
+            leaves: PlantLayer::default(),
+        };
+        edge * edge
+    ];
+    for row in edge / 2 + 98..edge / 2 + 104 {
+        for x in edge / 2..edge {
+            samples[row * edge + x].leaves = PlantLayer {
+                material: 2,
+                top_m: 19,
+                mask: 0xff,
+            };
+        }
+    }
+    let region = PlanetSurfaceRegion::new([[1.0, 0.0, 0.0], [0.0, 0.0, -1.0]], &samples);
+    presenter.upload_surface_region(q, &region);
+    let (w, h, frame) = presenter.render_and_readback_hdr_buffer(d, q);
+    let config = ReferenceConfig::default()
+        .with_resolution(w, h)
+        .with_spp(4)
+        .with_max_bounces(1);
+    let reference = ReferenceRenderer::new(d)
+        .render_presenter_scene(d, q, &presenter, &config)
+        .expect("complete reference frame");
+    let crown = mean_rgb(&frame, w, 54, 31, 67, 33);
+    let traced = mean_rgb(&reference.pixels, w, 54, 31, 67, 33);
+    let sky = mean_rgb(&frame, w, 29, 31, 42, 33);
+    assert!(
+        crown[1] > 0.15 && crown[1] > 3.0 * crown[0],
+        "crown {crown:?}"
+    );
+    assert!(sky[1] < 0.1 * crown[1], "sky {sky:?}");
+    let gap = mean_rgb(&frame, w, 54, 39, 67, 41);
+    assert!(
+        gap[0] > 3.0 * gap[1] && gap[0] > 0.1,
+        "ground under crown {gap:?}"
+    );
+    assert!(
+        (crown[1] / traced[1] - 1.0).abs() < 0.1,
+        "{crown:?} vs {traced:?}"
+    );
+
+    presenter.set_atmosphere(PlanetAtmosphereConfig {
+        planet_center_m: [0, -3000, 0],
+        ..world
+    });
+    presenter.set_atmosphere(world);
+    presenter.upload_planet_surface(q, &globe);
+    let (_, _, bare) = presenter.render_and_readback_hdr_buffer(d, q);
+    let switched = mean_rgb(&bare, w, 54, 31, 67, 33);
+    assert!(switched[1] < 0.1 * crown[1], "stale region {switched:?}");
+}
+
+#[test]
 fn clouds_cumulus_weather_map_and_multi_scattering() {
     let gpu = shared_test_gpu();
     let mut presenter =
@@ -383,13 +696,66 @@ fn clouds_cumulus_weather_map_and_multi_scattering() {
     let clear_weather = vec![WeatherTexel::clear(); 32 * 32];
     presenter.upload_weather_map(&gpu.device, &gpu.queue, 32, 32, &clear_weather);
     let (w, _h, clear_hdr) = presenter.render_and_readback_hdr_buffer(&gpu.device, &gpu.queue);
-    let clear_mean = mean_rgb(&clear_hdr, w, 16, 12, 80, 52);
+    // The unresolved solar disc can be thousands of times brighter than
+    // the surrounding sky. Test scattering beside it and occultation on it.
+    let beside_disc = |image: &[[f32; 4]]| {
+        let left = mean_rgb(image, w, 16, 12, w / 2 - 2, 52);
+        let right = mean_rgb(image, w, w / 2 + 2, 12, 80, 52);
+        std::array::from_fn::<_, 3, _>(|c| f32::midpoint(left[c], right[c]))
+    };
+    let clear_mean = beside_disc(&clear_hdr);
+    let renderer = ReferenceRenderer::new(&gpu.device);
+    let reference = |scene: &ComputePresenter| {
+        let sky = renderer
+            .render_presenter_scene(
+                &gpu.device,
+                &gpu.queue,
+                scene,
+                &ReferenceConfig {
+                    width: w,
+                    height: 64,
+                    spp: 1,
+                    max_bounces: 0,
+                    ..ReferenceConfig::default()
+                },
+            )
+            .expect("complete reference frame");
+        sky.pixels
+            .iter()
+            .map(|&[r, g, b]| [r, g, b, 1.0])
+            .collect::<Vec<_>>()
+    };
+    let reference_clear = reference(&presenter);
 
     // 2. Dense cumulus weather map -> bright multi-scattered cloud radiance over sky.
     let cumulus_weather = vec![WeatherTexel::cumulus(0.92, 0.90); 32 * 32];
     presenter.upload_weather_map(&gpu.device, &gpu.queue, 32, 32, &cumulus_weather);
     let (_, _, cumulus_hdr) = presenter.render_and_readback_hdr_buffer(&gpu.device, &gpu.queue);
-    let cumulus_mean = mean_rgb(&cumulus_hdr, w, 16, 12, 80, 52);
+    let cumulus_mean = beside_disc(&cumulus_hdr);
+    let peak = |image: &[[f32; 4]]| image.iter().map(|p| p[0]).fold(0.0, f32::max);
+    let clear_sun = peak(&clear_hdr);
+    let covered_sun = peak(&cumulus_hdr);
+    let reference_clouds = reference(&presenter);
+    let reference_clear_mean = beside_disc(&reference_clear);
+    let reference_cloud_mean = beside_disc(&reference_clouds);
+    assert!(
+        peak(&reference_clouds) < peak(&reference_clear),
+        "reference solar disc must be attenuated"
+    );
+    for channel in 0..3 {
+        let expected = reference_cloud_mean[channel] - reference_clear_mean[channel];
+        let actual = cumulus_mean[channel] - clear_mean[channel];
+        // Compare the integrated scattered light, allowing for jittered live
+        // integration and the separate near-field shafts in the final composite.
+        assert!(
+            expected > 0.0 && (actual - expected).abs() < expected * 0.25,
+            "cloud scatter channel {channel}: live={actual}, reference={expected}"
+        );
+    }
+    assert!(
+        covered_sun < clear_sun,
+        "clouds must attenuate the solar disc: {covered_sun} vs {clear_sun}"
+    );
 
     // Multi-scattered cumulus clouds add bright white/warm radiance (higher R & G than blue sky).
     assert!(
@@ -401,12 +767,137 @@ fn clouds_cumulus_weather_map_and_multi_scattering() {
     //    through cumulus clouds scatters more brightly than looking away from the sun.
     presenter.set_camera_angles(std::f32::consts::PI, 0.65); // Looking away from sun (+Z)
     let (_, _, away_hdr) = presenter.render_and_readback_hdr_buffer(&gpu.device, &gpu.queue);
-    let away_mean = mean_rgb(&away_hdr, w, 16, 12, 80, 52);
+    let away_mean = beside_disc(&away_hdr);
     let fwd_lum = cumulus_mean[0] + cumulus_mean[1] + cumulus_mean[2];
     let back_lum = away_mean[0] + away_mean[1] + away_mean[2];
     assert!(
         fwd_lum > back_lum * 1.2,
         "dual-lobe HG phase must scatter brighter toward the sun (silver lining): fwd={cumulus_mean:?}, away={away_mean:?}"
+    );
+}
+
+#[test]
+fn passing_cloud_shades_the_ground_and_clears_without_stale_light() {
+    let gpu = shared_test_gpu();
+    let (d, q) = (&gpu.device, &gpu.queue);
+    let mut scene = ComputePresenter::new(d, wgpu::TextureFormat::Rgba16Float, 64, 48);
+    scene.upload_material_palette(d, q, &water_and_scene_palette());
+    scene.set_temporal_upscaling_enabled(false);
+    scene.set_atmosphere(PlanetAtmosphereConfig::earth_like());
+    scene.set_camera_origin(16, 4, 16);
+    scene.set_camera_offset(0.5, 0.5, 0.5);
+    scene.set_camera_angles(0.0, -1.2);
+    scene.set_sun_direction(0.0, 0.78, -0.62);
+    let floor = vec![1u16; CHUNK_VOLUME];
+    let ground = S64Builder::new().build_for_chunk_material(floor.as_slice().try_into().unwrap());
+    scene
+        .upsert_chunk_s64(ChunkCoord { x: 0, y: -1, z: 0 }, &ground)
+        .unwrap();
+    scene.flush_scene_arena(d, q);
+    let renderer = ReferenceRenderer::new(d);
+    let sky = |scene: &mut ComputePresenter, weather| {
+        scene.upload_weather_map(d, q, 8, 8, &[weather; 64]);
+        scene.reset_temporal_history();
+        let (w, h, pixels) = scene.render_and_readback_hdr_buffer(d, q);
+        let reference = renderer
+            .render_presenter_scene(
+                d,
+                q,
+                scene,
+                &ReferenceConfig {
+                    width: w,
+                    height: h,
+                    spp: 1,
+                    max_bounces: 1,
+                    ..ReferenceConfig::default()
+                },
+            )
+            .expect("complete reference frame");
+        [
+            mean_rgb(&pixels, w, 24, 16, 40, 32)[1],
+            mean_rgb(&reference.pixels, w, 24, 16, 40, 32)[1],
+        ]
+    };
+    let clear = sky(&mut scene, WeatherTexel::clear());
+    let overcast = sky(&mut scene, WeatherTexel::cumulus(1.0, 1.0));
+    let recovered = sky(&mut scene, WeatherTexel::clear());
+    for index in 0..2 {
+        assert!(
+            overcast[index] > 0.0 && overcast[index] < clear[index] * 0.75,
+            "sun must be attenuated without losing ambient light: clear={clear:?}, overcast={overcast:?}"
+        );
+        assert!(
+            (recovered[index] - clear[index]).abs() < 0.02 * clear[index],
+            "cloud shadow persisted: clear={clear:?}, recovered={recovered:?}"
+        );
+    }
+}
+
+fn read_probe(presenter: &mut ComputePresenter, gpu: &TestGpu) -> cosmos_render::InteractionProbe {
+    let submission = presenter.submit_interaction_probe(&gpu.device, &gpu.queue);
+    gpu.device
+        .poll(wgpu::PollType::Wait {
+            submission_index: Some(submission),
+            // The Vulkan runner measured 32.2 s on a cold scene.
+            timeout: Some(std::time::Duration::from_secs(33)),
+        })
+        .unwrap();
+    presenter.collect_interaction_probe(&gpu.device)
+}
+
+#[test]
+fn rotated_camera_agrees_on_pick_primary_rays_history_and_reference() {
+    let gpu = shared_test_gpu();
+    let (d, q) = (&gpu.device, &gpu.queue);
+    let mut p = ComputePresenter::new(d, wgpu::TextureFormat::Rgba16Float, 64, 64);
+    p.upload_material_palette(d, q, &water_and_scene_palette());
+    p.set_temporal_upscaling_enabled(false);
+    p.set_camera_origin(16, 15, 16);
+    p.set_camera_offset(0.5, 0.5, 0.5);
+    p.set_camera_fov_degrees(90.0);
+    let half = std::f32::consts::FRAC_1_SQRT_2;
+    // Rotate local forward (-Z) to +Y and local up to +Z.
+    p.set_camera_frame([half, 0.0, 0.0, half]);
+    let mut cells = [0; CHUNK_VOLUME];
+    cells[LocalPos::new(16, 20, 16).to_index()] = 3;
+    let cube = S64Builder::new().build_for_chunk_material(&cells);
+    p.upsert_chunk_s64(ChunkCoord { x: 0, y: 0, z: 0 }, &cube)
+        .unwrap();
+    p.flush_scene_arena(d, q);
+    let hit = read_probe(&mut p, &gpu);
+    assert_eq!(
+        (hit.hit_x, hit.hit_y, hit.hit_z, hit.place_y),
+        (16, 20, 16, 19)
+    );
+    let (_, _, primary) = p.render_and_readback_hdr_shaded(d, q);
+    let reference = ReferenceRenderer::new(d)
+        .render_presenter_scene(
+            d,
+            q,
+            &p,
+            &ReferenceConfig::default()
+                .with_resolution(64, 64)
+                .with_spp(2)
+                .with_max_bounces(1),
+        )
+        .expect("complete reference frame");
+    for rgb in [
+        mean_rgb(&primary, 64, 31, 31, 33, 33),
+        mean_rgb(&reference.pixels, 64, 31, 31, 33, 33),
+    ] {
+        assert!(
+            rgb[0] > 12.0 && rgb[0] > 3.0 * rgb[2],
+            "expected orange emitter, got {rgb:?}"
+        );
+    }
+    p.set_frame_index(1);
+    p.set_camera_offset(0.5, 0.5, 0.59);
+    let (_, _, motion) = p.render_and_readback_motion(d, q);
+    let centre = motion[32 * 64 + 32];
+    // Up by 9 cm over a 9 m visible span, so the previous UV is 0.01 higher.
+    assert!(
+        centre[0].abs() < 1e-4 && (centre[1] + 0.01).abs() < 1e-4,
+        "{centre:?}"
     );
 }
 
@@ -420,20 +911,6 @@ fn interaction_probe_picks_solid_through_water_and_stops_at_a_wall() {
     presenter.set_water_material_id(5);
     presenter.set_camera_angles(0.0, 0.0);
     presenter.set_camera_offset(0.5, 0.5, 0.5);
-    let frame = device.create_texture(&wgpu::TextureDescriptor {
-        label: Some("interaction probe frame"),
-        size: wgpu::Extent3d {
-            width: 64,
-            height: 64,
-            depth_or_array_layers: 1,
-        },
-        mip_level_count: 1,
-        sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
-        format,
-        usage: wgpu::TextureUsages::COPY_DST,
-        view_formats: &[],
-    });
     let mut cells = [0; CHUNK_VOLUME];
     let at = |z| LocalPos::new(16, 16, z).to_index();
     cells[at(8)] = 1;
@@ -446,15 +923,7 @@ fn interaction_probe_picks_solid_through_water_and_stops_at_a_wall() {
             .unwrap();
         presenter.flush_scene_arena(device, queue);
         presenter.set_camera_origin(16, 16, origin - 32);
-        presenter.encode_and_present(device, queue, &frame, 1);
-        device
-            .poll(wgpu::PollType::Wait {
-                submission_index: None,
-                // Cold Vulkan tests in this group ran for up to 32.2 s.
-                timeout: Some(std::time::Duration::from_secs(33)),
-            })
-            .unwrap();
-        let hit = presenter.collect_interaction_probe(device);
+        let hit = read_probe(&mut presenter, &gpu);
         assert_ne!(hit.has_hit, 0);
         assert_eq!((hit.hit_x, hit.hit_y, hit.hit_z), (16, 16, expected_z - 32));
         assert_eq!(hit.place_z, hit.hit_z + 1);
@@ -462,6 +931,33 @@ fn interaction_probe_picks_solid_through_water_and_stops_at_a_wall() {
             assert!((actual - expected).abs() < 0.001, "{hit:?}");
         }
         assert_eq!(hit.material, material);
+        assert_eq!(hit.dynamic_body_id(), None);
+    }
+
+    // A half-metre rotated block over the wall has local voxel (0,0,0).
+    // Its world-space face is at z = -20.25 and its stable ID needs both words.
+    let id = 0x1234_5678_9abc_def0;
+    let mut cube = [0; CHUNK_VOLUME];
+    cube[0] = 1;
+    let rot = std::f32::consts::FRAC_1_SQRT_2;
+    let transform =
+        cosmos_render::DynamicBodyTransform::new([16.25, 16.25, -20.25], [0.0, rot, 0.0, rot])
+            .with_scale(0.5);
+    presenter
+        .upsert_dynamic_body_chunks(
+            id,
+            transform,
+            cosmos_render::DYNAMIC_BODY_DEFAULT_FLAGS,
+            [(ChunkCoord { x: 0, y: 0, z: 0 }, &cube)],
+        )
+        .unwrap();
+    presenter.flush_dynamic_bodies(device, queue);
+    let hit = read_probe(&mut presenter, &gpu);
+    assert_eq!(hit.dynamic_body_id(), Some(id));
+    assert_eq!((hit.hit_x, hit.hit_y, hit.hit_z), (16, 16, -21));
+    assert_eq!(hit.place_z, -20);
+    for (actual, expected) in hit.hit_offset.into_iter().zip([0.5, 0.5, 0.75]) {
+        assert!((actual - expected).abs() < 0.001, "{hit:?}");
     }
 }
 
@@ -484,12 +980,13 @@ fn windy_water_keeps_its_phase_when_the_planet_moves_to_the_origin() {
         };
     }
     let chunk = S64Builder::new().build_for_chunk_material(&tank);
-    let mut surface = |y: i32| {
+    let mut surface = |y: i32, crosswind: f32, gravity: f32| {
         let altitude = y * 32;
         presenter.set_atmosphere(PlanetAtmosphereConfig {
             // 156 chunks put sea level eight metres above the chunk base.
             planet_center_m: [0, i64::from(altitude) - 4992, 0],
-            wind_velocity_m_s: [14.0, 0.0, 6.0],
+            wind_velocity_m_s: [14.0, 0.0, crosswind],
+            surface_gravity_m_s2: gravity,
             ..PlanetAtmosphereConfig::earth_like()
         });
         presenter.set_camera_origin(16, altitude + 14, -10);
@@ -500,21 +997,698 @@ fn windy_water_keeps_its_phase_when_the_planet_moves_to_the_origin() {
         presenter.reset_temporal_history();
         presenter.render_and_readback_hdr_buffer(d, q).2
     };
-    let displaced = surface(0);
-    let centred = surface(156);
-    let error: f32 = displaced
-        .iter()
-        .zip(&centred)
-        .map(|(a, b)| (a[0] - b[0]).abs() + (a[1] - b[1]).abs() + (a[2] - b[2]).abs())
-        .sum();
+    let gravity = PlanetAtmosphereConfig::earth_like().surface_gravity_m_s2;
+    let displaced = surface(0, 6.0, gravity);
+    let centred = surface(156, 6.0, gravity);
+    let mean_change = |pixels: &[[f32; 4]]| {
+        let error: f32 = pixels
+            .iter()
+            .zip(&centred)
+            .map(|(a, b)| (a[0] - b[0]).abs() + (a[1] - b[1]).abs() + (a[2] - b[2]).abs())
+            .sum();
+        error / (3 * centred.len()) as f32
+    };
     // Allow half-float quantisation and sub-millimetre differences in ray hits.
-    let mean = error / (3 * centred.len()) as f32;
+    let mean = mean_change(&displaced);
     assert!(mean < 0.002, "translated water RGB error {mean}");
+    // A one-centimetre-per-second breeze change must not move crests
+    // kilometres around the planet. Gravity changes their speed at fixed time.
+    let breeze = mean_change(&surface(156, 6.01, gravity));
+    let slower = mean_change(&surface(156, 6.0, gravity * 0.5));
+    assert!(
+        breeze < 0.002 && slower > breeze * 5.0,
+        "wind error {breeze}, gravity response {slower}"
+    );
+}
+
+fn layered_water(gpu: &TestGpu) -> (ComputePresenter, cosmos_render::material_gpu::LiquidLayers) {
+    let mut palette = water_and_scene_palette();
+    let layers = cosmos_render::material_gpu::LiquidLayers::append(&mut palette, 5);
+    let mut presenter =
+        ComputePresenter::new(&gpu.device, wgpu::TextureFormat::Rgba16Float, 64, 64);
+    presenter.upload_material_palette(&gpu.device, &gpu.queue, &palette);
+    presenter.set_temporal_upscaling_enabled(false);
+    (presenter, layers)
 }
 
 #[test]
-fn water_flat_waves_fresnel_depth_refraction_and_tir() {
+fn partial_liquids_preserve_radial_surfaces_and_only_water_allows_mining_through_them() {
     let gpu = shared_test_gpu();
+    let (d, q) = (&gpu.device, &gpu.queue);
+    let (mut presenter, layers) = layered_water(&gpu);
+    let mut tank = [0u16; CHUNK_VOLUME];
+    tank[LocalPos::new(16, 16, 14).to_index()] = 3;
+    tank[LocalPos::new(14, 16, 16).to_index()] = 3;
+    for level in [1, 128, 254] {
+        tank[LocalPos::new(16, 16, 16).to_index()] = layers.material(level);
+        let chunk = S64Builder::new().build_for_chunk_material(&tank);
+        presenter
+            .upsert_chunk_s64(ChunkCoord { x: 0, y: 0, z: 0 }, &chunk)
+            .unwrap();
+        presenter.flush_scene_arena(d, q);
+        let height = cosmos_core::voxel::decode_liquid_fraction(level) as f32;
+        for axis in 0..3 {
+            let mut origin = [16; 3];
+            origin[if axis == 2 { 0 } else { 2 }] = 18;
+            presenter.set_camera_origin(origin[0], origin[1], origin[2]);
+            presenter.set_camera_angles(
+                if axis == 2 {
+                    -std::f32::consts::FRAC_PI_2
+                } else {
+                    0.0
+                },
+                0.0,
+            );
+            for direction in [-1_i64, 1] {
+                let mut centre = [16; 3];
+                centre[axis] -= direction * 5000;
+                presenter.set_atmosphere(PlanetAtmosphereConfig {
+                    planet_center_m: centre,
+                    ..PlanetAtmosphereConfig::earth_like()
+                });
+                // The same layer is targetable as a non-water liquid, and
+                // transparent to the mining probe when registered as water.
+                for (water, h, expected) in [
+                    (0, height - 0.001, 5),
+                    (0, height + 0.001, 3),
+                    (5, height - 0.001, 3),
+                ] {
+                    presenter.set_water_material_id(water);
+                    let mut offset = [0.5; 3];
+                    offset[axis] = if direction > 0 { h } else { 1.0 - h };
+                    presenter.set_camera_offset(offset[0], offset[1], offset[2]);
+                    let probe = read_probe(&mut presenter, &gpu);
+                    assert_eq!(
+                        probe.material, expected,
+                        "axis={axis}, direction={direction}, fill={level}, h={h}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+fn crystal_palette() -> (
+    cosmos_core::material::MaterialRegistry,
+    Vec<MaterialGpu>,
+    u16,
+) {
+    let registry = cosmos_core::material::MaterialRegistry::from_toml_str(include_str!(
+        "../../assets/materials.toml"
+    ))
+    .unwrap();
+    let mut palette = cosmos_render::material_gpu::build_material_palette(&registry);
+    let emitter = u16::try_from(palette.len()).unwrap();
+    palette.push(MaterialGpu {
+        albedo_roughness: [1.0, 1.0, 1.0, 0.95],
+        metallic_emission_opacity_ior: [0.0, 8.0, 1.0, 1.5],
+        absorption_subsurface: [0.0; 4],
+        subsurface_color_pad: [0.0; 4],
+    });
+    (registry, palette, emitter)
+}
+
+fn crystal_presenter(
+    gpu: &TestGpu,
+    palette: &[MaterialGpu],
+    width: u32,
+    height: u32,
+) -> ComputePresenter {
+    let (d, q) = (&gpu.device, &gpu.queue);
+    let mut presenter = ComputePresenter::new(d, wgpu::TextureFormat::Rgba16Float, width, height);
+    presenter.upload_material_palette(d, q, palette);
+    presenter.set_temporal_upscaling_enabled(false);
+    presenter.set_camera_origin(16, 16, 17);
+    presenter.set_camera_offset(0.5, 0.5, 0.5);
+    presenter.set_camera_angles(0.0, 0.0);
+    presenter.set_camera_fov_degrees(60.0);
+    presenter.set_sun_direction(0.0, -1.0, 0.0);
+    presenter
+}
+
+fn assert_glass_attenuation(
+    light: [f32; 3],
+    thin: [f32; 3],
+    thick: [f32; 3],
+    opaque: [f32; 3],
+    glass: MaterialGpu,
+) {
+    for c in 0..3 {
+        let attenuation = (-2.0 * glass.absorption_subsurface[c]).exp();
+        assert!(
+            light[c] > 1.0 && thin[c] / light[c] > 0.75 && thin[c] / light[c] < 0.99,
+            "glass entry and exit: {thin:?} vs {light:?}"
+        );
+        assert!(
+            (thick[c] / thin[c] - attenuation).abs() < 0.05,
+            "two extra metres: {thick:?} vs {thin:?}"
+        );
+        assert!(opaque[c] < 0.1 * light[c], "opaque panel: {opaque:?}");
+    }
+}
+
+#[test]
+fn glass_and_ice_transmit_a_displaced_image_but_remain_solid_to_the_probe() {
+    let gpu = shared_test_gpu();
+    let (d, q) = (&gpu.device, &gpu.queue);
+    let (registry, palette, emitter) = crystal_palette();
+    let glass = registry.id_of("glass").unwrap();
+    let ice = registry.id_of("ice").unwrap();
+    let panel = registry.id_of("solar_panel").unwrap();
+    let backing = registry.id_of("coal").unwrap();
+    let liquid = registry.id_of("water").unwrap();
+    let mut presenter = crystal_presenter(&gpu, &palette, 48, 24);
+    let renderer = ReferenceRenderer::new(d);
+    let config = ReferenceConfig::default()
+        .with_resolution(48, 24)
+        .with_spp(8)
+        .with_max_bounces(5);
+    let mut builder = S64Builder::new();
+    let mut cells = [0; CHUNK_VOLUME];
+    let mut sample = |material, start: u8, end_x: u8, water: std::ops::Range<u8>| {
+        for (i, cell) in cells.iter_mut().enumerate() {
+            let p = LocalPos::from_index(i);
+            *cell = if p.z == 8 {
+                if p.x < 21 { emitter } else { backing }
+            } else if water.contains(&p.z) {
+                liquid
+            } else if (start..=14).contains(&p.z) && p.x < end_x {
+                material
+            } else {
+                0
+            };
+        }
+        presenter
+            .upsert_chunk_s64(
+                ChunkCoord { x: 0, y: 0, z: 0 },
+                &builder.build_for_chunk_material(&cells),
+            )
+            .unwrap();
+        presenter.flush_scene_arena(d, q);
+        presenter.reset_temporal_history();
+        let (w, _, live) = presenter.render_and_readback_hdr_buffer(d, q);
+        if material != 0 {
+            let probe = read_probe(&mut presenter, &gpu);
+            assert_eq!(
+                (probe.hit_z, probe.place_z, probe.material),
+                (14, 15, u32::from(material))
+            );
+        }
+        let traced = renderer
+            .render_presenter_scene(d, q, &presenter, &config)
+            .unwrap();
+        assert!(traced.all_finite());
+        [20..28, 35..36, 38..39].map(|x| {
+            [
+                mean_rgb(&live, w, x.start, 9, x.end, 15),
+                mean_rgb(&traced.pixels, w, x.start, 9, x.end, 15),
+            ]
+        })
+    };
+    let [clear, edge, _] = sample(0, 14, 32, 0..0);
+    let [pane, _, _] = sample(glass, 14, 32, 0..0);
+    let [slab, shifted, beyond] = sample(glass, 12, 32, 0..0);
+    let [_, _, internal] = sample(glass, 12, 19, 0..0);
+    let [frozen, _, _] = sample(ice, 14, 32, 0..0);
+    let [opaque, _, _] = sample(panel, 14, 32, 0..0);
+    let [below, _, _] = sample(ice, 14, 32, 12..14);
+    let [above, _, _] = sample(ice, 14, 32, 15..20);
+    for i in 0..2 {
+        let light = clear[i];
+        let thin = pane[i];
+        let thick = slab[i];
+        let blue_ice = frozen[i];
+        assert_glass_attenuation(light, thin, thick, opaque[i], palette[usize::from(glass)]);
+        assert!(
+            blue_ice[0] > 0.1 * light[0]
+                && blue_ice[2] > blue_ice[0] * 1.1
+                && blue_ice[2] < thin[2],
+            "ice, renderer {i}: {blue_ice:?}"
+        );
+        for mixed in [below[i], above[i]] {
+            assert!(
+                mixed[2] > 0.1 * light[2]
+                    && mixed[0] < blue_ice[0] * 0.65
+                    && mixed[2] > 2.0 * mixed[0],
+                "water/ice, renderer {i}: {mixed:?} vs {blue_ice:?}"
+            );
+        }
+        // Terminating the slab at x=19 sends the x=38 ray into its side
+        // above the critical angle. It must turn back to the bright half.
+        assert!(
+            internal[i][0] > 0.5 * light[0],
+            "internal reflection: {internal:?}"
+        );
+        // At x=35 the unbent ray lands at x=21.2. Refraction through
+        // three metres of glass shifts it to x=20.6 on the bright side.
+        assert!(
+            edge[i][0] < 0.2 * light[0]
+                && shifted[i][0] > 0.5 * light[0]
+                && beyond[i][0] < 0.2 * light[0],
+            "edge: {:?} -> {:?} -> {:?}",
+            edge[i],
+            shifted[i],
+            beyond[i]
+        );
+    }
+}
+
+#[test]
+fn covered_glacier_receives_side_light_only_through_an_opening() {
+    let gpu = shared_test_gpu();
+    let (d, q) = (&gpu.device, &gpu.queue);
+    let (registry, mut palette, _) = crystal_palette();
+    let ice = registry.id_of("ice").unwrap();
+    let baffle = registry.id_of("coal").unwrap();
+    palette[usize::from(baffle)].albedo_roughness = [0.0, 0.0, 0.0, 1.0];
+    let mut presenter = crystal_presenter(&gpu, &palette, 32, 32);
+    // The sunlight and zenith rays run into the cap in each scene.
+    // A black screen behind the eye excludes a reflected sky image.
+    presenter.set_sun_direction(0.0, 0.8, -0.6);
+    let renderer = ReferenceRenderer::new(d);
+    let config = ReferenceConfig::default()
+        .with_resolution(32, 32)
+        .with_spp(8)
+        .with_max_bounces(4);
+    let mut builder = S64Builder::new();
+    let mut sample = |aperture: std::ops::Range<u8>| {
+        let cells = std::array::from_fn::<_, CHUNK_VOLUME, _>(|i| {
+            let p = LocalPos::from_index(i);
+            if p.y <= 18
+                && (p.z == 22
+                    || p.z == 8
+                    || p.y == 12
+                    || p.x == 8
+                    || p.x == 24
+                    || (p.y == 18 && (p.z < 15 || !aperture.contains(&p.x))))
+            {
+                baffle
+            } else if (9..15).contains(&p.z) {
+                ice
+            } else {
+                0
+            }
+        });
+        presenter
+            .upsert_chunk_s64(
+                ChunkCoord { x: 0, y: 0, z: 0 },
+                &builder.build_for_chunk_material(&cells),
+            )
+            .unwrap();
+        presenter.flush_scene_arena(d, q);
+        presenter.reset_temporal_history();
+        let (w, _, live) = presenter.render_and_readback_hdr_buffer(d, q);
+        let reference = renderer
+            .render_presenter_scene(d, q, &presenter, &config)
+            .unwrap();
+        assert!(reference.all_finite());
+        [
+            mean_rgb(&live, w, 10, 10, 22, 22),
+            mean_rgb(&reference.pixels, w, 10, 10, 22, 22),
+        ]
+    };
+    let sealed = sample(0..0);
+    // The central strip at x = 16 covers the bisector above the eye.
+    // Mirrored openings admit the same solid angle of lateral skylight.
+    let left = sample(8..16);
+    let right = sample(17..25);
+    let open = sample(8..25);
+    for ((dark, lit), (l, r)) in sealed
+        .into_iter()
+        .zip(open)
+        .zip(left.into_iter().zip(right))
+    {
+        for slit in [l, r] {
+            assert!(
+                slit[2] > dark[2] + 0.01 && slit[2] < lit[2],
+                "sealed {dark:?}, side {slit:?}, open {lit:?}"
+            );
+        }
+        assert!(
+            (l[2] - r[2]).abs() < 0.1 * lit[2],
+            "left {l:?}, right {r:?}, open {lit:?}"
+        );
+        assert!(lit[2] > 0.02 && lit[2] > lit[0], "glacier tint {lit:?}");
+        assert!(dark[2] < 0.1 * lit[2], "sealed {dark:?}, exposed {lit:?}");
+    }
+}
+
+#[test]
+fn solar_disc_survives_refraction_through_clear_glass() {
+    let gpu = shared_test_gpu();
+    let (d, q) = (&gpu.device, &gpu.queue);
+    let (registry, palette, _) = crystal_palette();
+    let mut presenter = crystal_presenter(&gpu, &palette, 49, 49);
+    presenter.set_atmosphere(PlanetAtmosphereConfig::airless());
+    presenter.set_sun_direction(0.0, 0.0, -1.0);
+    let tracer = ReferenceRenderer::new(d);
+    let config = ReferenceConfig::default()
+        .with_resolution(49, 49)
+        .with_spp(32)
+        .with_max_bounces(3);
+    let mut builder = S64Builder::new();
+    let mut sample = |material| {
+        let cells = std::array::from_fn::<_, CHUNK_VOLUME, _>(|i| {
+            if LocalPos::from_index(i).z == 14 {
+                material
+            } else {
+                0
+            }
+        });
+        presenter
+            .upsert_chunk_s64(
+                ChunkCoord { x: 0, y: 0, z: 0 },
+                &builder.build_for_chunk_material(&cells),
+            )
+            .unwrap();
+        presenter.flush_scene_arena(d, q);
+        presenter.reset_temporal_history();
+        let (w, h, live) = presenter.render_and_readback_hdr_buffer(d, q);
+        let reference = tracer
+            .render_presenter_scene(d, q, &presenter, &config)
+            .unwrap();
+        // Integrate over the footprint of the unresolved disc and its displaced image.
+        [
+            central_luminance(&live, w, h),
+            central_luminance(&reference.pixels, w, h),
+        ]
+    };
+    let clear = sample(0);
+    let through = sample(registry.id_of("glass").unwrap());
+    let opaque = sample(registry.id_of("solar_panel").unwrap());
+    for i in 0..2 {
+        // Two near-normal Fresnel losses of ~4% and 1 m of absorption.
+        // Allow for the finite number of sampled reflection events.
+        assert!(
+            clear[i] > 10.0 && (0.65..1.1).contains(&(through[i] / clear[i])),
+            "solar transmission {through:?} vs {clear:?}"
+        );
+        assert!(
+            opaque[i] < clear[i] * 0.05,
+            "opaque backing {opaque:?} vs {clear:?}"
+        );
+    }
+}
+
+#[test]
+fn temporal_crystal_paths_keep_the_ice_glass_seam_in_air_and_water() {
+    use cosmos_render::{QualityTier, RenderScale};
+
+    let gpu = shared_test_gpu();
+    let (device, queue) = (&gpu.device, &gpu.queue);
+    let (registry, palette, _) = crystal_palette();
+    let liquid = registry.id_of("water").unwrap();
+    let glass = registry.id_of("glass").unwrap();
+    let ice = registry.id_of("ice").unwrap();
+    let mut presenter = crystal_presenter(&gpu, &palette, 48, 48);
+    // The seam intersects the centre pixel of an odd-sized image. Keep
+    // the whole image inside Snell's window even from the submerged eye.
+    presenter.set_camera_offset(0.0, 0.5, 0.5);
+    // The sun at the nadir leaves a constant night sky behind the panes.
+    let mut builder = S64Builder::new();
+    for medium in [0, liquid] {
+        let cells = std::array::from_fn::<_, CHUNK_VOLUME, _>(|i| {
+            let p = LocalPos::from_index(i);
+            match p.z {
+                14 if p.x < 16 => ice,
+                14 => glass,
+                15..=20 => medium,
+                _ => 0,
+            }
+        });
+        presenter
+            .upsert_chunk_s64(
+                ChunkCoord { x: 0, y: 0, z: 0 },
+                &builder.build_for_chunk_material(&cells),
+            )
+            .unwrap();
+        presenter.flush_scene_arena(device, queue);
+        let sample = |p: &mut ComputePresenter| {
+            let (w, h, pixels) = p.render_and_readback_hdr_buffer(device, queue);
+            assert_eq!((w, h), (37, 37));
+            assert!(
+                pixels
+                    .iter()
+                    .all(|p| p[..3].iter().all(|v| v.is_finite() && *v > 0.0))
+            );
+            // Track colour at the exact columns on either side of the seam
+            // and in the partial tiles. Integrate brightness over two quads:
+            // the subpixel shift changes the path length near the edge.
+            let tint = [0, w / 2 - 1, w / 2 + 1, w - 1].map(|x| {
+                let [r, _, b] = mean_rgb(&pixels, w, x, 0, x + 1, h);
+                r / b
+            });
+            let bands =
+                [0, w / 2 - 4, w / 2 + 1, w - 4].map(|x| mean_rgb(&pixels, w, x, 0, x + 4, h));
+            (tint, bands)
+        };
+        presenter.resize(device, 48, 48);
+        presenter.set_render_scale(device, RenderScale::new(37.0 / 48.0));
+        presenter.set_temporal_upscaling_enabled(false);
+        let (tint, full) = sample(&mut presenter);
+        assert!(tint[1] < tint[2] * 0.85, "lost ice tint {tint:?}");
+        presenter.set_temporal_upscaling_enabled(true);
+        for (tier, stressed) in [
+            (QualityTier::STANDARD, false),
+            (QualityTier::HIGH, false),
+            (QualityTier::HIGH, true),
+        ] {
+            presenter.set_quality(tier);
+            if stressed {
+                // Keep the same odd internal dimensions while driving
+                // both scale and the secondary sampling budget to the floor.
+                presenter.resize(device, 74, 74);
+                presenter.set_temporal_upscaling_enabled(false);
+                let mut drs = cosmos_render::DynamicResolutionController::new(
+                    1000.0 / 60.0,
+                    RenderScale::new(0.5),
+                );
+                for _ in 0..16 {
+                    drs.update_from_frame_time(50.0);
+                }
+                let control = presenter.update_drs(device, queue, &mut drs, 50.0);
+                assert_eq!(control.sampling_budget_scale, 0.5);
+                presenter.set_temporal_upscaling_enabled(true);
+            }
+            presenter.reset_temporal_history();
+            for phase in 1..=if stressed { 6 } else { 4 } {
+                presenter.set_frame_index(phase);
+                let (colour, sampled) = sample(&mut presenter);
+                for (a, b) in colour
+                    .iter()
+                    .zip(&tint)
+                    .chain(sampled.iter().flatten().zip(full.iter().flatten()))
+                {
+                    // Match the temporal water test's tenth-of-a-stop tolerance.
+                    assert!(
+                        (a / b).log2().abs() < 0.1,
+                        "medium {medium} {tier:?} phase {phase}: {colour:?} vs {tint:?}, {sampled:?} vs {full:?}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn wind_focuses_sunlight_on_an_open_bed_but_not_under_an_ice_lid() {
+    let gpu = shared_test_gpu();
+    let (d, q) = (&gpu.device, &gpu.queue);
+    let (registry, palette, _) = crystal_palette();
+    let sand = registry.id_of("sand").unwrap();
+    let water = registry.id_of("water").unwrap();
+    let ice = registry.id_of("ice").unwrap();
+    let mut presenter = crystal_presenter(&gpu, &palette, 48, 24);
+    presenter.set_camera_origin(16, 14, 16);
+    presenter.set_camera_angles(0.0, -std::f32::consts::FRAC_PI_2);
+    presenter.set_sun_direction(0.0, 1.0, 0.0);
+    presenter.set_wind_velocity([7.0, 0.0, 3.0]);
+    let tracer = ReferenceRenderer::new(d);
+    let config = ReferenceConfig::default()
+        .with_resolution(48, 24)
+        .with_spp(8)
+        .with_max_bounces(0);
+    let mut builder = S64Builder::new();
+    let mut measure = |cover| {
+        let cells =
+            std::array::from_fn::<_, CHUNK_VOLUME, _>(|i| match LocalPos::from_index(i).y {
+                0..=11 => sand,
+                12..=15 => water,
+                16 => cover,
+                _ => 0,
+            });
+        presenter
+            .upsert_chunk_s64(
+                ChunkCoord { x: 0, y: 0, z: 0 },
+                &builder.build_for_chunk_material(&cells),
+            )
+            .unwrap();
+        presenter.flush_scene_arena(d, q);
+        let frames = [0.0, 1.5].map(|time| {
+            presenter.reset_temporal_history();
+            presenter.set_time_s(time);
+            let (_, _, live) = presenter.render_and_readback_hdr_buffer(d, q);
+            let reference = tracer
+                .render_presenter_scene(d, q, &presenter, &config)
+                .unwrap();
+            [
+                live.iter().map(|p| p[1]).collect::<Vec<_>>(),
+                reference.pixels.iter().map(|p| p[1]).collect(),
+            ]
+        });
+        [0, 1].map(|i| {
+            let a = &frames[0][i];
+            let b = &frames[1][i];
+            let energy = a.iter().sum::<f32>();
+            assert!(energy.is_finite() && energy > 0.0);
+            a.iter().zip(b).map(|(x, y)| (x - y).abs()).sum::<f32>() / energy
+        })
+    };
+    let open = measure(0);
+    let covered = measure(ice);
+    for i in 0..2 {
+        // Resolve at least 1% modulation in open water. The stationary lid
+        // should be stable within the relative precision of binary16.
+        assert!(
+            open[i] > 0.01 && covered[i] < 0.001,
+            "open {open:?}, ice {covered:?}"
+        );
+    }
+}
+
+#[test]
+fn partial_water_refracts_only_below_the_free_surface() {
+    let gpu = shared_test_gpu();
+    let (d, q) = (&gpu.device, &gpu.queue);
+    let (mut presenter, layers) = layered_water(&gpu);
+    let mut tank = [0u16; CHUNK_VOLUME];
+    for (index, material) in tank.iter_mut().enumerate() {
+        let pos = LocalPos::from_index(index);
+        *material = match (pos.y, pos.z) {
+            (0..=15, _) => 2,
+            (_, 11) => 3,
+            (16, _) => layers.material(128),
+            _ => 0,
+        };
+    }
+    let chunk = S64Builder::new().build_for_chunk_material(&tank);
+    presenter
+        .upsert_chunk_s64(ChunkCoord { x: 0, y: 0, z: 0 }, &chunk)
+        .unwrap();
+    presenter.flush_scene_arena(d, q);
+    presenter.set_atmosphere(PlanetAtmosphereConfig::earth_like());
+    // The camera voxel denotes the feet. Move the actual eye across the
+    // partial surface without crossing a voxel boundary. At this grazing
+    // angle the submerged eye sees a dark reflected bed instead of the lamp.
+    presenter.set_camera_origin(16, 15, 16);
+    presenter.set_camera_angles(0.0, 0.25);
+    let reference_renderer = ReferenceRenderer::new(d);
+    let config = cosmos_render::ReferenceConfig::default()
+        .with_resolution(64, 64)
+        .with_spp(8)
+        .with_max_bounces(4);
+    let views = [1.75, 1.15].map(|height| {
+        presenter.set_camera_offset(0.5, height, 0.5);
+        presenter.reset_temporal_history();
+        let (w, h, live) = presenter.render_and_readback_hdr_buffer(d, q);
+        let traced = reference_renderer
+            .render_presenter_scene(d, q, &presenter, &config)
+            .expect("complete reference frame");
+        assert!(traced.all_finite());
+        [
+            central_luminance(&live, w, h),
+            central_luminance(&traced.pixels, w, h),
+        ]
+    });
+    for (air, water) in views[0].into_iter().zip(views[1]) {
+        assert!(air > 1.0 && air > water * 2.0, "air and water: {views:?}");
+    }
+}
+
+#[test]
+fn water_wets_a_sand_bank_higher_than_gravel_and_rises_further_in_low_gravity() {
+    let gpu = shared_test_gpu();
+    let (d, q) = (&gpu.device, &gpu.queue);
+    let mut palette = water_and_scene_palette();
+    let layers = cosmos_render::material_gpu::LiquidLayers::append(&mut palette, 5);
+    let mut tank = [0u16; CHUNK_VOLUME];
+    for x in 0..32 {
+        for y in 0..32 {
+            tank[LocalPos::new(x, y, 12).to_index()] = 1;
+        }
+        tank[LocalPos::new(x, 16, 13).to_index()] = layers.material(128);
+    }
+    let mut presenter = ComputePresenter::new(d, wgpu::TextureFormat::Rgba16Float, 64, 64);
+    presenter.set_temporal_upscaling_enabled(false);
+    presenter.set_camera_origin(16, 16, 14);
+    presenter.set_camera_offset(0.5, 0.62, 0.5);
+    presenter.set_camera_angles(0.0, 0.0);
+    presenter.set_camera_fov_degrees(cosmos_render::MIN_CAMERA_FOV_DEGREES);
+    presenter.set_sun_direction(0.7, 0.55, 0.45);
+    let chunk = S64Builder::new().build_for_chunk_material(&tank);
+    presenter
+        .upsert_chunk_s64(ChunkCoord { x: 0, y: 0, z: 0 }, &chunk)
+        .unwrap();
+    presenter.flush_scene_arena(d, q);
+    let reference = ReferenceRenderer::new(d);
+    let config = ReferenceConfig::default()
+        .with_resolution(64, 64)
+        .with_spp(8)
+        .with_max_bounces(2);
+    let mut bank = |kind, gravity| {
+        palette[1].albedo_roughness = [0.60, 0.47, 0.31, 0.93];
+        palette[1].subsurface_color_pad[3] = kind;
+        presenter.upload_material_palette(d, q, &palette);
+        presenter.set_atmosphere(PlanetAtmosphereConfig {
+            surface_gravity_m_s2: gravity,
+            ..PlanetAtmosphereConfig::earth_like()
+        });
+        presenter.reset_temporal_history();
+        let (w, h, live) = presenter.render_and_readback_hdr_shaded(d, q);
+        let traced = reference
+            .render_presenter_scene(d, q, &presenter, &config)
+            .expect("complete reference frame");
+        let (rw, rh, reflected) = presenter.render_and_readback_reflect_raw(d, q);
+        // The first row below centre sees the bank eight centimetres
+        // above the water. Only the damp film should reflect the sky.
+        let glint = mean_rgb(&reflected, rw, rw / 2 - 4, rh / 2, rw / 2 + 4, rh / 2 + 1);
+        (
+            [
+                central_luminance(&live, w, h),
+                central_luminance(&traced.pixels, w, h),
+            ],
+            cosmos_render::reference::luminance(glint),
+        )
+    };
+    // The centre is 12 cm above the water. At Earth gravity the fringe
+    // reaches roughly 30 cm in sand but only 5 cm in coarse gravel.
+    let sand = cosmos_render::MATERIAL_FLAG_SAND_RIPPLE;
+    let gravel = cosmos_render::MATERIAL_FLAG_GRAVEL_COBBLE;
+    let (wet, wet_glint) = bank(sand, 9.81);
+    let (dry, dry_glint) = bank(sand, 50.0);
+    let (stones, gravel_glint) = bank(gravel, 9.81);
+    let (lunar, lunar_glint) = bank(gravel, 1.62);
+    assert!(
+        wet_glint > 0.0 && lunar_glint > 0.0,
+        "wet sand {wet_glint}, gravel {lunar_glint}"
+    );
+    assert!(
+        dry_glint < f32::EPSILON && gravel_glint < f32::EPSILON,
+        "dry sand {dry_glint}, gravel {gravel_glint}"
+    );
+    for path in 0..2 {
+        assert!(
+            wet[path] < dry[path] * 0.93,
+            "wet sand {wet:?}, dry sand {dry:?}"
+        );
+        assert!(
+            lunar[path] < stones[path] * 0.93,
+            "gravel at low {lunar:?} and normal gravity {stones:?}"
+        );
+    }
+}
+
+fn stepped_water_tank(gpu: &TestGpu) -> ComputePresenter {
     let mut presenter =
         ComputePresenter::new(&gpu.device, wgpu::TextureFormat::Rgba16Float, 96, 64);
     presenter.upload_material_palette(&gpu.device, &gpu.queue, &water_and_scene_palette());
@@ -552,6 +1726,221 @@ fn water_flat_waves_fresnel_depth_refraction_and_tir() {
     presenter.set_wind_velocity([0.0, 0.0, 0.0]);
     presenter.set_time_s(0.0);
 
+    presenter
+}
+
+fn central_luminance<const N: usize>(hdr: &[[f32; N]], w: u32, h: u32) -> f32 {
+    cosmos_render::reference::luminance(mean_rgb(
+        hdr,
+        w,
+        w / 2 - 4,
+        h / 2 - 4,
+        w / 2 + 4,
+        h / 2 + 4,
+    ))
+}
+
+#[test]
+fn submerged_bed_detail_follows_the_reference_when_sand_changes_to_gravel() {
+    let gpu = shared_test_gpu();
+    let (d, q) = (&gpu.device, &gpu.queue);
+    let mut presenter = stepped_water_tank(&gpu);
+    presenter.set_camera_offset(0.5, 0.5, 0.5);
+    presenter.set_camera_angles(0.0, -std::f32::consts::FRAC_PI_2);
+    presenter.set_sun_direction(0.7, 0.55, 0.45);
+    let tracer = ReferenceRenderer::new(d);
+    // Compare local green-channel contrast in a band where both the
+    // incident and returning rays still carry substantial energy.
+    let contrast = |width: u32, green: Vec<f32>| -> Vec<f32> {
+        green
+            .chunks_exact(width as usize)
+            .flat_map(|row| row.windows(3).map(|p| (p[2] - p[0]) / (p[2] + p[0])))
+            .collect()
+    };
+    // Match the on-axis footprint, 1.5 tan(37.5°) underwater and
+    // (0.5 + 2 / 1.333) tan(30°) above the pool, both about 1.15 m.
+    for (y, fov, bounces, spp) in [(15, 75.0, 0, 8), (16, 60.0, 1, 64)] {
+        presenter.set_camera_origin(8, y, -16);
+        presenter.set_camera_fov_degrees(fov);
+        let config = ReferenceConfig::default()
+            .with_resolution(96, 64)
+            .with_spp(spp)
+            .with_max_bounces(bounces);
+        let mut bed = |kind| {
+            let mut palette = water_and_scene_palette();
+            palette[1].albedo_roughness = [0.60, 0.47, 0.31, 0.93];
+            palette[1].subsurface_color_pad[3] = kind;
+            presenter.upload_material_palette(d, q, &palette);
+            // Check the steady path after initial reservoir allocation.
+            let _ = presenter.render_and_readback_hdr_buffer(d, q);
+            let (w, _, live) = presenter.render_and_readback_hdr_buffer(d, q);
+            let reference = tracer
+                .render_presenter_scene(d, q, &presenter, &config)
+                .unwrap();
+            [
+                contrast(w, live.iter().map(|p| p[1]).collect()),
+                contrast(w, reference.pixels.iter().map(|p| p[1]).collect()),
+            ]
+        };
+        let sand = bed(cosmos_render::MATERIAL_FLAG_SAND_RIPPLE);
+        let gravel = bed(cosmos_render::MATERIAL_FLAG_GRAVEL_COBBLE);
+        // Differencing the two materials removes the shared light field.
+        // The change must have structure and agree in position with the tracer.
+        let [actual, expected] = [0, 1].map(|i| {
+            gravel[i]
+                .iter()
+                .zip(&sand[i])
+                .map(|(a, b)| a - b)
+                .collect::<Vec<_>>()
+        });
+        let dot = |a: &[f32], b: &[f32]| a.iter().zip(b).map(|(x, y)| x * y).sum::<f32>();
+        let energy = dot(&actual, &actual);
+        let reference_energy = dot(&expected, &expected);
+        let similarity = dot(&actual, &expected) / (energy * reference_energy).sqrt();
+        assert!(
+            energy > reference_energy * 0.25 && energy < reference_energy * 4.0,
+            "y={y} material contrast energy {energy} vs {reference_energy}"
+        );
+        assert!(
+            similarity > 0.7,
+            "y={y} material contrast similarity {similarity}"
+        );
+    }
+}
+
+#[test]
+fn submerged_motion_tracks_both_beds_and_the_exit_interface() {
+    let gpu = shared_test_gpu();
+    let (device, queue) = (&gpu.device, &gpu.queue);
+    let mut presenter = stepped_water_tank(&gpu);
+    presenter.set_camera_fov_degrees(90.0);
+    // Horizontal translation projects to dx / (2 * aspect * z) at 90°.
+    // The offset spans a voxel from the feet to the eye at y = 14.5.
+    for (x, direction, depth) in [(8, -1.0, 0.5), (24, -1.0, 11.5), (24, 1.0, 1.5)] {
+        presenter.set_camera_origin(x, 13, -16);
+        presenter.set_camera_offset(0.0, 1.5, 0.5);
+        presenter.set_camera_angles(0.0, direction * std::f32::consts::FRAC_PI_2);
+        presenter.reset_temporal_history();
+        let _ = presenter.render_and_readback_motion(device, queue);
+        presenter.set_camera_offset(0.25, 1.5, 0.5);
+        let (w, h, motion) = presenter.render_and_readback_motion(device, queue);
+        let [u, v] = motion[(h / 2 * w + w / 2) as usize];
+        let expected = 0.25 * h as f32 / (2.0 * w as f32 * depth);
+        assert!(
+            (u - expected).abs() < 0.0005 && v.abs() < 0.0005,
+            "depth {depth} m, expected {expected}, got {u} {v}"
+        );
+    }
+}
+
+#[test]
+fn submerged_motion_follows_a_swimmer_and_resets_on_surface_crossing() {
+    let gpu = shared_test_gpu();
+    let (device, queue) = (&gpu.device, &gpu.queue);
+    let mut presenter = stepped_water_tank(&gpu);
+    presenter.set_camera_origin(24, 10, -10);
+    presenter.set_camera_offset(0.0, 1.5, 0.0);
+    presenter.set_camera_fov_degrees(90.0);
+    presenter.set_camera_angles(0.0, 0.0);
+    // A 1 m body spanning z = -13..-12, moving 25 cm to the right.
+    let pose = |x| {
+        cosmos_render::DynamicBodyTransform::new([x, 11.0, -13.0], [0.0, 0.0, 0.0, 1.0])
+            .with_scale(1.0 / 32.0)
+    };
+    presenter
+        .upsert_dynamic_body_chunks(
+            1,
+            pose(23.5),
+            cosmos_render::DYNAMIC_BODY_DEFAULT_FLAGS,
+            [(ChunkCoord { x: 0, y: 0, z: 0 }, &[3; CHUNK_VOLUME])],
+        )
+        .unwrap();
+    let _ = presenter.render_and_readback_motion(device, queue);
+    presenter
+        .set_dynamic_body_transform(1, pose(23.75))
+        .unwrap();
+    let (w, h, motion) = presenter.render_and_readback_motion(device, queue);
+    let centre = (h / 2 * w + w / 2) as usize;
+    let shift = -0.25 * h as f32 / (2.0 * w as f32 * 2.0);
+    assert!(
+        (motion[centre][0] - shift).abs() < 0.0005,
+        "body {:?}",
+        motion[centre]
+    );
+    assert!(motion[centre + 16][0].abs() < 0.0005);
+
+    // A newly exposed camera cannot reproject the previous water volume.
+    for y in [15, 10] {
+        presenter.set_camera_origin(24, y, -10);
+        let (_, _, crossing) = presenter.render_and_readback_motion(device, queue);
+        assert!(
+            crossing
+                .iter()
+                .all(|m| m.iter().all(|v| v.abs() < f32::EPSILON))
+        );
+    }
+}
+
+#[test]
+fn temporal_water_resolves_partial_tiles_without_crossing_the_bed_step() {
+    use cosmos_render::{QualityTier, RenderScale};
+
+    let gpu = shared_test_gpu();
+    let mut presenter = stepped_water_tank(&gpu);
+    // Both dimensions odd, leaving a single pixel at the last quad's corner.
+    presenter.set_render_scale(&gpu.device, RenderScale::new(0.76));
+    let read = |p: &mut ComputePresenter| {
+        let (w, h, pixels) = p.render_and_readback_hdr_buffer(&gpu.device, &gpu.queue);
+        assert_eq!((w, h), (73, 49));
+        assert!(
+            pixels
+                .iter()
+                .all(|p| p[..3].iter().all(|v| v.is_finite() && *v > 0.0))
+        );
+        let patch = |left, right| {
+            cosmos_render::reference::luminance(mean_rgb(&pixels, w, left, 8, right, h))
+        };
+        [patch(0, 32), patch(41, w)]
+    };
+    // Above the step, submerged looking at both beds, and across the
+    // critical angle of Snell's window. Keep the solar disk out of frame.
+    presenter.set_sun_direction(-0.54, 0.72, 0.44);
+    for (height, offset, pitch) in [
+        (22, 0.5, -1.35),
+        (16, 0.02, -1.35), // Just surfaced, well inside one ripple per quad.
+        (14, 0.5, -1.35),
+        (14, 0.5, 0.82),
+    ] {
+        presenter.set_camera_origin(16, height, -10);
+        presenter.set_camera_offset(0.0, offset, 0.5);
+        presenter.set_camera_angles(0.0, pitch);
+        presenter.set_temporal_upscaling_enabled(false);
+        let fully_traced = read(&mut presenter);
+        presenter.set_temporal_upscaling_enabled(true);
+        for quality in [QualityTier::STANDARD, QualityTier::HIGH] {
+            presenter.set_quality(quality);
+            presenter.reset_temporal_history();
+            // Start with a jittered frame and no temporal data to
+            // exercise the spatial path on a surface crossing.
+            for frame in 1..=4 {
+                presenter.set_frame_index(frame);
+                let sampled = read(&mut presenter);
+                for (actual, full) in sampled.into_iter().zip(fully_traced) {
+                    // Average integration error away from the step stays below a tenth of a stop.
+                    assert!(
+                        (actual / full).log2().abs() < 0.1,
+                        "height={height} pitch={pitch} {quality:?} phase {frame}: {actual} vs {full}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn water_flat_waves_fresnel_depth_refraction_and_tir() {
+    let gpu = shared_test_gpu();
+    let mut presenter = stepped_water_tank(&gpu);
     let (w, h, flat_hdr) = presenter.render_and_readback_hdr_buffer(&gpu.device, &gpu.queue);
     let shallow_col = mean_rgb(&flat_hdr, w, 14, 24, 38, 48);
     let deep_col = mean_rgb(&flat_hdr, w, 58, 24, 82, 48);
@@ -569,22 +1958,75 @@ fn water_flat_waves_fresnel_depth_refraction_and_tir() {
         "deep water must exhibit characteristic blue-green tint, got {deep_col:?}"
     );
 
-    // 2. water_flat vs windy radial Gerstner waves: adding strong wind + advancing time
-    //    visibly perturbs wave slopes and surface reflection/refraction.
+    // Independently sample both dielectric lobes and multiple bed bounces.
+    // Compare mean radiance over a patch wider than the caustic pattern.
+    let path_tracer = cosmos_render::ReferenceRenderer::new(&gpu.device);
+    let config = cosmos_render::ReferenceConfig::default()
+        .with_resolution(w, h)
+        .with_spp(32)
+        .with_max_bounces(5);
+    let reference = path_tracer
+        .render_presenter_scene(&gpu.device, &gpu.queue, &presenter, &config)
+        .expect("complete reference frame");
+    assert!(reference.all_finite());
+    let near = mean_rgb(&reference.pixels, w, 14, 24, 38, 48);
+    let far = mean_rgb(&reference.pixels, w, 58, 24, 82, 48);
+    assert!(
+        near[0] > 1.8 * far[0] && far[2] > 1.5 * far[0],
+        "reference water must expose the bed under shallow water and absorb red at depth: {near:?} {far:?}"
+    );
+    for (lit, traced) in [(shallow_col, near), (deep_col, far)] {
+        let ratio =
+            cosmos_render::reference::luminance(lit) / cosmos_render::reference::luminance(traced);
+        // A half stop allows for path noise and unresolved small-scale waves.
+        assert!(
+            ratio.log2().abs() < 0.5,
+            "tank radiance diverged: real-time={lit:?}, traced={traced:?}"
+        );
+    }
+
+    // Align the solar reflection with the camera axis, then rotate the sun
+    // around local vertical without changing incident flux. Bed illumination
+    // stays comparable while the surface highlight leaves the centre.
+    let (elevation, horizontal) = 0.75_f32.sin_cos();
+    let glints = [(0.0, -horizontal), (horizontal, 0.0)].map(|(x, z)| {
+        presenter.set_sun_direction(x, elevation, z);
+        let (_, _, hdr) = presenter.render_and_readback_hdr_buffer(&gpu.device, &gpu.queue);
+        let traced = path_tracer
+            .render_presenter_scene(&gpu.device, &gpu.queue, &presenter, &config)
+            .expect("complete reference frame");
+        [
+            central_luminance(&hdr, w, h),
+            central_luminance(&traced.pixels, w, h),
+        ]
+    });
+    for (aligned, off_axis) in glints[0].into_iter().zip(glints[1]) {
+        assert!(
+            aligned > 2.0 * off_axis,
+            "solar glint must follow the specular direction in both paths: {glints:?}"
+        );
+    }
+    presenter.set_sun_direction(0.0, 0.90, -0.44);
+
+    // 2. Both wind-driven slopes and time evolution at constant wind should
+    // perturb reflection and refraction.
     presenter.set_wind_velocity([14.0, 0.0, 6.0]);
     presenter.set_time_s(1.35);
     let (_, _, windy_hdr) = presenter.render_and_readback_hdr_buffer(&gpu.device, &gpu.queue);
-    let mut wave_diff = 0.0f32;
-    for i in 0..flat_hdr.len() {
-        wave_diff += (flat_hdr[i][0] - windy_hdr[i][0]).abs()
-            + (flat_hdr[i][1] - windy_hdr[i][1]).abs()
-            + (flat_hdr[i][2] - windy_hdr[i][2]).abs();
+    presenter.set_time_s(1.5);
+    let (_, _, later_hdr) = presenter.render_and_readback_hdr_buffer(&gpu.device, &gpu.queue);
+    for (condition, image) in [("wind", flat_hdr), ("time", later_hdr)] {
+        let difference = image
+            .iter()
+            .zip(&windy_hdr)
+            .map(|(a, b)| (a[0] - b[0]).abs() + (a[1] - b[1]).abs() + (a[2] - b[2]).abs())
+            .sum::<f32>()
+            / windy_hdr.len() as f32;
+        assert!(
+            difference > 0.005,
+            "wave response to {condition} is too weak: {difference}"
+        );
     }
-    let avg_wave_diff = wave_diff / (flat_hdr.len() as f32);
-    assert!(
-        avg_wave_diff > 0.005,
-        "wind-modulated radial Gerstner waves must visibly perturb the water surface (avg_diff={avg_wave_diff})"
-    );
 
     // 3. Underwater camera mode: Snell's window (looking steep upward) vs
     //    Total Internal Reflection (TIR, looking upward at a shallow/grazing angle
@@ -692,6 +2134,26 @@ fn water_receives_shadows_and_underwater_snell_respects_overhead_geometry() {
         sky_lum > roof_lum * 2.0 && sky_lum > 0.25,
         "underwater Snell's window must refract overhead geometry occlusion instead of leaking open sky through roofs: roof={under_roof:?}, open_sky={under_sky:?}"
     );
+}
+
+#[test]
+fn open_sky_extinction_is_independent_of_the_occlusion_jitter() {
+    let gpu = shared_test_gpu();
+    let mut presenter =
+        ComputePresenter::new(&gpu.device, wgpu::TextureFormat::Bgra8UnormSrgb, 128, 96);
+    presenter.set_temporal_upscaling_enabled(false);
+    presenter.set_atmosphere(PlanetAtmosphereConfig::earth_like());
+    presenter.set_camera_angles(0.0, 0.2);
+    presenter.set_sun_direction(0.0, 0.2, -0.98);
+    let (_, _, before) = presenter.render_and_readback_volumetric(&gpu.device, &gpu.queue);
+    presenter.set_frame_index(7);
+    let (_, _, after) = presenter.render_and_readback_volumetric(&gpu.device, &gpu.queue);
+    assert!(before.iter().any(|p| p[0] > 0.01));
+    for (a, b) in before.iter().zip(after) {
+        for channel in 0..3 {
+            assert!((a[channel] - b[channel]).abs() < 1e-4, "{a:?} -> {b:?}");
+        }
+    }
 }
 
 #[test]
@@ -928,10 +2390,10 @@ fn bloom_emission_tier_scaled_and_composite_hdr_without_shader_f16() {
     presenter.reset_exposure(&gpu.queue, 1.0);
 
     // High tier (6-mip 13-tap pyramid) vs Standard tier (4-mip 13-tap pyramid).
-    presenter.set_quality(QualityTier::STANDARD, &gpu.queue);
+    presenter.set_quality(QualityTier::STANDARD);
     let (bw, bh, bloom_std) = presenter.render_and_readback_bloom(&gpu.device, &gpu.queue);
 
-    presenter.set_quality(QualityTier::HIGH, &gpu.queue);
+    presenter.set_quality(QualityTier::HIGH);
     let (_, _, bloom_high) = presenter.render_and_readback_bloom(&gpu.device, &gpu.queue);
 
     // Core bloom is bright above threshold; halo ring outside the 2x2 beacon has non-zero glow.
@@ -973,6 +2435,56 @@ fn bloom_emission_tier_scaled_and_composite_hdr_without_shader_f16() {
 }
 
 #[test]
+fn reference_screenshot_carries_the_display_exposure_without_scaling_radiance() {
+    let gpu = shared_test_gpu();
+    let (d, q) = (&gpu.device, &gpu.queue);
+    let mut presenter = ComputePresenter::new(d, wgpu::TextureFormat::Rgba8UnormSrgb, 96, 64);
+    presenter.upload_material_palette(d, q, &water_and_scene_palette());
+    presenter.set_atmosphere(PlanetAtmosphereConfig::airless());
+    presenter.set_temporal_upscaling_enabled(false);
+    let beacon = S64Builder::new().build_for_chunk_material(&[3; CHUNK_VOLUME]);
+    presenter
+        .upsert_chunk_s64(ChunkCoord { x: 0, y: 0, z: -1 }, &beacon)
+        .unwrap();
+    presenter.flush_scene_arena(d, q);
+    presenter.set_camera_origin(16, 16, 4);
+    presenter.set_camera_angles(0.0, 0.0);
+    presenter.set_delta_time_s(0.0);
+    presenter.set_exposure(0.75);
+    presenter.reset_exposure(q, 0.5);
+    let _ = presenter.render_to_rgb(d, q, 1);
+    // Odd image dimensions exercise the trailer after a partial path tile.
+    let config = ReferenceConfig {
+        exposure: 0.25,
+        ..ReferenceConfig::default()
+            .with_resolution(35, 23)
+            .with_spp(2)
+    };
+    let raw = ReferenceRenderer::new(d)
+        .render_presenter_scene(d, q, &presenter, &config)
+        .unwrap();
+    let shot = presenter
+        .capture_reference_screenshot(d, q, &config)
+        .unwrap();
+    assert_eq!(shot.exposure, 0.25 * 0.75 * 0.5);
+    assert_eq!(presenter.read_exposure_state(d, q), 0.5);
+    assert!(raw.pixels.iter().any(|p| p[0] > 1.0));
+    assert_eq!(raw.pixels.len(), shot.image.pixels.len());
+    for (a, b) in raw
+        .pixels
+        .iter()
+        .flatten()
+        .zip(shot.image.pixels.iter().flatten())
+    {
+        assert!((a - b).abs() < 1e-5);
+    }
+    assert_ne!(
+        raw.encode_agx_png(config.exposure),
+        shot.image.encode_agx_png(shot.exposure)
+    );
+}
+
+#[test]
 fn eye_adapt_cave_64bin_histogram_and_asymmetric_dt_pupil() {
     let gpu = shared_test_gpu();
     let mut presenter =
@@ -990,13 +2502,30 @@ fn eye_adapt_cave_64bin_histogram_and_asymmetric_dt_pupil() {
     presenter.set_camera_angles(0.0, 0.0);
     presenter.set_sun_direction(0.0, 0.0, -1.0); // Sun behind wall so cave wall is unlit dark
 
+    // A 67×45 viewport leaves a partial footprint on each axis.
+    presenter.set_render_scale(&gpu.device, cosmos_render::RenderScale::new(0.7));
     // 1. Dark -> Bright pupil contraction (TAU_BRIGHT = 1.0 s):
     presenter
         .upsert_chunk_s64(ChunkCoord { x: 0, y: 0, z: -1 }, &bright_wall)
         .expect("insert bright wall");
     presenter.flush_scene_arena(&gpu.device, &gpu.queue);
     presenter.reset_exposure(&gpu.queue, 1.0); // initial adapted_log_lum = log2(0.18) ~ -2.474
-    let init_log = presenter.readback_exposure_state(&gpu.device, &gpu.queue)[1];
+    let initial = presenter.readback_exposure_state(&gpu.device, &gpu.queue);
+    let init_log = initial[1];
+    // A paused frame should not change the pupil, even in front of a beacon.
+    presenter.set_delta_time_s(0.0);
+    let (w, h, hdr) = presenter.render_and_readback_hdr_buffer(&gpu.device, &gpu.queue);
+    assert_eq!(
+        presenter.readback_exposure_state(&gpu.device, &gpu.queue),
+        initial
+    );
+    assert_eq!((w, h), (67, 45));
+    let mut luminance = hdr
+        .iter()
+        .map(|[r, g, b, _]| r.mul_add(0.2126, g.mul_add(0.7152, b * 0.0722)))
+        .collect::<Vec<_>>();
+    luminance.sort_unstable_by(f32::total_cmp);
+    let measured = luminance[luminance.len() / 2].log2();
 
     presenter.set_delta_time_s(0.5);
     let _ = presenter.render_to_rgb(&gpu.device, &gpu.queue, 1);
@@ -1005,6 +2534,16 @@ fn eye_adapt_cave_64bin_histogram_and_asymmetric_dt_pupil() {
     assert!(
         after_bright_single[0] < 0.7 && bright_delta_single > 1.0,
         "64-bin histogram must contract exposure rapidly on bright scene: {after_bright_single:?}"
+    );
+
+    // The uniform emissive wall fills the field of view. Undo the one-second
+    // pupil response. Its target must lie within half a histogram bin of the
+    // HDR luminance, with one of the 64 slots reserved for black.
+    let target = init_log + bright_delta_single / -(-0.5_f32).exp_m1();
+    let half_bin = (6.0 + 8.0) / 63.0 / 2.0;
+    assert!(
+        (target - measured).abs() <= half_bin,
+        "meter {target}, HDR {measured}"
     );
 
     // Frame-rate independence check: 10 steps of dt = 0.05 s must match 1 step of dt = 0.5 s!
@@ -1082,52 +2621,27 @@ fn night_sky_renders_lunar_phases_star_occultation_and_milky_way() {
         atmosphere_intensity: 0.0,
     };
     let moon = PlanetImpostorGpu::from_desc(&moon_desc, [0, 20, 0], [0.5, 1.62, 0.5]);
-    presenter.upload_planet_impostors(&gpu.device, &gpu.queue, &[moon]);
-
-    // Measure net lunar disc radiance above the local sky background so twilight
-    // atmospheric inscatter on the sunward horizon never skews phase comparisons.
-    let net_disc_energy = |hdr: &[[f32; 4]], w: u32, h: u32| -> f32 {
-        let mut bg_sum = 0.0f32;
-        let mut bg_n = 0u32;
-        for y in (h / 2 - 20)..(h / 2 + 20) {
-            for x in (w / 2 - 20)..(w / 2 + 20) {
-                if x.abs_diff(w / 2) < 14 && y.abs_diff(h / 2) < 14 {
-                    continue;
-                }
-                let p = hdr[(y * w + x) as usize];
-                let lum = p[0] * 0.2126 + p[1] * 0.7152 + p[2] * 0.0722;
-                if lum < 0.08 {
-                    bg_sum += lum;
-                    bg_n += 1;
-                }
-            }
-        }
-        let bg_mean = bg_sum / (bg_n.max(1) as f32);
-        let mut sum = 0.0f32;
+    // Subtract the same sky pixel for pixel. An off-axis sky ring can
+    // include a directional twilight gradient or a bright star.
+    let mut phase = |[x, y, z]: [f32; 3]| {
+        presenter.set_sun_direction(x, y, z);
+        presenter.upload_planet_impostors(&gpu.device, &gpu.queue, &[]);
+        let (_, _, sky) = presenter.render_and_readback_hdr_buffer(&gpu.device, &gpu.queue);
+        presenter.upload_planet_impostors(&gpu.device, &gpu.queue, &[moon]);
+        let (w, h, image) = presenter.render_and_readback_hdr_buffer(&gpu.device, &gpu.queue);
+        let mut energy = 0.0;
         for y in (h / 2 - 12)..(h / 2 + 12) {
             for x in (w / 2 - 12)..(w / 2 + 12) {
-                let p = hdr[(y * w + x) as usize];
-                let lum = p[0] * 0.2126 + p[1] * 0.7152 + p[2] * 0.0722;
-                sum += (lum - bg_mean).max(0.0);
+                let i = (y * w + x) as usize;
+                let excess = |c: usize| image[i][c] - sky[i][c];
+                energy += (0.2126 * excess(0) + 0.7152 * excess(1) + 0.0722 * excess(2)).max(0.0);
             }
         }
-        sum
+        (energy, w, h, image)
     };
-
-    // 1. Full Moon: sun directly behind viewer (below horizon, opposing the moon).
-    presenter.set_sun_direction(0.0, -pitch.sin(), pitch.cos());
-    let (w, h, full_hdr) = presenter.render_and_readback_hdr_buffer(&gpu.device, &gpu.queue);
-    let full_e = net_disc_energy(&full_hdr, w, h);
-
-    // 2. Quarter / Half Moon: sun 90 deg to the right (+X) and below horizon.
-    presenter.set_sun_direction(0.86, -0.51, 0.0);
-    let (_, _, half_hdr) = presenter.render_and_readback_hdr_buffer(&gpu.device, &gpu.queue);
-    let half_e = net_disc_energy(&half_hdr, w, h);
-
-    // 3. Crescent Moon: sun nearly behind the moon (just below horizon in -Z, slightly +X).
-    presenter.set_sun_direction(0.45, -0.45, -0.77);
-    let (_, _, crescent_hdr) = presenter.render_and_readback_hdr_buffer(&gpu.device, &gpu.queue);
-    let crescent_e = net_disc_energy(&crescent_hdr, w, h);
+    let (full_e, w, h, full_hdr) = phase([0.0, -pitch.sin(), pitch.cos()]);
+    let half_e = phase([0.86, -0.51, 0.0]).0;
+    let crescent_e = phase([0.45, -0.45, -0.77]).0;
 
     assert!(
         full_e > half_e * 1.35 && half_e > crescent_e * 1.35 && crescent_e > 0.4,
@@ -1163,7 +2677,7 @@ fn dump_night_sky_moon_phases() {
     let gpu = shared_test_gpu();
     let mut presenter =
         ComputePresenter::new(&gpu.device, wgpu::TextureFormat::Bgra8UnormSrgb, 1280, 720);
-    presenter.set_quality(QualityTier::HIGH, &gpu.queue);
+    presenter.set_quality(QualityTier::HIGH);
     presenter.set_temporal_upscaling_enabled(false);
     presenter.upload_material_palette(&gpu.device, &gpu.queue, &water_and_scene_palette());
     presenter.set_atmosphere(PlanetAtmosphereConfig::earth_like());

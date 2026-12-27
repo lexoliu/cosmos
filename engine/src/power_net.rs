@@ -22,8 +22,6 @@ use cosmos_voxel::ChunkData;
 use glam::{DVec3, Vec3};
 use rustc_hash::FxHashMap;
 
-use crate::config::TICK_RATE_HZ;
-
 /// Default solar clock offset in ticks (`8_400`, mid-morning daylight on a 24,000-tick day),
 /// aligned with the client world clock so fresh worlds start in daylight while `EngineWorld::tick`
 /// still starts at `0`.
@@ -343,34 +341,20 @@ impl PowerGridSnapshot {
 
 /// Computes the deterministic unit sun direction vector for `planet` at `solar_tick`.
 ///
-/// Uses `planet.rotation_period_seconds` (converted to 20 Hz ticks) and `planet.axial_tilt_rad`.
-/// Phase `0.0` is midnight (`sun_dir.y < 0`), `0.25` is sunrise, `0.5` is noon (`sun_dir.y > 0`),
-/// and `0.75` is sunset — matching the client world clock.
+/// The solar orbit lies in the equatorial plane. At the prime meridian,
+/// phase 0 is midnight, 0.25 sunrise and 0.5 noon.
 #[must_use]
-#[expect(
-    clippy::cast_possible_truncation,
-    clippy::cast_sign_loss,
-    clippy::cast_precision_loss
-)]
-pub fn sun_direction_for_planet(solar_tick: u64, planet: &PlanetDef) -> Vec3 {
-    let period_s =
-        if planet.rotation_period_seconds.is_finite() && planet.rotation_period_seconds > 0.0 {
-            f64::from(planet.rotation_period_seconds)
-        } else {
-            1_200.0
-        };
-    let day_length_ticks = (period_s * f64::from(TICK_RATE_HZ)).round().max(1.0) as u64;
-    let tick_in_day = solar_tick % day_length_ticks;
-    let phase = (tick_in_day as f64 / day_length_ticks as f64) as f32;
-    let angle = phase.mul_add(TAU, -FRAC_PI_2);
+pub fn sun_direction_for_planet(
+    solar_tick: u64,
+    planet: &PlanetDef,
+    rate: std::num::NonZeroU32,
+) -> Vec3 {
+    let angle = planet
+        .rotation_phase(solar_tick, rate)
+        .mul_add(TAU, -FRAC_PI_2);
     let (sin_a, cos_a) = angle.sin_cos();
-    let tilt = if planet.axial_tilt_rad.is_finite() {
-        planet.axial_tilt_rad
-    } else {
-        0.0
-    };
-    let (tilt_sin, tilt_cos) = tilt.sin_cos();
-    Vec3::new(cos_a, sin_a * tilt_cos, sin_a * tilt_sin).normalize_or_zero()
+    let axis = DVec3::from_array(planet.spin_axis()).as_vec3();
+    Vec3::new(cos_a, sin_a * axis.z, -sin_a * axis.y)
 }
 
 /// Computes the local radial vertical unit vector (`+r_hat`) at `pos` relative to `planet_center`.
@@ -837,6 +821,27 @@ mod tests {
         assert!(!m_stalled.powered && m_stalled.progress == 0);
 
         handle.shutdown().expect("shutdown");
+    }
+
+    #[test]
+    fn sunlight_weather_and_terrain_share_a_pole_at_any_simulation_rate() {
+        let planets = cosmos_compiled_assets::planets();
+        for planet in planets.iter() {
+            let weather = crate::AuthoritativeSimulation::weather_planet_params(planet);
+            let axis = glam::DVec3::from_array(planet.spin_axis()).as_vec3();
+            assert!((axis - weather.spin_axis()).length() < 1e-6);
+            for tick in [0, 123, 6_000, 17_777, 999_000] {
+                let sun = super::sun_direction_for_planet(tick, planet, crate::config::TICK_RATE);
+                let double = super::sun_direction_for_planet(
+                    tick * 2,
+                    planet,
+                    std::num::NonZeroU32::new(40).unwrap(),
+                );
+                assert!(sun.dot(axis).abs() < 1e-6);
+                assert!((sun.length() - 1.0).abs() < 1e-6);
+                assert!((sun - double).length() < 1e-6);
+            }
+        }
     }
 
     #[test]

@@ -22,6 +22,8 @@ pub struct CameraState {
     /// Offset in metres from the anchor to the eye, including radial eye
     /// height. Any component can cross a voxel boundary.
     pub eye_offset: [f32; 3],
+    /// Local walking frame transported over the planetary surface.
+    pub frame: glam::Quat,
     /// Horizontal yaw angle in radians (`0` faces `-Z`).
     pub yaw_radians: f32,
     /// Vertical pitch angle in radians, clamped to `[-1.45, 1.45]`.
@@ -41,6 +43,7 @@ impl CameraState {
         Self {
             position,
             eye_offset: Self::DEFAULT_EYE_OFFSET,
+            frame: glam::Quat::IDENTITY,
             yaw_radians: 0.0,
             pitch_radians: -0.2,
         }
@@ -62,6 +65,27 @@ impl CameraState {
     /// Set the camera's anchor voxel position.
     pub const fn set_position(&mut self, position: WorldPos) {
         self.position = position;
+    }
+
+    /// Position relative to the eye, in metres. Subtract the integer anchors
+    /// before converting to GPU coordinates to retain sub-voxel motion.
+    #[must_use]
+    pub fn relative_to_eye(self, position: WorldPos, offset: glam::Vec3) -> glam::Vec3 {
+        cosmos_engine::player_sim::relative_position_m(position, offset, self.position).as_vec3()
+            - glam::Vec3::from_array(self.eye_offset)
+    }
+
+    /// World-space right, up and forward axes used by the primary rays.
+    #[must_use]
+    pub fn view_axes(self) -> (glam::Vec3, glam::Vec3, glam::Vec3) {
+        let (right, forward) = cosmos_render::reference::camera_axes(
+            self.frame.to_array(),
+            self.yaw_radians,
+            self.pitch_radians,
+        );
+        let right = glam::Vec3::from_array(right);
+        let forward = glam::Vec3::from_array(forward);
+        (right, right.cross(forward), forward)
     }
 
     /// Return the nearest cardinal direction corresponding to `movement` from the current yaw.

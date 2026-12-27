@@ -4,6 +4,7 @@
 //
 // out = large + tent_upsample(small) * scatter
 
+//!include "common/radiance.wgsl"
 struct BloomMipParams {
     src_width: u32,
     src_height: u32,
@@ -49,5 +50,5 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let large_max = vec2<i32>(max(i32(mip.dst_width) - 1, 0), max(i32(mip.dst_height) - 1, 0));
     let larger = textureLoad(large, clamp(coord, vec2<i32>(0, 0), large_max), 0).rgb;
 
-    textureStore(bloom_out, coord, vec4<f32>(larger + tent * SCATTER, 1.0));
+    textureStore(bloom_out, coord, vec4<f32>(half_radiance(larger + tent * SCATTER), 1.0));
 }

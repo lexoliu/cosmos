@@ -40,7 +40,7 @@ pub struct ReferenceConfig {
     pub spp: u32,
     /// Maximum indirect bounce depth (`0` = direct + emission only).
     pub max_bounces: u32,
-    /// Samples traced per GPU dispatch to bound individual command-buffer duration.
+    /// Maximum samples per pixel in a dispatch, subject to the total path budget.
     pub samples_per_dispatch: u32,
     /// Deterministic RNG seed.
     pub seed: u32,
@@ -90,6 +90,19 @@ impl ReferenceConfig {
     }
 }
 
+/// World-space right and forward vectors for a local yaw and pitch.
+/// The frame is a unit quaternion in XYZW order.
+#[must_use]
+pub fn camera_axes(frame: [f32; 4], yaw: f32, pitch: f32) -> ([f32; 3], [f32; 3]) {
+    use crate::dynamic_bodies::quat_rotate;
+    let (sy, cy) = yaw.sin_cos();
+    let (sp, cp) = pitch.sin_cos();
+    (
+        quat_rotate(frame, [cy, 0.0, sy]),
+        quat_rotate(frame, [sy * cp, sp, -cy * cp]),
+    )
+}
+
 /// Camera and lighting parameters consumed by [`ReferenceRenderer`].
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ReferenceCamera {
@@ -97,6 +110,8 @@ pub struct ReferenceCamera {
     pub origin: [i32; 3],
     /// Sub-voxel eye offset from `origin`, in metres.
     pub offset: [f32; 3],
+    /// Local camera frame in world coordinates, as an XYZW unit quaternion.
+    pub frame: [f32; 4],
     /// Horizontal look yaw, in radians.
     pub yaw_radians: f32,
     /// Vertical look pitch, in radians.
@@ -112,6 +127,7 @@ impl Default for ReferenceCamera {
         Self {
             origin: [0, 0, 0],
             offset: [0.5, 1.62, 0.5],
+            frame: [0.0, 0.0, 0.0, 1.0],
             yaw_radians: 0.0,
             pitch_radians: 0.0,
             fov_degrees: DEFAULT_CAMERA_FOV_DEGREES,
@@ -129,6 +145,16 @@ pub struct LinearHdrImage {
     pub height: u32,
     /// Row-major linear-HDR RGB radiance pixels (`width * height` entries).
     pub pixels: Vec<[f32; 3]>,
+}
+
+/// A path-traced frame and its display settings at capture time.
+/// Only apply the exposure when exporting the image for display.
+#[derive(Debug)]
+pub struct ReferenceScreenshot {
+    /// Scene-linear radiance before eye adaptation or display mapping.
+    pub image: LinearHdrImage,
+    /// Product of the export multiplier, manual exposure and pupil response.
+    pub exposure: f32,
 }
 
 #[expect(
@@ -267,8 +293,6 @@ pub fn luminance(rgb: [f32; 3]) -> f32 {
 pub fn agx_tonemap_rgb(color_in: [f32; 3]) -> [f32; 3] {
     const AGX_MIN_EV: f32 = -12.473_93;
     const AGX_MAX_EV: f32 = 4.026_069;
-    const AGX_LOOK_POWER: f32 = 1.15;
-    const AGX_LOOK_SATURATION: f32 = 1.35;
 
     fn agx_curve(x: f32) -> f32 {
         let x2 = x * x;
@@ -311,42 +335,24 @@ pub fn agx_tonemap_rgb(color_in: [f32; 3]) -> [f32; 3] {
         curved[i] = agx_curve(norm);
     }
 
-    let powered = [
-        curved[0].max(0.0).powf(AGX_LOOK_POWER),
-        curved[1].max(0.0).powf(AGX_LOOK_POWER),
-        curved[2].max(0.0).powf(AGX_LOOK_POWER),
-    ];
-    let luma = luminance(powered);
-    let looked = [
-        AGX_LOOK_SATURATION
-            .mul_add(powered[0] - luma, luma)
-            .max(0.0),
-        AGX_LOOK_SATURATION
-            .mul_add(powered[1] - luma, luma)
-            .max(0.0),
-        AGX_LOOK_SATURATION
-            .mul_add(powered[2] - luma, luma)
-            .max(0.0),
-    ];
-
-    // Column-major matrix product matching WGSL `AGX_OUTSET * color`.
+    // Rows of the inverse of AGX_INSET, matching the column-major WGSL product.
     [
         1.196_879_f32
             .mul_add(
-                looked[0],
-                (-0.052_896_85_f32).mul_add(looked[1], -0.052_971_635 * looked[2]),
+                curved[0],
+                (-0.098_020_88_f32).mul_add(curved[1], -0.099_029_74 * curved[2]),
             )
             .clamp(0.0, 1.0),
-        (-0.098_020_88_f32)
+        (-0.052_896_85_f32)
             .mul_add(
-                looked[0],
-                1.151_903_1_f32.mul_add(looked[1], -0.098_043_45 * looked[2]),
+                curved[0],
+                1.151_903_1_f32.mul_add(curved[1], -0.098_961_18 * curved[2]),
             )
             .clamp(0.0, 1.0),
-        (-0.099_029_74_f32)
+        (-0.052_971_635_f32)
             .mul_add(
-                looked[0],
-                (-0.098_961_18_f32).mul_add(looked[1], 1.151_073_7 * looked[2]),
+                curved[0],
+                (-0.098_043_45_f32).mul_add(curved[1], 1.151_073_7 * curved[2]),
             )
             .clamp(0.0, 1.0),
     ]
@@ -602,11 +608,11 @@ struct ReferenceParams {
     total_samples: u32,
     seed: u32,
     enable_aerial_perspective: u32,
-    _pad0: u32,
-    _pad1: u32,
+    first_group: u32,
+    groups_per_row: u32,
 }
 
-/// Borrowed Bruneton/Hillaire atmospheric LUTs bound to [`ReferenceRenderer`].
+/// Borrowed atmospheric, weather and celestial textures bound to [`ReferenceRenderer`].
 #[derive(Debug, Clone, Copy)]
 pub struct ReferenceAtmosphereBuffers<'a> {
     /// Active [`crate::AtmosphereGpu`] uniform buffer (`@binding(5)`).
@@ -617,6 +623,20 @@ pub struct ReferenceAtmosphereBuffers<'a> {
     pub multiscatter_view: &'a wgpu::TextureView,
     /// Clamped bilinear sampler for the LUTs (`@binding(8)`).
     pub linear_sampler: &'a wgpu::Sampler,
+    /// Distant planet albedo and relief in six WebGPU cube faces.
+    pub surface_view: &'a wgpu::TextureView,
+    /// Regional terrain, branch and leaf columns.
+    pub region_view: &'a wgpu::TextureView,
+    /// Seeded stellar radiance cube.
+    pub stars: &'a wgpu::TextureView,
+    /// Cloud water, type and precipitation from the simulation.
+    pub weather: &'a wgpu::TextureView,
+    /// Three-dimensional cloud shape and erosion volumes.
+    pub cloud_base: &'a wgpu::TextureView,
+    /// Fine-scale, tileable erosion noise.
+    pub cloud_detail: &'a wgpu::TextureView,
+    /// Periodic sampling for wind-advected cloud volumes.
+    pub repeat_sampler: &'a wgpu::Sampler,
 }
 
 /// Borrowed GPU scene storage buffers traced by [`ReferenceRenderer::render_buffers`].
@@ -628,7 +648,7 @@ pub struct ReferenceSceneBuffers<'a> {
     pub material_palette: &'a wgpu::Buffer,
     /// Optional distant [`PlanetImpostorGpu`] storage buffer (`@binding(4)`).
     pub planet_impostors: Option<&'a wgpu::Buffer>,
-    /// Optional Bruneton/Hillaire atmosphere LUTs (`@binding(5..=8)`).
+    /// Optional atmospheric and celestial resources (`@binding(5..=14, 19)`).
     pub atmosphere: Option<ReferenceAtmosphereBuffers<'a>>,
     /// Optional dynamic `VoxelBody` descriptor buffer (`@binding(16)`).
     pub dynamic_bodies: Option<&'a wgpu::Buffer>,
@@ -661,58 +681,123 @@ pub struct ReferenceRenderer {
     empty_impostors: wgpu::Buffer,
     empty_atmo_params: wgpu::Buffer,
     empty_lut_view: wgpu::TextureView,
+    empty_volume: wgpu::TextureView,
     empty_lut_sampler: wgpu::Sampler,
+    empty_surface_view: wgpu::TextureView,
+    empty_region_view: wgpu::TextureView,
     empty_dynamic_bodies: wgpu::Buffer,
     empty_dynamic_bvh: wgpu::Buffer,
     empty_dynamic_s64: wgpu::Buffer,
 }
 
+/// A reference frame is usable only when every pixel completed the requested paths.
+#[derive(Debug, thiserror::Error)]
+pub enum ReferenceError {
+    /// The device did not complete the reference commands.
+    #[error("reference submission failed ({0})")]
+    Submission(#[from] wgpu::PollError),
+    /// The device could not map the accumulation buffer.
+    #[error("could not map reference radiance ({0})")]
+    Mapping(#[from] wgpu::BufferAsyncError),
+    /// The submission completed without delivering its mapping result.
+    #[error("reference readback did not complete ({0})")]
+    Readback(#[from] flume::TryRecvError),
+    /// At least one pixel did not receive the requested samples.
+    #[error("reference pixel {pixel} has {actual} of {expected} samples")]
+    SampleCount {
+        /// Row-major index of the first incomplete pixel.
+        pixel: usize,
+        /// Paths that reached the accumulation buffer.
+        actual: u32,
+        /// Paths requested per pixel.
+        expected: u32,
+    },
+    /// A path produced invalid radiance.
+    #[error("non-finite radiance at reference pixel {pixel}")]
+    NonFinite {
+        /// Row-major index of the first non-finite pixel.
+        pixel: usize,
+    },
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct PixelSum {
+    radiance: [f32; 3],
+    samples: u32,
+}
+
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "linear radiance is accumulated in f32"
+)]
+fn resolve_pixels(sums: &[PixelSum], expected: u32) -> Result<Vec<[f32; 3]>, ReferenceError> {
+    let inv = 1.0 / expected as f32;
+    sums.iter()
+        .enumerate()
+        .map(|(pixel, sum)| {
+            if sum.samples != expected {
+                return Err(ReferenceError::SampleCount {
+                    pixel,
+                    actual: sum.samples,
+                    expected,
+                });
+            }
+            if !sum.radiance.into_iter().all(f32::is_finite) {
+                return Err(ReferenceError::NonFinite { pixel });
+            }
+            Ok(sum.radiance.map(|channel| channel * inv))
+        })
+        .collect()
+}
+
 fn readback_accum_buffer(
     device: &wgpu::Device,
     readback: &wgpu::Buffer,
-    width: u32,
-    height: u32,
-) -> LinearHdrImage {
+    config: &ReferenceConfig,
+    accum_bytes: usize,
+) -> Result<ReferenceScreenshot, ReferenceError> {
     let slice = readback.slice(..);
-    let mapped = std::sync::Arc::new(std::sync::Mutex::new(None));
-    let mapped_clone = mapped.clone();
+    let (send, recv) = flume::bounded(1);
     slice.map_async(wgpu::MapMode::Read, move |result| {
-        *mapped_clone
-            .lock()
-            .expect("reference readback callback lock poisoned") = Some(result);
+        let _ = send.try_send(result);
     });
-    let _ = device.poll(wgpu::PollType::wait_indefinitely());
-    mapped
-        .lock()
-        .expect("reference readback result lock poisoned")
-        .take()
-        .expect("reference readback callback did not run")
-        .expect("reference readback failed");
-
-    let raw_bytes = slice.get_mapped_range();
-    let accum: &[[f32; 4]] = cast_slice(&raw_bytes);
-    let pixels = accum
-        .iter()
-        .map(|&v| {
-            let inv = 1.0 / v[3].max(1.0);
-            [v[0] * inv, v[1] * inv, v[2] * inv]
-        })
-        .collect();
-    drop(raw_bytes);
+    device.poll(wgpu::PollType::Wait {
+        submission_index: None,
+        // Offline screenshots can have hundreds of paths per output pixel.
+        timeout: Some(std::time::Duration::from_mins(25)),
+    })?;
+    recv.try_recv()??;
+    let mapped = slice.get_mapped_range();
+    let (sums, pupil) = mapped.split_at(accum_bytes);
+    let pixels = resolve_pixels(cast_slice(sums), config.spp.max(1));
+    let exposure = if pupil.is_empty() {
+        config.exposure
+    } else {
+        config.exposure * bytemuck::pod_read_unaligned::<f32>(pupil)
+    };
+    drop(mapped);
     readback.unmap();
-
-    LinearHdrImage::new(width, height, pixels)
+    Ok(ReferenceScreenshot {
+        image: LinearHdrImage::new(config.width, config.height, pixels?),
+        exposure,
+    })
 }
 
 fn create_empty_atmosphere_fallbacks(
     device: &wgpu::Device,
-) -> (wgpu::Buffer, wgpu::TextureView, wgpu::Sampler) {
+) -> (
+    wgpu::Buffer,
+    wgpu::TextureView,
+    wgpu::TextureView,
+    wgpu::Sampler,
+) {
     let empty_atmo_params = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
         label: Some("reference empty atmosphere params"),
         contents: bytemuck::bytes_of(&crate::atmosphere::AtmosphereGpu::zeroed()),
         usage: wgpu::BufferUsages::UNIFORM,
     });
-    let empty_lut_tex = device.create_texture(&wgpu::TextureDescriptor {
+    let descriptor = wgpu::TextureDescriptor {
         label: Some("reference empty atmosphere lut"),
         size: wgpu::Extent3d {
             width: 1,
@@ -725,15 +810,29 @@ fn create_empty_atmosphere_fallbacks(
         format: wgpu::TextureFormat::Rgba16Float,
         usage: wgpu::TextureUsages::TEXTURE_BINDING,
         view_formats: &[],
-    });
-    let empty_lut_view = empty_lut_tex.create_view(&wgpu::TextureViewDescriptor::default());
+    };
+    let empty_lut_view = device
+        .create_texture(&descriptor)
+        .create_view(&wgpu::TextureViewDescriptor::default());
+    let empty_volume = device
+        .create_texture(&wgpu::TextureDescriptor {
+            label: Some("reference cloud-free sky"),
+            dimension: wgpu::TextureDimension::D3,
+            ..descriptor
+        })
+        .create_view(&wgpu::TextureViewDescriptor::default());
     let empty_lut_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
         label: Some("reference empty atmosphere sampler"),
         mag_filter: wgpu::FilterMode::Linear,
         min_filter: wgpu::FilterMode::Linear,
         ..Default::default()
     });
-    (empty_atmo_params, empty_lut_view, empty_lut_sampler)
+    (
+        empty_atmo_params,
+        empty_lut_view,
+        empty_volume,
+        empty_lut_sampler,
+    )
 }
 
 impl ReferenceRenderer {
@@ -758,10 +857,17 @@ impl ReferenceRenderer {
                 tex_2d_filterable_entry(6),
                 tex_2d_filterable_entry(7),
                 filtering_sampler_entry(8),
+                crate::present::texture_cube_entry(9),
+                tex_2d_filterable_entry(10),
+                crate::present::texture_cube_entry(11),
+                crate::present::texture_3d_filterable_entry(12),
+                crate::present::texture_3d_filterable_entry(13),
+                filtering_sampler_entry(14),
                 storage_entry(15, true),
                 storage_entry(16, true),
                 storage_entry(17, true),
                 storage_entry(18, true),
+                crate::present::texture_entry(19, wgpu::TextureSampleType::Uint),
             ],
         });
 
@@ -802,7 +908,7 @@ impl ReferenceRenderer {
             contents: bytemuck::bytes_of(&PlanetImpostorGpu::empty()),
             usage: wgpu::BufferUsages::STORAGE,
         });
-        let (empty_atmo_params, empty_lut_view, empty_lut_sampler) =
+        let (empty_atmo_params, empty_lut_view, empty_volume, empty_lut_sampler) =
             create_empty_atmosphere_fallbacks(device);
         let empty_dynamic_bodies = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("reference empty dynamic bodies"),
@@ -828,7 +934,10 @@ impl ReferenceRenderer {
             empty_impostors,
             empty_atmo_params,
             empty_lut_view,
+            empty_volume,
             empty_lut_sampler,
+            empty_surface_view: crate::atmosphere::surface_cube(device, 1).1,
+            empty_region_view: crate::atmosphere::region_texture(device, 1).1,
             empty_dynamic_bodies,
             empty_dynamic_bvh,
             empty_dynamic_s64,
@@ -840,8 +949,11 @@ impl ReferenceRenderer {
     ///
     /// # Panics
     ///
-    /// Panics if `config.width == 0`, `config.height == 0`, or GPU readback fails.
-    #[must_use]
+    /// Panics if either output dimension is zero.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ReferenceError`] if readback fails or radiance is incomplete.
     pub fn render_buffers(
         &self,
         device: &wgpu::Device,
@@ -849,8 +961,10 @@ impl ReferenceRenderer {
         config: &ReferenceConfig,
         camera: &ReferenceCamera,
         buffers: ReferenceSceneBuffers<'_>,
-    ) -> LinearHdrImage {
-        self.render_local(device, queue, config, camera, buffers, [0.0, 1.0, 0.0])
+    ) -> Result<LinearHdrImage, ReferenceError> {
+        let params = Params::for_reference(config.width, config.height, camera, config.exposure);
+        self.render_local(device, queue, config, &params, buffers, None)
+            .map(|frame| frame.image)
     }
 
     #[expect(
@@ -862,24 +976,30 @@ impl ReferenceRenderer {
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         config: &ReferenceConfig,
-        camera: &ReferenceCamera,
+        params: &Params,
         buffers: ReferenceSceneBuffers<'_>,
-        local_up: [f32; 3],
-    ) -> LinearHdrImage {
+        pupil: Option<&wgpu::Buffer>,
+    ) -> Result<ReferenceScreenshot, ReferenceError> {
+        // Each 8x8 workgroup traces 64 paths per sample. At 128K paths,
+        // long diffuse chains in the ice habitat left incomplete tiles on
+        // M2 Max. Keep half that load, filling the GPU with independent
+        // pixels before running more than one path in a single invocation.
+        const GROUPS_PER_SUBMISSION: u32 = 256 * 256 / (8 * 8);
+
         assert!(
             config.width > 0 && config.height > 0,
             "resolution must be positive"
         );
         let total_samples = config.spp.max(1);
-        let batch_size = config.samples_per_dispatch.max(1);
 
-        let mut params =
-            Params::for_reference(config.width, config.height, camera, config.exposure);
-        params.local_up = local_up;
-        queue.write_buffer(&self.params_buffer, 0, bytemuck::bytes_of(&params));
+        queue.write_buffer(&self.params_buffer, 0, bytemuck::bytes_of(params));
 
         let pixel_count = (config.width as usize) * (config.height as usize);
-        let accum_bytes = (pixel_count * std::mem::size_of::<[f32; 4]>()) as u64;
+        let accum_len = pixel_count * std::mem::size_of::<PixelSum>();
+        let accum_bytes = accum_len as u64;
+        // Screenshots append the first float of ExposureState to the same
+        // transfer. Raw lighting comparisons need only the radiance sums.
+        let pupil_bytes = pupil.map_or(0, |_| size_of::<f32>() as u64);
 
         let accum_buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("reference accum radiance"),
@@ -889,28 +1009,25 @@ impl ReferenceRenderer {
         });
         let readback = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("reference radiance readback"),
-            size: accum_bytes,
+            size: accum_bytes + pupil_bytes,
             usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
 
         let impostors_buf = buffers.planet_impostors.unwrap_or(&self.empty_impostors);
-        let (atmo_params_buf, trans_view, ms_view, atmo_sampler) = buffers.atmosphere.map_or(
-            (
-                &self.empty_atmo_params,
-                &self.empty_lut_view,
-                &self.empty_lut_view,
-                &self.empty_lut_sampler,
-            ),
-            |atmo| {
-                (
-                    atmo.params_buffer,
-                    atmo.transmittance_view,
-                    atmo.multiscatter_view,
-                    atmo.linear_sampler,
-                )
-            },
-        );
+        let sky = buffers.atmosphere.unwrap_or(ReferenceAtmosphereBuffers {
+            params_buffer: &self.empty_atmo_params,
+            transmittance_view: &self.empty_lut_view,
+            multiscatter_view: &self.empty_lut_view,
+            linear_sampler: &self.empty_lut_sampler,
+            surface_view: &self.empty_surface_view,
+            region_view: &self.empty_region_view,
+            stars: &self.empty_surface_view,
+            weather: &self.empty_lut_view,
+            cloud_base: &self.empty_volume,
+            cloud_detail: &self.empty_volume,
+            repeat_sampler: &self.empty_lut_sampler,
+        });
         let dyn_bodies_buf = buffers.dynamic_bodies.unwrap_or(&self.empty_dynamic_bodies);
         let dyn_bvh_buf = buffers.dynamic_bvh_nodes.unwrap_or(&self.empty_dynamic_bvh);
         let dyn_s64_buf = buffers.dynamic_s64_words.unwrap_or(&self.empty_dynamic_s64);
@@ -940,19 +1057,43 @@ impl ReferenceRenderer {
                 },
                 wgpu::BindGroupEntry {
                     binding: 5,
-                    resource: atmo_params_buf.as_entire_binding(),
+                    resource: sky.params_buffer.as_entire_binding(),
                 },
                 wgpu::BindGroupEntry {
                     binding: 6,
-                    resource: wgpu::BindingResource::TextureView(trans_view),
+                    resource: wgpu::BindingResource::TextureView(sky.transmittance_view),
                 },
                 wgpu::BindGroupEntry {
                     binding: 7,
-                    resource: wgpu::BindingResource::TextureView(ms_view),
+                    resource: wgpu::BindingResource::TextureView(sky.multiscatter_view),
                 },
                 wgpu::BindGroupEntry {
                     binding: 8,
-                    resource: wgpu::BindingResource::Sampler(atmo_sampler),
+                    resource: wgpu::BindingResource::Sampler(sky.linear_sampler),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 9,
+                    resource: wgpu::BindingResource::TextureView(sky.stars),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 10,
+                    resource: wgpu::BindingResource::TextureView(sky.weather),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 11,
+                    resource: wgpu::BindingResource::TextureView(sky.surface_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 12,
+                    resource: wgpu::BindingResource::TextureView(sky.cloud_base),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 13,
+                    resource: wgpu::BindingResource::TextureView(sky.cloud_detail),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 14,
+                    resource: wgpu::BindingResource::Sampler(sky.repeat_sampler),
                 },
                 wgpu::BindGroupEntry {
                     binding: 15,
@@ -970,71 +1111,114 @@ impl ReferenceRenderer {
                     binding: 18,
                     resource: dyn_s64_buf.as_entire_binding(),
                 },
+                wgpu::BindGroupEntry {
+                    binding: 19,
+                    resource: wgpu::BindingResource::TextureView(sky.region_view),
+                },
             ],
         });
 
-        let workgroups_x = config.width.div_ceil(8);
-        let workgroups_y = config.height.div_ceil(8);
+        let groups_per_row = config.width.div_ceil(8);
+        let total_groups = groups_per_row * config.height.div_ceil(8);
+        let batch_size = config
+            .samples_per_dispatch
+            .clamp(1, (GROUPS_PER_SUBMISSION / total_groups).max(1));
 
         let mut sample_index = 0u32;
         while sample_index < total_samples {
             let batch = batch_size.min(total_samples - sample_index);
-            let ref_params = ReferenceParams {
-                max_bounces: config.max_bounces,
-                sample_index,
-                samples_per_dispatch: batch,
-                total_samples,
-                seed: config.seed,
-                enable_aerial_perspective: u32::from(config.enable_aerial_perspective),
-                _pad0: 0,
-                _pad1: 0,
-            };
-            queue.write_buffer(&self.ref_params_buffer, 0, bytemuck::bytes_of(&ref_params));
+            let mut first_group = 0;
+            while first_group < total_groups {
+                let count = GROUPS_PER_SUBMISSION.min(total_groups - first_group);
+                let ref_params = ReferenceParams {
+                    max_bounces: config.max_bounces,
+                    sample_index,
+                    samples_per_dispatch: batch,
+                    total_samples,
+                    seed: config.seed,
+                    enable_aerial_perspective: u32::from(config.enable_aerial_perspective),
+                    first_group,
+                    groups_per_row,
+                };
+                queue.write_buffer(&self.ref_params_buffer, 0, bytemuck::bytes_of(&ref_params));
 
-            let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("reference pathtrace encoder"),
-            });
-            {
-                let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                    label: Some("reference pathtrace pass"),
-                    timestamp_writes: None,
+                let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("reference pathtrace encoder"),
                 });
-                cpass.set_pipeline(&self.pipeline);
-                cpass.set_bind_group(0, &bind_group, &[]);
-                cpass.dispatch_workgroups(workgroups_x, workgroups_y, 1);
+                {
+                    let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                        label: Some("reference pathtrace pass"),
+                        timestamp_writes: None,
+                    });
+                    cpass.set_pipeline(&self.pipeline);
+                    cpass.set_bind_group(0, &bind_group, &[]);
+                    cpass.dispatch_workgroups(count, 1, 1);
+                }
+                first_group += count;
+                if sample_index + batch == total_samples && first_group == total_groups {
+                    encoder.copy_buffer_to_buffer(&accum_buffer, 0, &readback, 0, accum_bytes);
+                    if let Some(pupil) = pupil {
+                        encoder.copy_buffer_to_buffer(
+                            pupil,
+                            0,
+                            &readback,
+                            accum_bytes,
+                            pupil_bytes,
+                        );
+                    }
+                }
+                queue.submit(Some(encoder.finish()));
             }
-            if sample_index + batch >= total_samples {
-                encoder.copy_buffer_to_buffer(&accum_buffer, 0, &readback, 0, accum_bytes);
-            }
-            queue.submit(Some(encoder.finish()));
             sample_index += batch;
         }
 
-        readback_accum_buffer(device, &readback, config.width, config.height)
+        readback_accum_buffer(device, &readback, config, accum_len)
     }
 
     /// Render the exact scene, camera, material palette, and planet impostors
     /// currently loaded in `presenter` through the path-traced reference mode.
-    #[must_use]
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ReferenceError`] if readback fails or radiance is incomplete.
     pub fn render_presenter_scene(
         &self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         presenter: &ComputePresenter,
         config: &ReferenceConfig,
-    ) -> LinearHdrImage {
+    ) -> Result<LinearHdrImage, ReferenceError> {
+        self.render_presenter(device, queue, presenter, config, None)
+            .map(|frame| frame.image)
+    }
+
+    pub(crate) fn render_presenter(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        presenter: &ComputePresenter,
+        config: &ReferenceConfig,
+        pupil: Option<&wgpu::Buffer>,
+    ) -> Result<ReferenceScreenshot, ReferenceError> {
         let atmo = presenter.atmosphere_system();
         let atmosphere = (!atmo.is_lut_dirty()).then(|| ReferenceAtmosphereBuffers {
             params_buffer: atmo.params_buffer(),
             transmittance_view: atmo.transmittance_view(),
             multiscatter_view: atmo.multiscatter_view(),
             linear_sampler: atmo.linear_clamp_sampler(),
+            surface_view: atmo.surface_view(),
+            region_view: atmo.region_view(),
+            stars: atmo.starfield_view(),
+            weather: atmo.weather_view(),
+            cloud_base: atmo.cloud_base_view(),
+            cloud_detail: atmo.cloud_detail_view(),
+            repeat_sampler: atmo.linear_repeat_sampler(),
         });
         self.render_local(
             device,
             queue,
             config,
-            &presenter.reference_camera(),
+            &presenter.scene_params(config.width, config.height, config.exposure),
             ReferenceSceneBuffers {
                 scene_buffer: presenter.scene_storage_buffer(),
                 material_palette: presenter.material_palette_buffer(),
@@ -1044,7 +1228,7 @@ impl ReferenceRenderer {
                 dynamic_bvh_nodes: Some(presenter.dynamic_bodies().bvh_buffer()),
                 dynamic_s64_words: Some(presenter.dynamic_bodies().s64_buffer()),
             },
-            presenter.local_up(),
+            pupil,
         )
     }
 
@@ -1054,7 +1238,10 @@ impl ReferenceRenderer {
     /// # Panics
     ///
     /// Panics if `scene.palette` is empty or `config` dimensions are zero.
-    #[must_use]
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ReferenceError`] if readback fails or radiance is incomplete.
     pub fn render_scene_words(
         &self,
         device: &wgpu::Device,
@@ -1062,7 +1249,7 @@ impl ReferenceRenderer {
         config: &ReferenceConfig,
         camera: &ReferenceCamera,
         scene: ReferenceSceneData<'_>,
-    ) -> LinearHdrImage {
+    ) -> Result<LinearHdrImage, ReferenceError> {
         assert!(
             !scene.palette.is_empty(),
             "material palette must have at least the empty material"
@@ -1183,6 +1370,10 @@ impl SnapshotTest {
     ///
     /// When `UPDATE_GOLDEN=1` is set in the environment, also writes a lossless
     /// `AgX`-tonemapped PNG reference baseline under `tests/golden/{name}.png`.
+    ///
+    /// # Panics
+    ///
+    /// Panics when the reference frame cannot be read in full.
     #[must_use]
     pub fn run(
         &self,
@@ -1208,7 +1399,9 @@ impl SnapshotTest {
             enable_aerial_perspective: true,
             exposure: self.exposure,
         };
-        let reference_hdr = reference.render_presenter_scene(device, queue, presenter, &ref_config);
+        let reference_hdr = reference
+            .render_presenter_scene(device, queue, presenter, &ref_config)
+            .expect("complete reference frame");
 
         if std::env::var("UPDATE_GOLDEN").is_ok_and(|v| v == "1") {
             let golden_path = PathBuf::from("tests/golden").join(format!("{}.png", self.name));
@@ -1294,6 +1487,15 @@ mod tests {
     };
 
     #[test]
+    fn agx_preserves_the_neutral_axis_across_exposures() {
+        for ev in -12..=4 {
+            let [r, g, b] = agx_tonemap_rgb([2.0_f32.powi(ev); 3]);
+            // Less than a single display code value even near the shoulder.
+            assert!(r.max(g).max(b) - r.min(g).min(b) < 1.0 / 255.0);
+        }
+    }
+
+    #[test]
     fn agx_tonemap_is_monotonic_and_bounded() {
         let dark = agx_tonemap_rgb([0.01, 0.01, 0.01]);
         let mid = agx_tonemap_rgb([0.5, 0.5, 0.5]);
@@ -1330,6 +1532,34 @@ mod tests {
         let png = encode_rgb8_png(300, 100, &rgb);
         assert_eq!(&png[0..8], &[137, 80, 78, 71, 13, 10, 26, 10]);
         assert_eq!(&png[png.len() - 8..png.len() - 4], b"IEND");
+    }
+
+    #[test]
+    fn a_missing_tile_is_distinct_from_a_black_surface() {
+        use super::{PixelSum, ReferenceError, resolve_pixels};
+        let black = PixelSum {
+            radiance: [0.0; 3],
+            samples: 8,
+        };
+        assert_eq!(
+            resolve_pixels(&[black], 8).unwrap()[0].map(f32::to_bits),
+            [0; 3]
+        );
+        for samples in [0, 4, 9] {
+            let missing = PixelSum { samples, ..black };
+            assert!(matches!(
+                resolve_pixels(&[black, missing], 8),
+                Err(ReferenceError::SampleCount { pixel: 1, expected: 8, actual }) if actual == samples
+            ));
+        }
+        let invalid = PixelSum {
+            radiance: [0.0, f32::NAN, 0.0],
+            ..black
+        };
+        assert!(matches!(
+            resolve_pixels(&[invalid], 8),
+            Err(ReferenceError::NonFinite { pixel: 0 })
+        ));
     }
 
     #[test]

@@ -41,7 +41,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use crate::checksum::{PlayerDigestInput, WorldDigest, WorldDigestInputs, compute_world_digest};
 use crate::config::{EngineConfig, SimulationStages, TICK_DT_SECONDS};
 use crate::error::EngineError;
-use crate::fauna::{FaunaManager, FaunaPlayerTarget, PlanetaryFrame, ScentEnvironment};
+use crate::fauna::{FaunaManager, FaunaPlayerTarget, PlanetaryFrame, habitat::scent_field};
 use crate::power_net::{
     DEFAULT_SOLAR_TIME_OFFSET_TICKS, PowerGridSnapshot, PowerMaterialBindings,
     attach_voxel_to_power_grid, effective_machine_demand_watts, scan_chunk_into_power_grid,
@@ -184,7 +184,7 @@ impl EngineWorld {
         let creatures = compiled_assets::creatures();
         let behaviors = compiled_assets::behaviors();
         let materials = compiled_assets::materials();
-        let sim = AuthoritativeSimulation::new(&materials)?;
+        let sim = AuthoritativeSimulation::new(&materials, &active_planet, &biomes)?;
         let machines = compiled_assets::machines();
         let recipes = compiled_assets::recipes();
         let crops = compiled_assets::crops();
@@ -1282,20 +1282,17 @@ impl EngineWorld {
             .collect();
         players.sort_unstable_by_key(|p| p.id);
 
-        let frame = PlanetaryFrame {
-            planet_center: self.active_planet.center,
-            surface_radius_m: i64_to_f64(self.active_planet.radius.max(1)),
-        };
-        let ambient_sky_light = if (self.tick % 24_000) >= 18_000 {
-            0.15
-        } else {
-            1.0
-        };
+        let frame = PlanetaryFrame::from(&self.active_planet);
+        let sun = crate::power_net::sun_direction_for_planet(
+            self.tick.wrapping_add(self.solar_time_offset_ticks),
+            &self.active_planet,
+            crate::config::TICK_RATE,
+        );
         let report = self.fauna.step_tick(
             self.tick,
             TICK_DT_SECONDS,
-            ambient_sky_light,
-            ScentEnvironment::default(),
+            sun,
+            scent_field(&self.active_planet, &self.sim.weather),
             &players,
             &mut self.voxels,
             &self.materials,
@@ -1516,6 +1513,7 @@ impl EngineWorld {
             &self.config.simulation,
             self.config.world_seed,
             self.tick,
+            self.players.values().map(|p| p.position),
             Some(dirty_masks),
         )
     }

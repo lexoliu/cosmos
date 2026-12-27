@@ -14,22 +14,14 @@ pub fn project_world_point(
     camera: CameraState,
     fov_degrees: f32,
     screen_rect: Rect,
-    world_point: Vec3,
+    position: WorldPos,
+    offset: Vec3,
 ) -> Option<Pos2> {
     if screen_rect.width() <= 0.0 || screen_rect.height() <= 0.0 {
         return None;
     }
-    let cam_origin = world_pos_to_vec3(camera.position) + Vec3::from_array(camera.eye_offset);
-    let rel = world_point - cam_origin;
-
-    // Camera basis matching `render/src/present.rs` / `CameraState::direction`:
-    // yaw = 0 faces -Z, +90° faces +X.
-    let (sy, cy) = camera.yaw_radians.sin_cos();
-    let (sp, cp) = camera.pitch_radians.sin_cos();
-    let forward = Vec3::new(sy * cp, sp, -cy * cp).normalize();
-    let world_up = Vec3::Y;
-    let right = forward.cross(world_up).normalize_or_zero();
-    let up = right.cross(forward).normalize_or_zero();
+    let rel = camera.relative_to_eye(position, offset);
+    let (right, up, forward) = camera.view_axes();
 
     let cam_z = rel.dot(forward);
     if cam_z <= 0.05 {
@@ -82,15 +74,6 @@ pub fn draw_world_overlays(
     }
 }
 
-#[expect(clippy::cast_precision_loss)]
-const fn world_pos_to_vec3(pos: WorldPos) -> Vec3 {
-    Vec3::new(pos.x as f32, pos.y as f32, pos.z as f32)
-}
-
-fn voxel_center(pos: WorldPos) -> Vec3 {
-    world_pos_to_vec3(pos) + Vec3::splat(0.5)
-}
-
 fn draw_signal_badge(
     painter: &egui::Painter,
     camera: CameraState,
@@ -98,8 +81,13 @@ fn draw_signal_badge(
     screen_rect: Rect,
     entry: &SignalOverlayEntry,
 ) {
-    let Some(pos) = project_world_point(camera, fov_degrees, screen_rect, voxel_center(entry.pos))
-    else {
+    let Some(pos) = project_world_point(
+        camera,
+        fov_degrees,
+        screen_rect,
+        entry.pos,
+        Vec3::splat(0.5),
+    ) else {
         return;
     };
     let badge_rect = Rect::from_center_size(pos - Vec2::new(0.0, 22.0), Vec2::new(56.0, 18.0));
@@ -130,8 +118,13 @@ fn draw_power_badge(
     screen_rect: Rect,
     entry: &PowerOverlayEntry,
 ) {
-    let Some(pos) = project_world_point(camera, fov_degrees, screen_rect, voxel_center(entry.pos))
-    else {
+    let Some(pos) = project_world_point(
+        camera,
+        fov_degrees,
+        screen_rect,
+        entry.pos,
+        Vec3::splat(0.5),
+    ) else {
         return;
     };
     let color = if entry.powered {
@@ -167,16 +160,19 @@ fn draw_logistics_arrow(
     screen_rect: Rect,
     entry: &LogisticsOverlayEntry,
 ) {
-    let center = voxel_center(entry.pos);
-    let Some(start) = project_world_point(camera, fov_degrees, screen_rect, center) else {
+    let center = Vec3::splat(0.5);
+    let Some(start) = project_world_point(camera, fov_degrees, screen_rect, entry.pos, center)
+    else {
         return;
     };
     if let Some(dir) = entry.direction {
         let (dx, dy, dz) = dir.offset();
         #[expect(clippy::cast_precision_loss)]
         let dir_vec = Vec3::new(dx as f32, dy as f32, dz as f32);
-        let tip_world = center + dir_vec * 0.65;
-        if let Some(tip) = project_world_point(camera, fov_degrees, screen_rect, tip_world) {
+        let tip_offset = center + dir_vec * 0.65;
+        if let Some(tip) =
+            project_world_point(camera, fov_degrees, screen_rect, entry.pos, tip_offset)
+        {
             let color = Color32::from_rgb(96, 195, 255);
             painter.line_segment([start, tip], Stroke::new(2.0_f32, color));
             painter.circle_filled(tip, 3.5, color);
@@ -201,6 +197,36 @@ mod tests {
     use crate::camera::CameraState;
 
     #[test]
+    fn projected_markers_keep_their_position_across_a_distant_voxel_seam() {
+        let rect = Rect::from_min_max(Pos2::ZERO, Pos2::new(2560.0, 1440.0));
+        let base = WorldPos {
+            x: 1 << 36,
+            y: -1 << 36,
+            z: 1 << 35,
+        };
+        let mut camera = CameraState::from_spawn(base);
+        // World +X is local up and +Y is the look direction.
+        camera.frame = glam::Quat::from_rotation_z(-std::f32::consts::FRAC_PI_2);
+        camera.pitch_radians = 0.0;
+        camera.yaw_radians = -std::f32::consts::FRAC_PI_2;
+        let marker = WorldPos {
+            x: base.x + 1,
+            y: base.y + 5,
+            z: base.z + 1,
+        };
+        camera.set_eye_offset(1.5, 0.5, 1.5);
+        let project =
+            |camera| project_world_point(camera, 70.0, rect, marker, Vec3::splat(0.5)).unwrap();
+        let before = project(camera);
+        assert!(before.distance(rect.center()) < 0.001);
+        camera.position.z += 1;
+        camera.eye_offset[2] -= 1.0;
+        assert!(before.distance(project(camera)) < 0.001);
+        camera.eye_offset[2] += 0.01;
+        assert!(project(camera).x > before.x + 1.0);
+    }
+
+    #[test]
     fn world_point_ahead_of_camera_projects_into_viewport() {
         let mut camera = CameraState::from_spawn(WorldPos { x: 0, y: 10, z: 0 });
         camera.yaw_radians = 0.0;
@@ -208,12 +234,27 @@ mod tests {
         let rect = Rect::from_min_max(Pos2::ZERO, Pos2::new(1280.0, 720.0));
 
         // Facing -Z: point directly ahead at (0.5, 11.62, -5.0) projects near center.
-        let center_hit =
-            project_world_point(camera, 70.0, rect, Vec3::new(0.5, 11.62, -5.0)).unwrap();
+        let center_hit = project_world_point(
+            camera,
+            70.0,
+            rect,
+            camera.position,
+            Vec3::new(0.5, 1.62, -5.0),
+        )
+        .unwrap();
         assert!((center_hit.x - 640.0).abs() < 4.0);
         assert!((center_hit.y - 360.0).abs() < 4.0);
 
         // Point behind the camera (+Z) is culled.
-        assert!(project_world_point(camera, 70.0, rect, Vec3::new(0.5, 11.62, 5.0)).is_none());
+        assert!(
+            project_world_point(
+                camera,
+                70.0,
+                rect,
+                camera.position,
+                Vec3::new(0.5, 1.62, 5.0)
+            )
+            .is_none()
+        );
     }
 }

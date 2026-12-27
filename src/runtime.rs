@@ -54,6 +54,7 @@ fn apply_camera(
     );
     let [x, y, z] = camera.eye_offset;
     presenter.set_camera_offset(x, y, z);
+    presenter.set_camera_frame(camera.frame.to_array());
     presenter.set_camera_angles(camera.yaw_radians, camera.pitch_radians);
     Ok(())
 }
@@ -78,6 +79,7 @@ fn publish_body(
     let (voxel, eye) = body.eye();
     let view = camera.get_or_insert_with(|| CameraState::from_spawn(voxel));
     view.set_position(voxel);
+    view.frame = body.frame();
     view.set_eye_offset(eye.x, eye.y, eye.z);
 }
 
@@ -118,6 +120,13 @@ struct SaveThumbnailTexture {
 fn fps_cap_interval(fps_cap: Option<u16>) -> Option<Duration> {
     let fps = fps_cap?;
     Some(Duration::from_secs_f64(1.0 / f64::from(fps)))
+}
+
+/// Keep small wake-up delays from accumulating into a slower cadence.
+/// An unsolicited early redraw or a missed interval starts a fresh cadence.
+fn frame_deadline(requested: Option<Instant>, started: Instant, interval: Duration) -> Instant {
+    let anchor = requested.filter(|at| *at <= started && started.duration_since(*at) < interval);
+    anchor.unwrap_or(started) + interval
 }
 
 /// Simulation rate, independent of how fast frames are drawn.
@@ -1089,10 +1098,8 @@ impl ClientRuntime {
             return;
         };
         if let Some(frame_interval) = self.frame_interval() {
-            // Anchor deadline to frame start rather than frame end so a 60 FPS
-            // cap holds 60 FPS instead of adding render time to the sleep period.
-            let anchor = self.last_frame_started_at.unwrap_or_else(Instant::now);
-            let next_redraw_at = anchor + frame_interval;
+            let started = self.last_frame_started_at.expect("redraw follows a frame");
+            let next_redraw_at = frame_deadline(self.next_redraw_at, started, frame_interval);
             if next_redraw_at > Instant::now() {
                 self.next_redraw_at = Some(next_redraw_at);
                 event_loop.set_control_flow(ControlFlow::WaitUntil(next_redraw_at));
@@ -1857,6 +1864,7 @@ impl ClientRuntime {
                     .camera
                     .get_or_insert_with(|| CameraState::from_spawn(seat_voxel));
                 camera.set_position(seat_voxel);
+                camera.frame = glam::Quat::IDENTITY;
                 camera.set_eye_offset(seat_offset[0], seat_offset[1], seat_offset[2]);
                 self.player_body = Some(PlayerBody::spawn_at(seat_voxel));
             }
@@ -1883,6 +1891,7 @@ impl ClientRuntime {
                 .camera
                 .get_or_insert_with(|| CameraState::from_spawn(voxel));
             camera.set_position(voxel);
+            camera.frame = body.frame();
             camera.set_eye_offset(collapsed.x, collapsed.y, collapsed.z);
             camera.pitch_radians = (frame_seconds * 0.42)
                 .mul_add(1.0 - t, camera.pitch_radians)
@@ -2730,7 +2739,9 @@ impl ApplicationHandler for ClientRuntime {
             false
         } else if let (Some(window), Some(egui_runtime)) = (&self.window, &mut self.egui) {
             let response = egui_runtime.state.on_window_event(window, &event);
-            if response.repaint {
+            // A capped frame is already scheduled. Input repeats must not
+            // interleave extra frames with it.
+            if response.repaint && self.next_redraw_at.is_none() {
                 window.request_redraw();
             }
             response.consumed
@@ -2792,7 +2803,8 @@ impl ApplicationHandler for ClientRuntime {
         if Instant::now() < next_redraw_at {
             return;
         }
-        self.next_redraw_at = None;
+        // Retain the intended start until the redraw is delivered. Scheduling
+        // the following frame from the actual wake-up would accumulate jitter.
         if let Some(window) = &self.window {
             window.request_redraw();
         }
@@ -2927,6 +2939,9 @@ mod tests {
             let dt = [1.0 / 120.0, 1.0 / 40.0][frame % 2];
             client.held_movement.forward = frame >= 10;
             client.held_movement.jump = frame >= 20;
+            // Strafe past the trunk beyond the spawn clearing during ascent.
+            // Keep forward and jump held through the seam and the landing.
+            client.held_movement.left = (28..=56).contains(&frame);
             client.advance_player_body(dt);
             clock += Duration::from_secs_f32(dt);
             client.advance_world_simulation(clock);
@@ -2938,6 +2953,8 @@ mod tests {
             };
             assert_eq!(voxel, session.player_position());
             assert_eq!(camera.position, voxel);
+            assert_eq!(camera.frame, body.frame());
+            assert!((camera.frame * Vec3::Y - body.local_up()).length() < 1e-5);
             assert!(Vec3::from_array(camera.eye_offset).abs_diff_eq(offset, f32::EPSILON));
             assert!(session.eye_offset().abs_diff_eq(offset, f32::EPSILON));
             crossed |= voxel.to_chunk_and_local().0 != spawn.to_chunk_and_local().0;
@@ -3397,6 +3414,30 @@ mod tests {
     }
 
     use std::time::Duration;
+
+    #[test]
+    fn capped_redraws_absorb_wakeup_latency_and_skip_missed_intervals() {
+        use std::time::{Duration, Instant};
+        let interval = fps_cap_interval(Some(60)).unwrap();
+        let start = Instant::now();
+        let mut due = super::frame_deadline(None, start, interval);
+        for frame in 1..=120 {
+            // Vary wake-up latency over a two-second 60 Hz sequence.
+            let actual = due + Duration::from_micros(100 * u64::from(frame % 7));
+            due = super::frame_deadline(Some(due), actual, interval);
+            assert_eq!(due, start + interval * (frame + 1));
+        }
+        let delayed = due + interval * 3;
+        assert_eq!(
+            super::frame_deadline(Some(due), delayed, interval),
+            delayed + interval
+        );
+        let early = due.checked_sub(Duration::from_millis(1)).unwrap();
+        assert_eq!(
+            super::frame_deadline(Some(due), early, interval),
+            early + interval
+        );
+    }
 
     #[test]
     fn fps_cap_interval_is_none_when_uncapped() {

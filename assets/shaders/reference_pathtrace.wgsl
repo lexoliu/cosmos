@@ -351,9 +351,9 @@ fn trace_path(pixel: vec2<u32>, sample_idx: u32) -> vec3<f32> {
     var prev_bsdf_pdf = 0.0;
     let submerged_camera = is_liquid_water(sample_scene(scene_camera_voxel()).material);
     var submerged = submerged_camera;
-    var beam_visibility = vec3<f32>(0.0);
+    var water_access: WaterLightAccess;
     if (submerged_camera) {
-        beam_visibility = trace_shadow_transmittance(ray_origin, sun, MAX_WATER_TRACE_DIST);
+        water_access = water_light_access(ray_origin, radial_up_at(ray_origin), sun);
     }
 
     let max_bounces = select(0u, ref_params.max_bounces, REFERENCE_MODE);
@@ -364,7 +364,7 @@ fn trace_path(pixel: vec2<u32>, sample_idx: u32) -> vec3<f32> {
         if (submerged) {
             hit = trace_water_medium(ray_origin, ray_dir, min(MAX_WATER_TRACE_DIST, max_dist));
             let up = radial_up_at(ray_origin);
-            let segment = water_segment(hit.distance, ray_dir, up, refracted_sun(up, sun), beam_visibility);
+            let segment = water_segment(hit.distance, ray_dir, up, refracted_sun(up, sun), water_access);
             radiance += throughput * segment.scatter;
             throughput *= segment.transmission;
             if (!hit.hit) {
@@ -425,7 +425,7 @@ fn trace_path(pixel: vec2<u32>, sample_idx: u32) -> vec3<f32> {
             if (transmit) {
                 outgoing = refract(ray_dir, face, n1 / n2);
                 if (!submerged) {
-                    beam_visibility = trace_shadow_transmittance(hit_pos + geometric * 0.02, sun, MAX_WATER_TRACE_DIST);
+                    water_access = water_light_access(hit_pos + geometric * 0.02, up, sun);
                 }
                 submerged = !submerged;
             }

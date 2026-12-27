@@ -51,12 +51,12 @@ fn shade_water_bed(
     ray_origin: vec3<f32>,
     ray_dir: vec3<f32>,
     r_hat: vec3<f32>,
-    surface_sun_vis: vec3<f32>,
+    access: WaterLightAccess,
 ) -> vec3<f32> {
     let sun = sun_dir();
     let beam = refracted_sun(r_hat, sun);
     let d = max(hit.distance, 0.0);
-    let volume = water_segment(d, ray_dir, r_hat, beam, surface_sun_vis);
+    let volume = water_segment(d, ray_dir, r_hat, beam, access);
     if (!hit.hit) {
         return volume.scatter;
     }
@@ -81,10 +81,10 @@ fn shade_water_bed(
     // ledge sees half sky and half diffusely reflecting bed. Approximate the
     // adjacent sediment by the local footprint, including its albedo twice.
     let sky_weight = 0.5 + 0.5 * dot(n, r_hat);
-    let downwelling = exp(-depth * water_extinction()) * surface_sun_vis;
+    let downwelling = exp(-depth * water_extinction()) * access.sky;
     let sky = sky_at(r_hat, r_hat, false);
     let floor_light = beam.irradiance * (max(dot(beam.direction, r_hat), 0.0) / SKY_PI);
-    let bed = diffuse * (sky + floor_light);
+    let bed = diffuse * (sky + floor_light * access.sun);
     let ambient = diffuse * downwelling * mix(bed, sky, sky_weight);
     return (direct + ambient + emission) * volume.transmission + volume.scatter;
 }
@@ -125,7 +125,7 @@ fn trace_water_above_surface(
 // of a river step) before seeing the bed. Resolve its transmitted lobe and
 // trace the return path, including total internal reflection.
 fn shade_submerged(hit: RayHit, origin: vec3<f32>, view: vec3<f32>,
-                   up: vec3<f32>, visibility: vec3<f32>) -> vec3<f32> {
+                   up: vec3<f32>, visibility: WaterLightAccess) -> vec3<f32> {
     var point = origin;
     var dir = view;
     var current = hit;
@@ -158,7 +158,7 @@ fn shade_submerged(hit: RayHit, origin: vec3<f32>, view: vec3<f32>,
 }
 
 var<workgroup> wg_cam_underwater: u32;
-var<workgroup> wg_cam_sun_vis: vec3<f32>;
+var<workgroup> wg_cam_light: WaterLightAccess;
 
 // Each lane group covers one position in all 32 quads of a 16x8 tile.
 // Rotate the first group through the quad so temporal reconstruction sees
@@ -183,7 +183,7 @@ fn main(
         let cam_voxel = vec3<i32>(floor(origin));
         let cam_mat = sample_scene(cam_voxel).material;
         if (is_liquid_water(cam_mat)) {
-            wg_cam_sun_vis = trace_shadow_transmittance(origin, sun_dir(), 64.0);
+            wg_cam_light = water_light_access(origin, radial_up_at(origin), sun_dir());
         }
         wg_cam_underwater = select(0u, 1u, is_liquid_water(cam_mat));
     }
@@ -205,7 +205,7 @@ fn main(
         let r_hat = radial_up_at(origin);
         let hit = trace_water_medium(origin, view, MAX_WATER_TRACE_DIST);
         let sun = sun_dir();
-        let cam_sun_vis = wg_cam_sun_vis;
+        let cam_light = wg_cam_light;
         if (hit.hit && hit.material == 0u) {
             // Ray exited water into air — evaluate water surface seen from below:
             // Snell's window (compressing the 180° above-water hemisphere into the
@@ -223,7 +223,7 @@ fn main(
             // Internal reflection ray bouncing back down into the underwater volume.
             let r_tir = reflect(view, n_down);
             let tir_hit = trace_water_medium(exit_pos + r_tir * 0.08, r_tir, MAX_WATER_TRACE_DIST);
-            let internal_col = shade_submerged(tir_hit, exit_pos + r_tir * 0.08, r_tir, surf_up, cam_sun_vis);
+            let internal_col = shade_submerged(tir_hit, exit_pos + r_tir * 0.08, r_tir, surf_up, cam_light);
 
             // Exact unpolarized Fresnel reflectance per RGB wavelength (returns 1.0 in TIR).
             let fr = fresnel_dielectric_exact(cos_i, IOR_WATER_RGB.r, IOR_AIR);
@@ -267,7 +267,7 @@ fn main(
             }
 
             let surf_col = mix(refr_rgb, internal_col, fresnel_rgb);
-            let volume = water_segment(hit.distance, view, r_hat, refracted_sun(r_hat, sun), cam_sun_vis);
+            let volume = water_segment(hit.distance, view, r_hat, refracted_sun(r_hat, sun), cam_light);
             let final_col = surf_col * volume.transmission + volume.scatter;
             // Alpha = 2.0 marks an underwater pixel so atmosphere & clouds pass it through untouched.
             textureStore(hdr_out, coord, vec4<f32>(max(final_col, vec3<f32>(0.0)), 2.0));
@@ -275,7 +275,7 @@ fn main(
         }
 
         // Submerged view of seabed or deep underwater fog.
-        let sub_col = shade_submerged(hit, origin, view, r_hat, cam_sun_vis);
+        let sub_col = shade_submerged(hit, origin, view, r_hat, cam_light);
         textureStore(hdr_out, coord, vec4<f32>(max(sub_col, vec3<f32>(0.0)), 2.0));
         return;
     }
@@ -311,12 +311,13 @@ fn main(
                 && dot(delta, delta) < 0.0625;
         }
         if (!reuse_light) {
-            light.reflected = trace_water_above_surface(entry_pos, reflect(view, n), n, r_hat);
-            light.visibility = trace_shadow_transmittance(entry_pos + n * 0.03, sun, 96.0);
+            light.reflected = trace_water_above_surface(entry_pos, reflect(view, n), face, r_hat);
+            let access = water_light_access(entry_pos + face * 0.02, r_hat, sun);
+            light.visibility = access.sun;
             let refr_dir = normalize(refract(view, n, IOR_AIR / IOR_WATER));
-            let refr_origin = entry_pos + refr_dir * 0.06;
+            let refr_origin = entry_pos - face * 0.02;
             let hit = trace_water_medium(refr_origin, refr_dir, MAX_WATER_TRACE_DIST);
-            light.refracted = shade_submerged(hit, refr_origin, refr_dir, r_hat, light.visibility);
+            light.refracted = shade_submerged(hit, refr_origin, refr_dir, r_hat, access);
             light.bed_distance = select(MAX_WATER_TRACE_DIST, hit.distance, hit.hit && hit.material != 0u);
             if (local_idx < 32u) {
                 light.surface = pos_depth.xyz;

@@ -267,8 +267,6 @@ pub fn luminance(rgb: [f32; 3]) -> f32 {
 pub fn agx_tonemap_rgb(color_in: [f32; 3]) -> [f32; 3] {
     const AGX_MIN_EV: f32 = -12.473_93;
     const AGX_MAX_EV: f32 = 4.026_069;
-    const AGX_LOOK_POWER: f32 = 1.15;
-    const AGX_LOOK_SATURATION: f32 = 1.35;
 
     fn agx_curve(x: f32) -> f32 {
         let x2 = x * x;
@@ -311,42 +309,24 @@ pub fn agx_tonemap_rgb(color_in: [f32; 3]) -> [f32; 3] {
         curved[i] = agx_curve(norm);
     }
 
-    let powered = [
-        curved[0].max(0.0).powf(AGX_LOOK_POWER),
-        curved[1].max(0.0).powf(AGX_LOOK_POWER),
-        curved[2].max(0.0).powf(AGX_LOOK_POWER),
-    ];
-    let luma = luminance(powered);
-    let looked = [
-        AGX_LOOK_SATURATION
-            .mul_add(powered[0] - luma, luma)
-            .max(0.0),
-        AGX_LOOK_SATURATION
-            .mul_add(powered[1] - luma, luma)
-            .max(0.0),
-        AGX_LOOK_SATURATION
-            .mul_add(powered[2] - luma, luma)
-            .max(0.0),
-    ];
-
     // Rows of the inverse of AGX_INSET, matching the column-major WGSL product.
     [
         1.196_879_f32
             .mul_add(
-                looked[0],
-                (-0.098_020_88_f32).mul_add(looked[1], -0.099_029_74 * looked[2]),
+                curved[0],
+                (-0.098_020_88_f32).mul_add(curved[1], -0.099_029_74 * curved[2]),
             )
             .clamp(0.0, 1.0),
         (-0.052_896_85_f32)
             .mul_add(
-                looked[0],
-                1.151_903_1_f32.mul_add(looked[1], -0.098_961_18 * looked[2]),
+                curved[0],
+                1.151_903_1_f32.mul_add(curved[1], -0.098_961_18 * curved[2]),
             )
             .clamp(0.0, 1.0),
         (-0.052_971_635_f32)
             .mul_add(
-                looked[0],
-                (-0.098_043_45_f32).mul_add(looked[1], 1.151_073_7 * looked[2]),
+                curved[0],
+                (-0.098_043_45_f32).mul_add(curved[1], 1.151_073_7 * curved[2]),
             )
             .clamp(0.0, 1.0),
     ]

@@ -467,12 +467,13 @@ fn windy_water_keeps_its_phase_when_the_planet_moves_to_the_origin() {
         };
     }
     let chunk = S64Builder::new().build_for_chunk_material(&tank);
-    let mut surface = |y: i32| {
+    let mut surface = |y: i32, crosswind: f32, gravity: f32| {
         let altitude = y * 32;
         presenter.set_atmosphere(PlanetAtmosphereConfig {
             // 156 chunks put sea level eight metres above the chunk base.
             planet_center_m: [0, i64::from(altitude) - 4992, 0],
-            wind_velocity_m_s: [14.0, 0.0, 6.0],
+            wind_velocity_m_s: [14.0, 0.0, crosswind],
+            surface_gravity_m_s2: gravity,
             ..PlanetAtmosphereConfig::earth_like()
         });
         presenter.set_camera_origin(16, altitude + 14, -10);
@@ -483,16 +484,28 @@ fn windy_water_keeps_its_phase_when_the_planet_moves_to_the_origin() {
         presenter.reset_temporal_history();
         presenter.render_and_readback_hdr_buffer(d, q).2
     };
-    let displaced = surface(0);
-    let centred = surface(156);
-    let error: f32 = displaced
-        .iter()
-        .zip(&centred)
-        .map(|(a, b)| (a[0] - b[0]).abs() + (a[1] - b[1]).abs() + (a[2] - b[2]).abs())
-        .sum();
+    let gravity = PlanetAtmosphereConfig::earth_like().surface_gravity_m_s2;
+    let displaced = surface(0, 6.0, gravity);
+    let centred = surface(156, 6.0, gravity);
+    let mean_change = |pixels: &[[f32; 4]]| {
+        let error: f32 = pixels
+            .iter()
+            .zip(&centred)
+            .map(|(a, b)| (a[0] - b[0]).abs() + (a[1] - b[1]).abs() + (a[2] - b[2]).abs())
+            .sum();
+        error / (3 * centred.len()) as f32
+    };
     // Allow half-float quantisation and sub-millimetre differences in ray hits.
-    let mean = error / (3 * centred.len()) as f32;
+    let mean = mean_change(&displaced);
     assert!(mean < 0.002, "translated water RGB error {mean}");
+    // A one-centimetre-per-second breeze change must not move crests
+    // kilometres around the planet. Gravity changes their speed at fixed time.
+    let breeze = mean_change(&surface(156, 6.01, gravity));
+    let slower = mean_change(&surface(156, 6.0, gravity * 0.5));
+    assert!(
+        breeze < 0.002 && slower > breeze * 5.0,
+        "wind error {breeze}, gravity response {slower}"
+    );
 }
 
 #[test]

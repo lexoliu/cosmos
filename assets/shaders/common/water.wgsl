@@ -23,53 +23,58 @@ fn radial_up_at(world_pos: vec3<f32>) -> vec3<f32> {
     return delta / len;
 }
 
-// Direction and amplitude are shared by surface slopes and refracted ray density.
-struct WaveField {
-    dirs: array<vec3<f32>, 4>,
-    amplitude: f32,
+// Six wave bands on the six antipodal axes of an icosahedron. A change
+// in wind redistributes energy between travelling waves without rotating
+// the entire phase field around the centre of the planet.
+struct WaveBand {
+    axis: vec3<f32>,
+    k: f32, // angular wavenumber, rad/m
+    height: f32, // amplitude, m
 }
 
-fn local_waves(r_hat: vec3<f32>) -> WaveField {
-    let wind = atmo.wind_and_flags.xyz;
-    let speed = length(wind);
-    let tangent_wind = wind - r_hat * dot(wind, r_hat);
-    let amp_scale = clamp(0.10 + length(tangent_wind) * 0.075, 0.04, 1.35);
-    // A persistent swell remains when the wind dies down.
-    let swell = select(vec3<f32>(0.8, 0.0, 0.6), wind / max(speed, 1e-3), speed > 1e-3);
-    let crosswind = basis_around(swell);
-    let dirs = array<vec3<f32>, 4>(
-        swell,
-        normalize(swell * 0.82 + crosswind[0] * 0.57),
-        normalize(swell * 0.65 - crosswind[1] * 0.76),
-        normalize(swell * 0.30 + (crosswind[0] + crosswind[1]) * 0.67),
-    );
-    return WaveField(dirs, amp_scale);
-}
-
-// Wave number (rad/m), amplitude (m), angular frequency (rad/s), direction index.
-// The last two capillary bands fade as their wavelength falls below a pixel.
-const WAVES = array<vec4<f32>, 6>(
-    vec4<f32>(0.62, 0.065, 1.65, 0.0),
-    vec4<f32>(1.15, 0.042, 2.10, 1.0),
-    vec4<f32>(2.05, 0.024, 2.85, 2.0),
-    vec4<f32>(3.40, 0.013, 3.60, 3.0),
-    vec4<f32>(6.6, 0.0045, 4.4, 1.0),
-    vec4<f32>(11.2, 0.0028, 5.2, 3.0),
+const GOLDEN_RATIO = 1.61803398875;
+const WAVE_AXIS_SCALE = 0.52573111212; // 1 / sqrt(1 + phi²)
+const WAVES = array<WaveBand, 6>(
+    WaveBand(vec3<f32>(GOLDEN_RATIO, 0.0, 1.0), 0.62, 0.065),
+    WaveBand(vec3<f32>(-1.0, GOLDEN_RATIO, 0.0), 1.15, 0.042),
+    WaveBand(vec3<f32>(0.0, -1.0, GOLDEN_RATIO), 2.05, 0.024),
+    WaveBand(vec3<f32>(-GOLDEN_RATIO, 0.0, 1.0), 3.40, 0.013),
+    WaveBand(vec3<f32>(1.0, GOLDEN_RATIO, 0.0), 6.6, 0.0045),
+    WaveBand(vec3<f32>(0.0, 1.0, GOLDEN_RATIO), 11.2, 0.0028),
 );
 
-// Wave phases stay in planet space so crests cross the poles continuously.
+// For a stationary observer, phase evolves according to the deep-water
+// dispersion relation omega² = g k. The two components are height and
+// phase derivative. Both are needed to map slope and curvature consistently.
+fn wave_profile(wave: WaveBand, p: vec3<f32>, wind: vec3<f32>, axis: vec3<f32>) -> vec2<f32> {
+    let space = dot(p, axis) * wave.k;
+    let time = params.time_s * sqrt(atmo.spin_gravity.w * wave.k);
+    let velocity = dot(wind, axis);
+    // Preserve swell in calm weather. Wind-generated waves reach their
+    // full steepness along the wind at a fresh breeze (about 10 m/s).
+    let swell = 0.10;
+    let growth = min(abs(velocity) * 0.10, 1.25);
+    let phase = space - time;
+    let reverse = space + time;
+    return wave.height * (
+        vec2<f32>(sin(phase), cos(phase)) * (swell + select(0.0, growth, velocity >= 0.0))
+        + vec2<f32>(sin(reverse), cos(reverse)) * select(growth, 0.0, velocity >= 0.0)
+    );
+}
+
 fn radial_gerstner_normal(world_pos: vec3<f32>, r_hat: vec3<f32>) -> vec3<f32> {
     let p = (world_pos - camera_origin()) - atmo.planet_center_radius.xyz;
-    let field = local_waves(r_hat);
+    let wind = atmo.wind_and_flags.xyz;
+    let tangent_wind = wind - r_hat * dot(wind, r_hat);
     let fade = 1.0 - smoothstep(10.0, 38.0, length(world_pos - camera_origin()));
     var grad = vec3<f32>(0.0);
     for (var i = 0u; i < 6u; i += 1u) {
         let wave = WAVES[i];
-        let dir = field.dirs[u32(wave.w)];
-        let phase = dot(p, dir) * wave.x - params.time_s * wave.z;
-        grad += dir * (wave.x * wave.y * cos(phase) * select(1.0, fade, i >= 4u));
+        let axis = wave.axis * WAVE_AXIS_SCALE;
+        let slope = wave.k * wave_profile(wave, p, tangent_wind, axis).y;
+        grad += axis * (slope * select(1.0, fade, i >= 4u));
     }
-    return normalize(r_hat - field.amplitude * (grad - r_hat * dot(grad, r_hat)));
+    return normalize(r_hat - (grad - r_hat * dot(grad, r_hat)));
 }
 
 /// Exact unpolarized dielectric Fresnel reflectance for `n1 -> n2`.
@@ -136,15 +141,15 @@ fn caustic_gain(world_pos: vec3<f32>, up: vec3<f32>, sun: vec3<f32>, depth: f32)
     let travel = depth / max(-dot(down, up), 0.001);
     let p = (world_pos - camera_origin()) - atmo.planet_center_radius.xyz - travel * down;
     let frame = basis_around(up);
-    let field = local_waves(up);
+    let wind = atmo.wind_and_flags.xyz;
+    let tangent_wind = wind - up * dot(wind, up);
     var jac = vec3<f32>(1.0, 0.0, 1.0);
     for (var i = 0u; i < 6u; i += 1u) {
         let wave = WAVES[i];
-        let dir = field.dirs[u32(wave.w)];
+        let dir = wave.axis * WAVE_AXIS_SCALE;
         let tangent = vec2<f32>(dot(dir, frame[0]), dot(dir, frame[1]));
-        let phase = dot(p, dir) * wave.x - params.time_s * wave.z;
-        let curvature = -wave.x * wave.x * wave.y * sin(phase);
-        jac += (travel * (1.0 - eta) * field.amplitude * curvature)
+        let curvature = -wave.k * wave.k * wave_profile(wave, p, tangent_wind, dir).x;
+        jac += (travel * (1.0 - eta) * curvature)
             * tangent.xxy * tangent.xyy;
     }
     // Finite solar disc and scattering limit the peak at a fold.
@@ -199,6 +204,23 @@ fn bed_sun_visibility(pos: vec3<f32>, beam: vec3<f32>, sun: vec3<f32>) -> vec3<f
         * trace_shadow_transmittance(air, sun, MAX_WATER_TRACE_DIST);
 }
 
+// Keep collimated sunlight separate from the diffuse sky. A tree can
+// block the sun without closing the sky above the water. Probe overhead
+// through the actual scene so a covered pool still receives no daylight.
+struct WaterLightAccess {
+    sun: vec3<f32>,
+    sky: vec3<f32>,
+}
+
+fn water_light_access(pos: vec3<f32>, up: vec3<f32>, sun: vec3<f32>) -> WaterLightAccess {
+    let skylight = trace_shadow_transmittance_coarse(pos, up, MAX_WATER_TRACE_DIST);
+    var sunlight = vec3<f32>(0.0);
+    if (dot(up, sun) > 0.0 && any(params.solar > vec3<f32>(0.0))) {
+        sunlight = trace_shadow_transmittance(pos, sun, MAX_WATER_TRACE_DIST);
+    }
+    return WaterLightAccess(sunlight, skylight);
+}
+
 struct WaterSegment {
     transmission: vec3<f32>,
     scatter: vec3<f32>,
@@ -207,12 +229,12 @@ struct WaterSegment {
 // Integrate the single-scatter source along the view ray. A sample farther
 // below the surface receives proportionally less light along the sun path too.
 fn water_segment(d: f32, view: vec3<f32>, up: vec3<f32>, beam: WaterBeam,
-                 visibility: vec3<f32>) -> WaterSegment {
+                 visibility: WaterLightAccess) -> WaterSegment {
     let sigma = water_extinction();
     let path = 1.0 + max(-dot(view, up), 0.0) / max(dot(beam.direction, up), 1e-4);
     let integral = (1.0 - exp(-d * path * sigma)) / (sigma * path);
     let phase = henyey_greenstein(clamp(dot(view, beam.direction), -1.0, 1.0), 0.72);
     let sky = sky_at(up, up, false);
-    let source = (beam.irradiance * phase + sky) * visibility * WATER_SCATTERING;
+    let source = (beam.irradiance * phase * visibility.sun + sky * visibility.sky) * WATER_SCATTERING;
     return WaterSegment(exp(-d * sigma), source * integral);
 }

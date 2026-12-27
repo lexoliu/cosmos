@@ -42,7 +42,7 @@ behavior = "ambush_burrower"
 locomotion = { Burrowing = { max_hardness = 2.0 } }
 senses = { eye_height_m = 0.54, sight_range = 8.0, sight_fov = 80.0, hearing_range = 34.0, smell_range = 8.0, light_sensitivity = 0.9, temperature_preference = [300.0, 340.0] }
 stats = { max_health = 160.0, damage = 22.0, speed = 4.5, armor = 0.35 }
-spawn_conditions = { planet_types = ["desert"], light_range = [0.0, 0.4], altitude_range = [-80, 8], temperature_range = [295.0, 345.0], max_per_chunk = 2, group_size = [1, 2], spawn_interval_ticks = 1200 }
+spawn_conditions = { planet_types = ["starter", "desert"], light_range = [0.0, 0.4], altitude_range = [-80, 8], temperature_range = [295.0, 345.0], max_per_chunk = 2, group_size = [1, 2], spawn_interval_ticks = 1200 }
 sounds = { sound_idle = "worm_rumble", sound_alert = "worm_alert", sound_attack = "worm_bite", sound_hurt = "worm_hurt", sound_death = "worm_death", sound_footstep = "worm_burrow" }
 drops = [
   { material = 34, count = 2, chance = 0.7 },
@@ -59,7 +59,7 @@ behavior = "territorial_guardian"
 locomotion = { Walking = { jump_height = 1, can_swim = true } }
 senses = { eye_height_m = 1.2, sight_range = 30.0, sight_fov = 120.0, hearing_range = 24.0, smell_range = 18.0, light_sensitivity = 0.05, temperature_preference = [235.0, 280.0] }
 stats = { max_health = 180.0, damage = 24.0, speed = 4.2, armor = 0.3 }
-spawn_conditions = { planet_types = ["frozen"], light_range = [0.0, 1.0], altitude_range = [-12, 40], temperature_range = [220.0, 280.0], max_per_chunk = 1, group_size = [1, 1], spawn_interval_ticks = 1400 }
+spawn_conditions = { planet_types = ["starter", "frozen"], light_range = [0.0, 1.0], altitude_range = [-12, 40], temperature_range = [220.0, 280.0], max_per_chunk = 1, group_size = [1, 1], spawn_interval_ticks = 1400 }
 sounds = { sound_idle = "bear_idle", sound_alert = "bear_alert", sound_attack = "bear_roar", sound_hurt = "bear_hurt", sound_death = "bear_death", sound_footstep = "animal_run" }
 drops = [
   { material = 32, count = 1, chance = 0.85 },

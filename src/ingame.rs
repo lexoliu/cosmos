@@ -7504,50 +7504,100 @@ mod tests {
         }
     }
 
+    fn assert_spawn_site(session: &InGameSession, species: &str, pos: WorldPos) {
+        let planet = session.active_planet();
+        let habitat =
+            cosmos_planet::generator::surface_habitat(planet, session.world().biomes(), pos);
+        let def = session.find_creature_def(species);
+        let conditions = &def.spawn_conditions;
+        let [cold, hot] = conditions.temperature_range;
+        let [low, high] = conditions.altitude_range;
+        let [dark, bright] = conditions.light_range;
+        assert!(habitat.biome.creature_species.contains(&def.name));
+        assert!((cold..=hot).contains(&habitat.temperature_k));
+        assert!((low..=high).contains(&planet.altitude_m(pos)));
+        assert!((dark..=bright).contains(&session.estimate_light_level(pos)));
+        let support = planet.habitat_offset(pos, 0, -1, 0);
+        assert_ne!(session.world().voxels().get_voxel(support).material, 0);
+        assert!(session.creature_id_at(support).is_none());
+        let in_chunk = session
+            .creatures
+            .values()
+            .filter(|other| {
+                other.species_name == species
+                    && other.actor.pose.position.to_chunk_and_local().0
+                        == pos.to_chunk_and_local().0
+            })
+            .count();
+        assert!(in_chunk <= usize::from(conditions.max_per_chunk));
+    }
+
+    #[test]
+    fn starter_world_populates_local_desert_and_polar_habitats() {
+        use cosmos_planet::generator::surface_habitat;
+        let (planet, mut session) = survival_session();
+        let spawn = session.player_position();
+        // Dry lowland, tundra, polar desert and snowy forest on seed 1.
+        // The dry lowland faces +X. The other sites straddle both Z poles.
+        for (biome, species, [x, y, z]) in [
+            ("desert", "sand_worm", [4755, -355, -1503]),
+            ("tundra", "ice_bear", [-754, 700, 4890]),
+            ("ice_desert", "ice_bear", [-538, -1559, -4734]),
+            ("snow_forest", "ice_bear", [327, 1247, 4847]),
+        ] {
+            let def = session.find_creature_def(species);
+            let observer = WorldPos { x, y, z };
+            assert_eq!(
+                surface_habitat(&planet, session.world().biomes(), observer)
+                    .biome
+                    .name,
+                biome
+            );
+            let interval = u64::from(def.spawn_conditions.spawn_interval_ticks);
+            let [lo, hi] = def.spawn_conditions.group_size.map(usize::from);
+            session.set_world_tick(interval);
+            // The same species at the same time needs a suitable local biome.
+            assert_eq!(
+                session
+                    .habitat_terrain()
+                    .spawn_group(&def, spawn, interval, Vec::new(), hi),
+                [] as [cosmos_core::coord::WorldPos; 0]
+            );
+            let existing = session.creatures.keys().copied().collect::<Vec<_>>();
+            session.teleport_player_to(observer);
+            assert!(session.populate_habitat(false), "{biome} at {observer:?}");
+            let group = session
+                .creatures
+                .iter()
+                .filter(|(id, c)| !existing.contains(id) && c.species_name == species)
+                .map(|(_, c)| c.actor.pose.position)
+                .collect::<Vec<_>>();
+            assert!((lo..=hi).contains(&group.len()), "{species} in {biome}");
+            for pos in group {
+                assert_eq!(
+                    surface_habitat(&planet, session.world().biomes(), pos)
+                        .biome
+                        .name,
+                    biome
+                );
+                assert_spawn_site(&session, species, pos);
+            }
+        }
+    }
+
     #[test]
     fn session_bootstraps_surface_fauna_for_new_worlds() {
-        let registry = registry();
-        let active_planet = registry.get_by_name("start").expect("start planet").clone();
-        let mut world = world(&registry);
-        world.prewarm_spawn_area(&active_planet, SpawnArea::new(1, 1));
-        let session = InGameSession::new(
-            world,
-            active_planet,
-            GameMode::Survival,
-            items(),
-            materials(),
-            machines(),
-            recipes(),
-            achievements(),
-        );
+        let (_, session) = survival_session();
         assert!(
             session.creature_count() > 0,
             "new sessions must bootstrap at least one creature near the playable surface"
         );
         for creature in session.creatures.values() {
-            let pos = creature.actor.pose.position;
-            let site = cosmos_planet::generator::surface_habitat(
-                session.active_planet(),
-                session.world().biomes(),
-                pos,
+            assert_spawn_site(
+                &session,
+                &creature.species_name,
+                creature.actor.pose.position,
             );
-            assert!(site.biome.creature_species.contains(&creature.species_name));
-            let def = session.find_creature_def(&creature.species_name);
-            let [min, max] = def.spawn_conditions.temperature_range;
-            assert!((min..=max).contains(&site.temperature_k));
-            let support = session.active_planet.habitat_offset(pos, 0, -1, 0);
-            assert_ne!(session.world().voxels().get_voxel(support).material, 0);
-            assert!(session.creature_id_at(support).is_none());
-            let in_chunk = session
-                .creatures
-                .values()
-                .filter(|other| {
-                    other.species_name == creature.species_name
-                        && other.actor.pose.position.to_chunk_and_local().0
-                            == pos.to_chunk_and_local().0
-                })
-                .count();
-            assert!(in_chunk <= usize::from(def.spawn_conditions.max_per_chunk));
         }
     }
 

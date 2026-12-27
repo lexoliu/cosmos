@@ -955,6 +955,75 @@ fn shade_emission_illuminates_room_directly_and_indirectly_with_dynamic_removal(
 }
 
 #[test]
+fn emissive_shadows_integrate_the_length_of_each_colour_filter() {
+    let gpu = shared_test_gpu();
+    let mut palette = restir_palette();
+    let absorption = [0.9, 0.4, 0.08, 0.0];
+    let filter = u16::try_from(palette.len()).unwrap();
+    palette.push(MaterialGpu {
+        albedo_roughness: [0.5, 0.75, 0.9, 0.04],
+        metallic_emission_opacity_ior: [0.0, 0.0, 0.12, 1.52],
+        absorption_subsurface: absorption,
+        subsurface_color_pad: [0.0, 0.0, 0.0, 10.0],
+    });
+
+    // Keep the emitter and filter behind the camera. The same white patch
+    // remains visible even when the partition becomes completely opaque.
+    let mut room = build_sealed_room(4, 4, 4, 4, 4, 4);
+    room[LocalPos::new(16, 12, 21).to_index()] = 6;
+    let mut builder = S64Builder::new();
+    let mut presenter = setup_presenter(
+        &gpu,
+        &palette,
+        &builder.build_for_chunk_material(&room),
+        wgpu::TextureFormat::Rgba16Float,
+        32,
+        32,
+    );
+    presenter.set_camera_origin(16, 12, 16);
+    presenter.set_camera_offset(0.5, 0.5, 0.5);
+    presenter.set_camera_angles(0.0, 0.0);
+    presenter.set_sun_direction(0.0, -1.0, 0.0);
+
+    let [clear, thin, thick, dark] =
+        [(0, 0), (filter, 0), (filter, filter), (filter, 1)].map(|(first, second)| {
+            fill_box(&mut room, 9..=23, 7..=19, 18..=18, first);
+            fill_box(&mut room, 9..=23, 7..=19, 19..=19, second);
+            presenter
+                .upsert_chunk_s64(
+                    ChunkCoord { x: 0, y: 0, z: 0 },
+                    &builder.build_for_chunk_material(&room),
+                )
+                .unwrap();
+            presenter.flush_scene_arena(&gpu.device, &gpu.queue);
+            // Compare the same light and pixel samples with no reused reservoirs.
+            presenter.reset_temporal_history();
+            presenter.set_frame_index(0);
+            let (width, _, di) = presenter.render_and_readback_di(&gpu.device, &gpu.queue);
+            patch_mean(&di, width, 14, 18, 14, 18)
+        });
+    for channel in 0..3 {
+        assert!(
+            clear[channel] > 0.01,
+            "lamp must illuminate the wall: {clear:?}"
+        );
+        assert!(
+            dark[channel] < 1e-5,
+            "opaque partition leaked light: {dark:?}"
+        );
+        for (sample, metres) in [(thin, 1.0), (thick, 2.0)] {
+            let ratio = sample[channel] / clear[channel];
+            let expected = (-absorption[channel] * metres).exp();
+            // The finite emitter and patch subtend a small cone about normal incidence.
+            assert!(
+                (ratio - expected).abs() < 0.015,
+                "channel {channel} at {metres} m: {ratio} vs {expected}"
+            );
+        }
+    }
+}
+
+#[test]
 fn shade_basic_cook_torrance_and_corner_ao_match_reference() {
     let gpu = shared_test_gpu();
     let palette = restir_palette();

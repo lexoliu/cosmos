@@ -1,9 +1,3 @@
-// Offset by half a millimetre near the origin, or the next representable
-// coordinate at large radii. A centimetre bias would cross a thin film.
-fn offset_interface(p: vec3<f32>, side: vec3<f32>) -> vec3<f32> {
-    return p + side * max(vec3<f32>(0.0005), abs(p) * 6e-8);
-}
-
 const IOR_AIR: f32 = 1.0;
 const IOR_WATER: f32 = 1.333;
 /// Physical refractive indices of liquid water across R (656 nm), G (532 nm),

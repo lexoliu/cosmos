@@ -173,10 +173,9 @@ The shade pass uses **ReSTIR DI** for direct lighting in scenes with many emissi
 - Each pixel maintains a reservoir over candidate light samples (sun + N point lights).
 - Initial candidates are drawn proportional to light power.
 - Temporal reuse pulls reservoirs from the previous frame via motion vectors.
-- Spatial reuse resamples from neighbours (3-5 candidates) before the visibility test.
-- A single shadow ray per pixel evaluates the chosen sample (rather than one shadow ray per light, which would not scale).
+- Reject fully occluded winners before reuse. Spatial reuse samples 3–5 neighbours and checks the final connection against the current scene.
 
-This handles the case that motivates ReSTIR — a scene with thousands of small lights — without ever emitting more than one shadow ray per pixel per light category.
+Sample the exposed square of the emitter and integrate RGB extinction along the segment to the receiver. Water contributes only its occupied length. Glass, ice and foliage filter the light by wavelength. Apply transmission once to the selected direct or secondary light sample, including shadows from moving bodies.
 
 ### Shadows — `shadow.wgsl`
 

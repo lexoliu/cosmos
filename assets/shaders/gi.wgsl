@@ -290,7 +290,8 @@ fn eval_bounce_radiance(
             if (light.pos_power.w < vis_thresh * (dot(d_light, d_light) + 1.0)) {
                 continue;
             }
-            let irr = restir_eval_emissive_irradiance(x_s, n_s, light);
+            let geom = restir_emissive_geometry(x_s, n_s, light);
+            let irr = restir_eval_emissive_irradiance(geom, n_s, light);
             let p_hat = restir_luminance(irr);
             let w = p_hat / source_pdf;
             w_sum += w;
@@ -307,11 +308,12 @@ fn eval_bounce_radiance(
             let est_contrib = w_sum * inv_cand;
             if (est_contrib >= vis_thresh) {
                 let light = light_table.lights[chosen_idx];
-                if (restir_trace_light_visibility_static(x_s, n_s, light, rnd.zw)) {
-                    let weight = est_contrib / chosen_pdf;
-                    let irr = restir_eval_emissive_irradiance(x_s, n_s, light);
-                    rad += (hit_diffuse / RESTIR_PI) * irr * weight;
-                }
+                let geom = restir_emissive_geometry(x_s, n_s, light);
+                let tr = restir_emissive_transmittance(
+                    x_s, n_s, geom, light.radiance_half_extent.w, rnd.zw, true,
+                );
+                let irr = restir_eval_emissive_irradiance(geom, n_s, light);
+                rad += (hit_diffuse / RESTIR_PI) * irr * tr * (est_contrib / chosen_pdf);
             }
         }
     }

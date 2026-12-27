@@ -155,8 +155,7 @@ fn eval_target_pdf(s: SurfaceSample, light_index: u32) -> f32 {
     }
     let light = light_table.lights[light_index];
     let rad = restir_eval_emissive_radiance(
-        s.surf_pos,
-        s.geom_n,
+        restir_emissive_geometry(s.surf_pos, s.geom_n, light),
         s.shade_n,
         s.v,
         s.diffuse_albedo,
@@ -237,7 +236,11 @@ fn run_initial_temporal(gid: vec2<u32>, coord: vec2<i32>) -> bool {
             //    temporal/spatial reuse (dynamic body occlusion is verified in
             //    `main_spatial`'s final visibility ray).
             let light = light_table.lights[chosen_idx];
-            if (!restir_trace_light_visibility_static(s.surf_pos, s.geom_n, light, rnd0.zw)) {
+            let geom = restir_emissive_geometry(s.surf_pos, s.geom_n, light);
+            let tr = restir_emissive_transmittance(
+                s.surf_pos, s.geom_n, geom, light.radiance_half_extent.w, rnd0.zw, false,
+            );
+            if (all(tr == vec3<f32>(0.0))) {
                 curr.weight = 0.0;
             }
         }
@@ -527,11 +530,13 @@ fn run_spatial_and_resolve(gid: vec2<u32>, coord: vec2<i32>) {
         && final_r.weight > 0.0)
     {
         let light = light_table.lights[final_r.light_index];
-        let visible = restir_trace_light_visibility(s.surf_pos, s.geom_n, light, rnd_vis.xy);
-        if (visible) {
+        let geom = restir_emissive_geometry(s.surf_pos, s.geom_n, light);
+        let tr = restir_emissive_transmittance(
+            s.surf_pos, s.geom_n, geom, light.radiance_half_extent.w, rnd_vis.xy, true,
+        );
+        if (any(tr > vec3<f32>(0.0))) {
             let contrib = restir_eval_emissive_radiance(
-                s.surf_pos,
-                s.geom_n,
+                geom,
                 s.shade_n,
                 s.v,
                 s.diffuse_albedo,
@@ -539,7 +544,7 @@ fn run_spatial_and_resolve(gid: vec2<u32>, coord: vec2<i32>) {
                 s.f0,
                 light,
             );
-            emissive_direct = contrib * final_r.weight;
+            emissive_direct = tr * contrib * final_r.weight;
         } else {
             final_r.weight = 0.0;
         }

@@ -1837,6 +1837,12 @@ fn trace_shadow_transmittance_volumetric(
     return trace_static_optics(origin, dir, max_distance, 16u, 6.0, -log(0.02));
 }
 
+// Offset by half a millimetre near the origin, or the next representable
+// coordinate at large radii. A centimetre bias would cross a thin film.
+fn offset_interface(p: vec3<f32>, side: vec3<f32>) -> vec3<f32> {
+    return p + side * max(vec3<f32>(0.0005), abs(p) * 6e-8);
+}
+
 fn trace_static_optics(
     origin: vec3<f32>, dir: vec3<f32>, max_distance: f32,
     max_steps: u32, detail_range: f32, opaque_depth: f32,

@@ -1220,25 +1220,14 @@ fn prompt_text(
     prompts
         .iter()
         .find(|prompt| prompt.trigger == trigger)
-        .map(|prompt| {
-            format!(
-                "{} {}",
-                prompt_trigger_label(prompt.trigger, localizer),
-                prompt_kind_label(prompt.kind, localizer)
-            )
-        })
-}
-
-fn prompt_trigger_label(trigger: TargetActionTrigger, localizer: &Localizer) -> &str {
-    match trigger {
-        TargetActionTrigger::LeftMouse => localizer.get("hud.mouse_left"),
-        TargetActionTrigger::RightMouse => localizer.get("hud.mouse_right"),
-    }
+        .map(|prompt| prompt_kind_label(prompt.kind, localizer).to_owned())
 }
 
 fn prompt_kind_label(kind: TargetActionPromptKind, localizer: &Localizer) -> &str {
     match kind {
         TargetActionPromptKind::Break => localizer.get("hud.action_break"),
+        TargetActionPromptKind::HoldToMine => localizer.get("hud.action_hold_to_mine"),
+        TargetActionPromptKind::StrongerTool => localizer.get("hud.action_stronger_tool"),
         TargetActionPromptKind::Harvest => localizer.get("hud.action_harvest"),
         TargetActionPromptKind::Place => localizer.get("hud.action_place"),
         TargetActionPromptKind::Open => localizer.get("hud.action_open"),

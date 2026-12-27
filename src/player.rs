@@ -18,6 +18,8 @@
 //! the renderer already works in camera-relative space for the same reason.
 
 use cosmos_core::coord::WorldPos;
+use cosmos_core::material::MaterialRegistry;
+use cosmos_engine::player_sim::body::Immersion;
 use cosmos_physics::GRAVITATIONAL_CONSTANT;
 use cosmos_planet::PlanetDef;
 use cosmos_voxel::VoxelWorld;
@@ -27,7 +29,11 @@ use glam::{DVec3, Quat, Vec3};
 const HALF_WIDTH: f32 = 0.3;
 const HEIGHT: f32 = 1.8;
 /// Eye offset above the feet along local radial up.
-const EYE_HEIGHT: f32 = 1.62;
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "client positions use f32 sub-voxel offsets"
+)]
+pub(crate) const EYE_HEIGHT: f32 = cosmos_engine::player_sim::body::PLAYER_EYE_HEIGHT_M as f32;
 
 /// Standard planetary surface gravity (`m/s²`), matching Terra (`G * M / R² = 9.81 m/s²`).
 const GRAVITY: f32 = -9.81;
@@ -354,6 +360,7 @@ pub struct PlayerBody {
     /// Current local radial-outward unit vector (`+Y` in flat-world / north pole).
     local_up: Vec3,
     jump_held: bool,
+    swimming: bool,
     on_ground: bool,
     /// Whether Creative-mode free flight is currently engaged.
     flying: bool,
@@ -373,6 +380,7 @@ impl PlayerBody {
             velocity: Vec3::ZERO,
             local_up: Vec3::Y,
             jump_held: false,
+            swimming: false,
             on_ground: false,
             flying: false,
             eva_mode: false,
@@ -475,6 +483,12 @@ impl PlayerBody {
         (self.voxel, self.offset + self.local_up * EYE_HEIGHT)
     }
 
+    /// Whether the latest motion step was governed by buoyancy and drag.
+    #[must_use]
+    pub(crate) const fn is_swimming(self) -> bool {
+        self.swimming
+    }
+
     /// Whether Creative free flight is currently active.
     #[must_use]
     pub const fn is_flying(self) -> bool {
@@ -528,8 +542,21 @@ impl PlayerBody {
     ///
     /// If `dt` is negative or not finite. A bad timestep would move the body
     /// an arbitrary distance, which is worth stopping at rather than absorbing.
-    pub fn step(&mut self, world: &VoxelWorld, intent: MoveIntent, dt: f32) {
-        self.step_with_gravity_and_pitch(world, intent, 0.0, &GravityContext::flat_world(), dt);
+    pub fn step(
+        &mut self,
+        world: &VoxelWorld,
+        materials: &MaterialRegistry,
+        intent: MoveIntent,
+        dt: f32,
+    ) {
+        self.step_with_gravity_and_pitch(
+            world,
+            materials,
+            intent,
+            0.0,
+            &GravityContext::flat_world(),
+            dt,
+        );
     }
 
     /// Advance by `dt` seconds under an explicit [`GravityContext`] (radial planetary
@@ -541,11 +568,12 @@ impl PlayerBody {
     pub fn step_with_gravity(
         &mut self,
         world: &VoxelWorld,
+        materials: &MaterialRegistry,
         intent: MoveIntent,
         gravity: &GravityContext,
         dt: f32,
     ) {
-        self.step_with_gravity_and_pitch(world, intent, 0.0, gravity, dt);
+        self.step_with_gravity_and_pitch(world, materials, intent, 0.0, gravity, dt);
     }
 
     /// Advance by `dt` seconds under `gravity` with full 3D camera `pitch` (radians)
@@ -557,6 +585,7 @@ impl PlayerBody {
     pub fn step_with_gravity_and_pitch(
         &mut self,
         world: &VoxelWorld,
+        materials: &MaterialRegistry,
         intent: MoveIntent,
         pitch: f32,
         gravity: &GravityContext,
@@ -574,13 +603,14 @@ impl PlayerBody {
         #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
         let step_count = steps as u32;
         for _ in 0..step_count {
-            self.integrate(world, intent, pitch, gravity, sub_dt);
+            self.integrate(world, materials, intent, pitch, gravity, sub_dt);
         }
     }
 
     fn integrate(
         &mut self,
         world: &VoxelWorld,
+        materials: &MaterialRegistry,
         intent: MoveIntent,
         pitch: f32,
         gravity: &GravityContext,
@@ -592,6 +622,7 @@ impl PlayerBody {
         let up = gravity.local_up(world_pos);
         self.local_up = up;
         self.in_microgravity = gravity.is_microgravity(world_pos);
+        self.swimming = false;
 
         self.resolve_penetration(world, up);
 
@@ -635,6 +666,26 @@ impl PlayerBody {
             return;
         }
 
+        let immersion = Immersion::sample(world, materials, self.voxel, self.offset, up.as_dvec3());
+        let gravity_mps2 = gravity.gravity_magnitude_at(world_pos);
+        if immersion.swimming() {
+            self.swimming = true;
+            self.on_ground = false;
+            let tangent = intent.desired_tangent_velocity(1.0, up);
+            let vertical = f64::from(intent.jump) - f64::from(intent.crouch);
+            self.velocity = immersion
+                .swim_velocity(
+                    self.velocity.as_dvec3(),
+                    tangent.as_dvec3(),
+                    vertical,
+                    gravity_mps2,
+                    f64::from(dt),
+                )
+                .as_vec3();
+            self.move_along_frame(world, axis_x, axis_y, axis_z, dt, false);
+            return;
+        }
+
         let ground_speed = if intent.sprint {
             SPRINT_SPEED
         } else {
@@ -658,7 +709,7 @@ impl PlayerBody {
         }
 
         #[allow(clippy::cast_possible_truncation)]
-        let g_mag = gravity.gravity_magnitude_at(world_pos) as f32;
+        let g_mag = gravity_mps2 as f32;
         v_up = (-g_mag).mul_add(dt, v_up).max(-MAX_FALL_SPEED);
         self.velocity = next_tangent + up * v_up;
 
@@ -982,9 +1033,107 @@ mod tests {
         }
     }
 
+    #[test]
+    fn held_strokes_surface_and_dive_along_each_radial_axis() {
+        use cosmos_core::direction::Direction;
+        use glam::Vec3;
+
+        let materials = cosmos_compiled_assets::materials();
+        let water = materials.id_of("water").unwrap();
+        let air = materials.id_of("air").unwrap();
+        for axis in Direction::all() {
+            let (x, y, z) = axis.offset();
+            let up = glam::IVec3::new(x, y, z).as_vec3();
+            let gravity = super::GravityContext::uniform(-9.81 * up);
+            let mut world = VoxelWorld::new();
+            for layer in -2..8 {
+                let cell = up.as_ivec3() * layer;
+                let pos = WorldPos {
+                    x: i64::from(cell.x),
+                    y: i64::from(cell.y),
+                    z: i64::from(cell.z),
+                };
+                let fluid = if layer < 4 { water } else { air };
+                world.set_voxel(pos, Voxel::new(0, fluid, 255, 293.0, 101_325.0));
+            }
+            let mut body = PlayerBody::spawn_at(ORIGIN);
+            body.offset = Vec3::splat(0.5);
+            let phase = |body: &PlayerBody| {
+                super::Immersion::sample(&world, &materials, body.voxel, body.offset, up.as_dvec3())
+            };
+            assert!(phase(&body).eye_underwater());
+            for _ in 0..180 {
+                body.step_with_gravity(
+                    &world,
+                    &materials,
+                    MoveIntent {
+                        jump: true,
+                        ..idle(0.0)
+                    },
+                    &gravity,
+                    1.0 / 60.0,
+                );
+            }
+            assert!(
+                !phase(&body).eye_underwater(),
+                "still underwater on {axis:?}"
+            );
+            assert!(phase(&body).swimming(), "flew away from water on {axis:?}");
+            for _ in 0..90 {
+                body.step_with_gravity(
+                    &world,
+                    &materials,
+                    MoveIntent {
+                        crouch: true,
+                        ..idle(0.0)
+                    },
+                    &gravity,
+                    1.0 / 60.0,
+                );
+            }
+            assert!(phase(&body).eye_underwater(), "did not dive on {axis:?}");
+        }
+    }
+
+    #[test]
+    fn air_density_and_shallow_water_do_not_trigger_swimming() {
+        let materials = cosmos_compiled_assets::materials();
+        let water = materials.id_of("water").unwrap();
+        let air = materials.id_of("air").unwrap();
+        let mut world = world_with_floor();
+        let mut body = PlayerBody::spawn_at(ORIGIN);
+        let head = WorldPos { y: 1, ..ORIGIN };
+        world.set_voxel(head, Voxel::new(0, air, 255, 293.0, 101_325.0));
+        for (fluid, level) in [(air, 255), (water, 32)] {
+            world.set_voxel(ORIGIN, Voxel::new(0, fluid, level, 293.0, 101_325.0));
+            body.step(&world, &materials, idle(0.0), 1.0 / 60.0);
+            assert!(body.is_on_ground());
+            let sample = super::Immersion::sample(
+                &world,
+                &materials,
+                body.voxel,
+                body.offset,
+                glam::DVec3::Y,
+            );
+            assert!(!sample.swimming() && !sample.eye_underwater());
+        }
+        for (level, submerged) in [(157, false), (159, true)] {
+            world.set_voxel(head, Voxel::new(0, water, level, 293.0, 101_325.0));
+            let sample = super::Immersion::sample(
+                &world,
+                &materials,
+                body.voxel,
+                body.offset,
+                glam::DVec3::Y,
+            );
+            assert_eq!(sample.eye_underwater(), submerged);
+        }
+    }
+
     /// A spawn point inside terrain must not trap the player.
     #[test]
     fn spawning_inside_terrain_lifts_the_body_clear() {
+        let materials = cosmos_compiled_assets::materials();
         let mut world = world_with_floor();
         // Fill the spawn column solid from y = 0 to y = 5.
         for y in 0..6 {
@@ -1003,6 +1152,7 @@ mod tests {
         for _ in 0..60 {
             moved.step(
                 &world,
+                &materials,
                 MoveIntent {
                     forward: 1.0,
                     ..MoveIntent::default()
@@ -1018,10 +1168,11 @@ mod tests {
     /// this it is stuck for good.
     #[test]
     fn a_body_buried_by_terrain_climbs_out_and_can_move_again() {
+        let materials = cosmos_compiled_assets::materials();
         let mut world = world_with_floor();
         let mut body = PlayerBody::spawn_at(ORIGIN);
         for _ in 0..30 {
-            body.step(&world, idle(0.0), 1.0 / 60.0);
+            body.step(&world, &materials, idle(0.0), 1.0 / 60.0);
         }
         assert!(body.on_ground);
 
@@ -1035,6 +1186,7 @@ mod tests {
         for _ in 0..120 {
             body.step(
                 &world,
+                &materials,
                 MoveIntent {
                     forward: 1.0,
                     ..MoveIntent::default()
@@ -1055,10 +1207,11 @@ mod tests {
 
     #[test]
     fn a_body_falls_until_it_lands_on_the_floor() {
+        let materials = cosmos_compiled_assets::materials();
         let world = world_with_floor();
         let mut body = PlayerBody::spawn_at(WorldPos { x: 0, y: 4, z: 0 });
         for _ in 0..240 {
-            body.step(&world, idle(0.0), 1.0 / 60.0);
+            body.step(&world, &materials, idle(0.0), 1.0 / 60.0);
         }
         assert!(body.on_ground, "body never landed");
         let (voxel, offset) = body.eye();
@@ -1071,10 +1224,11 @@ mod tests {
 
     #[test]
     fn a_resting_body_does_not_sink_through_the_floor() {
+        let materials = cosmos_compiled_assets::materials();
         let world = world_with_floor();
         let mut body = PlayerBody::spawn_at(ORIGIN);
         for _ in 0..600 {
-            body.step(&world, idle(0.0), 1.0 / 60.0);
+            body.step(&world, &materials, idle(0.0), 1.0 / 60.0);
         }
         assert_eq!(body.voxel().y, 0);
     }
@@ -1083,12 +1237,14 @@ mod tests {
     /// camera facing 45 degrees moved along one axis only.
     #[test]
     fn walking_forward_follows_the_camera_rather_than_an_axis() {
+        let materials = cosmos_compiled_assets::materials();
         let world = world_with_floor();
         let mut body = PlayerBody::spawn_at(ORIGIN);
         let yaw = std::f32::consts::FRAC_PI_4;
         for _ in 0..60 {
             body.step(
                 &world,
+                &materials,
                 MoveIntent {
                     forward: 1.0,
                     yaw,
@@ -1106,6 +1262,7 @@ mod tests {
 
     #[test]
     fn a_wall_blocks_movement_without_stopping_the_other_axis() {
+        let materials = cosmos_compiled_assets::materials();
         let mut world = world_with_floor();
         // Wall along x = 2, spanning the body's full height.
         for y in 0..=super::floor_to_voxel_index(HEIGHT.ceil()) {
@@ -1119,6 +1276,7 @@ mod tests {
         for _ in 0..180 {
             body.step(
                 &world,
+                &materials,
                 MoveIntent {
                     forward: 1.0,
                     right: 1.0,
@@ -1138,6 +1296,7 @@ mod tests {
 
     #[test]
     fn held_jump_lands_once_and_rearms_on_release() {
+        let materials = cosmos_compiled_assets::materials();
         let world = world_with_floor();
         for hz in [30.0, 60.0, 144.0] {
             let mut body = PlayerBody::spawn_at(ORIGIN);
@@ -1146,34 +1305,36 @@ mod tests {
                 jump: true,
                 ..idle(0.0)
             };
-            body.step(&world, idle(0.0), dt);
-            body.step(&world, held, dt);
+            body.step(&world, &materials, idle(0.0), dt);
+            body.step(&world, &materials, held, dt);
             assert!(!body.on_ground);
             let mut landed = false;
             for _ in 0..480 {
-                body.step(&world, held, dt);
+                body.step(&world, &materials, held, dt);
                 if landed {
                     assert!(body.on_ground);
                 }
                 landed |= body.on_ground;
             }
             assert!(landed);
-            body.step(&world, idle(0.0), dt);
-            body.step(&world, held, dt);
+            body.step(&world, &materials, idle(0.0), dt);
+            body.step(&world, &materials, held, dt);
             assert!(!body.on_ground);
         }
     }
 
     #[test]
     fn jumping_leaves_the_ground_and_returns_to_it() {
+        let materials = cosmos_compiled_assets::materials();
         let world = world_with_floor();
         let mut body = PlayerBody::spawn_at(ORIGIN);
         for _ in 0..30 {
-            body.step(&world, idle(0.0), 1.0 / 60.0);
+            body.step(&world, &materials, idle(0.0), 1.0 / 60.0);
         }
         assert!(body.on_ground);
         body.step(
             &world,
+            &materials,
             MoveIntent {
                 jump: true,
                 ..MoveIntent::default()
@@ -1183,7 +1344,7 @@ mod tests {
         assert!(!body.on_ground, "jump did not leave the ground");
         let mut peak = body.eye().0.y;
         for _ in 0..120 {
-            body.step(&world, idle(0.0), 1.0 / 60.0);
+            body.step(&world, &materials, idle(0.0), 1.0 / 60.0);
             peak = peak.max(body.voxel().y);
         }
         assert!(peak >= 1, "jump did not clear a voxel, peak = {peak}");
@@ -1194,10 +1355,11 @@ mod tests {
     /// A long frame must not let the body pass through the floor.
     #[test]
     fn a_long_frame_is_substepped_rather_than_tunnelling() {
+        let materials = cosmos_compiled_assets::materials();
         let world = world_with_floor();
         let mut body = PlayerBody::spawn_at(WorldPos { x: 0, y: 20, z: 0 });
         // One enormous step: without substepping this falls far past the floor.
-        body.step(&world, idle(0.0), 1.0);
+        body.step(&world, &materials, idle(0.0), 1.0);
         assert!(
             body.voxel().y >= 0,
             "body tunnelled to y = {}",
@@ -1207,6 +1369,7 @@ mod tests {
 
     #[test]
     fn creative_flight_hovers_without_gravity_and_ascends_with_jump() {
+        let materials = cosmos_compiled_assets::materials();
         let world = world_with_floor();
         let mut body = PlayerBody::spawn_at(WorldPos { x: 0, y: 8, z: 0 });
         assert!(body.toggle_flying());
@@ -1214,7 +1377,7 @@ mod tests {
 
         // Hovering in mid-air must not drop under gravity.
         for _ in 0..60 {
-            body.step(&world, idle(0.0), 1.0 / 60.0);
+            body.step(&world, &materials, idle(0.0), 1.0 / 60.0);
         }
         assert!(body.is_flying());
         assert_eq!(body.voxel().y, 8, "hovering body drifted vertically");
@@ -1223,6 +1386,7 @@ mod tests {
         for _ in 0..30 {
             body.step(
                 &world,
+                &materials,
                 MoveIntent {
                     jump: true,
                     ..MoveIntent::default()
@@ -1239,12 +1403,14 @@ mod tests {
 
     #[test]
     fn descending_into_floor_while_flying_lands_and_exits_flight() {
+        let materials = cosmos_compiled_assets::materials();
         let world = world_with_floor();
         let mut body = PlayerBody::spawn_at(WorldPos { x: 0, y: 3, z: 0 });
         body.set_flying(true);
         for _ in 0..90 {
             body.step(
                 &world,
+                &materials,
                 MoveIntent {
                     crouch: true,
                     ..MoveIntent::default()
@@ -1288,6 +1454,7 @@ mod tests {
         use super::GravityContext;
         use glam::{DVec3, Vec3};
 
+        let materials = cosmos_compiled_assets::materials();
         // Build a vertical wall of ground at x = 4999 on the +X equator of Terra (center at 0,0,0).
         let mut world = VoxelWorld::new();
         for y in -12..=12 {
@@ -1308,7 +1475,7 @@ mod tests {
 
         // Fall radially inward (-X) onto the x = 4999 equator surface.
         for _ in 0..180 {
-            body.step_with_gravity(&world, idle(0.0), &terra, 1.0 / 60.0);
+            body.step_with_gravity(&world, &materials, idle(0.0), &terra, 1.0 / 60.0);
         }
         assert!(body.is_on_ground(), "body never landed on +X equator");
         assert_eq!(
@@ -1325,6 +1492,7 @@ mod tests {
         // Jump radially outward (+X) and land back on the equator.
         body.step_with_gravity(
             &world,
+            &materials,
             MoveIntent {
                 jump: true,
                 ..MoveIntent::default()
@@ -1335,7 +1503,7 @@ mod tests {
         assert!(!body.is_on_ground(), "radial jump did not leave equator");
         let mut peak_x = body.voxel().x;
         for _ in 0..120 {
-            body.step_with_gravity(&world, idle(0.0), &terra, 1.0 / 60.0);
+            body.step_with_gravity(&world, &materials, idle(0.0), &terra, 1.0 / 60.0);
             peak_x = peak_x.max(body.voxel().x);
         }
         assert!(
@@ -1350,6 +1518,7 @@ mod tests {
         for _ in 0..60 {
             body.step_with_gravity(
                 &world,
+                &materials,
                 MoveIntent {
                     forward: 1.0,
                     ..MoveIntent::default()
@@ -1370,6 +1539,7 @@ mod tests {
         use super::GravityContext;
         use glam::DVec3;
 
+        let materials = cosmos_compiled_assets::materials();
         let world = VoxelWorld::new();
         let terra = GravityContext::spherical(DVec3::ZERO, 3.6745e18, 5000.0, 8000.0);
         // 9000 m AGL (r = 14000 m > 5000 + 8000 = 13000 m): above Terra's atmosphere.
@@ -1384,6 +1554,7 @@ mod tests {
         for _ in 0..60 {
             body.step_with_gravity(
                 &world,
+                &materials,
                 MoveIntent {
                     forward: 1.0,
                     right: 1.0,
@@ -1411,7 +1582,7 @@ mod tests {
 
         // Coast with no input: gentle inertial damping must bring velocity smoothly down.
         for _ in 0..240 {
-            body.step_with_gravity(&world, idle(0.0), &terra, 1.0 / 60.0);
+            body.step_with_gravity(&world, &materials, idle(0.0), &terra, 1.0 / 60.0);
         }
         let speed_after_coast = body.velocity().length();
         assert!(
@@ -1424,6 +1595,7 @@ mod tests {
         for _ in 0..60 {
             body.step_with_gravity(
                 &world,
+                &materials,
                 MoveIntent {
                     crouch: true,
                     ..MoveIntent::default()
@@ -1440,6 +1612,7 @@ mod tests {
 
     #[test]
     fn digging_floor_underfoot_falls_smoothly_without_single_frame_teleport() {
+        let materials = cosmos_compiled_assets::materials();
         let mut world = world_with_floor();
         // Secondary catch floor 1 m below (at y = -2).
         for z in -4..=4 {
@@ -1449,7 +1622,7 @@ mod tests {
         }
         let mut body = PlayerBody::spawn_at(ORIGIN);
         for _ in 0..30 {
-            body.step(&world, idle(0.0), 1.0 / 60.0);
+            body.step(&world, &materials, idle(0.0), 1.0 / 60.0);
         }
         assert!(body.is_on_ground());
         assert_eq!(body.voxel().y, 0);
@@ -1460,7 +1633,7 @@ mod tests {
         // Even if the first frame stalls to 0.25 s (e.g. chunk rebuild), clamping +
         // 120 Hz substepping must NEVER teleport >= 0.5 m in one frame.
         let y_start = body.world_position_dvec3().y;
-        body.step(&world, idle(0.0), 0.25);
+        body.step(&world, &materials, idle(0.0), 0.25);
         let first_frame_drop = y_start - body.world_position_dvec3().y;
         assert!(
             first_frame_drop > 0.0 && first_frame_drop < 0.05,
@@ -1474,7 +1647,7 @@ mod tests {
         // Now verify full 1.0 m drop timing from rest at 60 Hz (~0.45 s under 9.81 m/s²).
         let mut smooth_body = PlayerBody::spawn_at(ORIGIN);
         for _ in 0..10 {
-            smooth_body.step(&world, idle(0.0), 1.0 / 60.0);
+            smooth_body.step(&world, &materials, idle(0.0), 1.0 / 60.0);
         }
         // Reset cleanly onto y = 0 with floor removed.
         let mut drop_body = PlayerBody::spawn_at(ORIGIN);
@@ -1482,7 +1655,7 @@ mod tests {
         let mut prev_y = drop_body.world_position_dvec3().y;
         let mut intermediate_samples = 0u32;
         while !drop_body.is_on_ground() && elapsed < 2.0 {
-            drop_body.step(&world, idle(0.0), 1.0 / 60.0);
+            drop_body.step(&world, &materials, idle(0.0), 1.0 / 60.0);
             elapsed += 1.0 / 60.0;
             let y = drop_body.world_position_dvec3().y;
             assert!(

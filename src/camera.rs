@@ -33,7 +33,7 @@ impl CameraState {
     const MAX_PITCH: f32 = 1.45;
 
     /// Standing eye height above the feet, matching `PlayerBody`.
-    const DEFAULT_EYE_OFFSET: [f32; 3] = [0.5, 1.62, 0.5];
+    const DEFAULT_EYE_OFFSET: [f32; 3] = [0.5, crate::player::EYE_HEIGHT, 0.5];
 
     /// Construct a camera placed at `position` with default standing eye height and look angles.
     #[must_use]

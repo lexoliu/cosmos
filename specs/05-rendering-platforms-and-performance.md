@@ -84,7 +84,7 @@ The S64 tree is inherently a multi-level LOD structure. The rendering system exp
 | 0-8 chunks (≤ 256 m) | ~2 200 | L2 (full leaf) | ~8–16 KB (avg sparse/surface) | ~30 MB (140 MB CPU flat pool) | Full 1 m voxel precision + dynamic `VoxelBody` instances |
 | 8-32 chunks (≤ 1 km) | ~30 000 | L1 (`4³` summary + dominant `MaterialId`) | ~2.5 KB | ~75 MB | 4 m macro-voxels shaded with real material optical properties |
 | 32-128 chunks (≤ 4 km) | ~200 000 | L0 (`16³`/chunk mask + dominant `MaterialId`) | ~96 B | ~20 MB | 16–32 m mountain/biome silhouettes shaded with real surface albedo under aerial perspective |
-| 128+ chunks | — | Analytic sphere impostor | 0 | a few MB | Distant planets and moons rendered as spheres with phase lighting and Bruneton atmosphere rim |
+| 128+ chunks | — | Analytic sphere impostor | 0 | a few MB | Terrain and canopy map, phase lighting and atmospheric rim |
 
 **Total**: well under **220 MB** of GPU voxel residency provides a 4 km all-directional shaded horizon with continuous terrain from feet to orbit.
 
@@ -92,7 +92,7 @@ The S64 tree is inherently a multi-level LOD structure. The rendering system exp
 
 **Atmospheric scattering covers LOD transitions.** The aerial perspective system physically correctly overlays blue haze on distant objects — real mountains kilometres away appear bluish too. This naturally masks precision loss at LOD boundaries. Players see "distance naturally blending into atmosphere," not "suddenly getting blurry."
 
-**Planetary curvature helps.** With finite planet radius (starter planet: 5 km, see spec 03), the horizon falls at ≈ √(2 · h · r) for camera height h. A 2 m-tall observer sees a 4.5 km horizon — close to the L0 boundary. The only scenario requiring extreme distance is viewing planets from space — but a planet from orbit is just a sphere with atmosphere and procedural surface colouring, not per-voxel rendering.
+For an observer at height `h` above a spherical surface of radius `R`, the distance to the tangent point is `sqrt(h * (2R + h))`. At 2 m above the starter planet (R = 5 km) the level horizon is about 141 m away. Peaks rise above that horizon. Beyond resident voxels a six-face map (192 × 192 samples per face) stores albedo and relief sampled from the terrain, sea, ice and projected canopy. Sampling uses the same climate and growth rules as the loaded surface.
 
 ### LOD transition: no pop-in
 
@@ -242,13 +242,13 @@ For ice, wax, leaves, thin stone, and other translucent materials:
 
 **Runtime rendering** (`atmosphere.wgsl` + `aerial_perspective.wgsl`):
 
-- **Sky**: rays that miss geometry → 16-32 sample steps along view ray using LUT lookups (far cheaper than raw integration).
-- **Aerial perspective**: rays that hit geometry → accumulate inscattered light + transmittance between camera and hit point. Stored in 3D froxel volume (160×90×64 `rgba16float`, ≈ 7.4 MB). Froxels update at reduced frequency (every 2 frames or on wind/sun change), stabilised with temporal reprojection.
-- **Sun disk**: limb darkening + transmittance LUT provides correct reddening at sunset.
+Sky rays use quadratically spaced samples along the atmospheric segment. Aerial perspective integrates scattering and RGB transmission to the hit distance, reprojecting the view volume with the camera ray length. Both paths and the reference integrator share Rayleigh and Mie densities, solar transmission and multiple scattering. Within the first 96 m, transfer the near direct component to the shadowed light-shaft pass in proportion to its angular contribution. Count it once even for a sample spanning the split.
+
+Use a solar angular radius of 0.00465 radians for disc coverage and penumbrae. Integrate coverage over the pixel footprint and attenuate the disc by the solar transmission at the camera.
 
 ### Water rendering — `water.wgsl`
 
-Real-time and reference rendering share the wave field, dielectric interface, absorption coefficients and submerged light path. Six wind-driven wave bands perturb the surface and focus sunlight onto the bed. Refraction follows the water volume until a solid, a dynamic body or another interface. Integrate wavelength-dependent extinction and in-scattering over the actual distance in water. The reference renderer samples reflection and transmission over multiple bounces. Compare shallow and deep pools in linear light before display mapping.
+Real-time and reference rendering share the wave field, dielectric interface, absorption coefficients and submerged light path. Six wave bands anchored to the planet propagate with deep-water angular frequency `sqrt(g * k)` for local gravity `g` and wavenumber `k`. Wind controls energy while phase stays continuous. Waves focus sunlight onto the bed. Trace direct solar visibility separately from diffuse sky access so an object shadow does not extinguish skylight. Refraction follows the water volume until a solid, a dynamic body or another interface. Integrate wavelength-dependent extinction and in-scattering over the actual distance in water. The reference renderer samples reflection and transmission over multiple bounces. Compare shallow and deep pools in linear light before display mapping.
 
 **Underwater rendering**: when the camera is submerged, the pipeline switches to an underwater mode:
 
@@ -348,8 +348,8 @@ The sun disk is rendered in the atmosphere shader with limb darkening and transm
 
 **Planets in sky**: other planets visible from a planet's surface or from space are rendered as spheres with:
 
-- Albedo based on planet surface material (blue-green for temperate, red for volcanic, white for frozen).
-- Atmospheric rim glow (reusing atmosphere LUT with the target planet's parameters).
+- Albedo and relief from the surface map for terrain and the registered material for a satellite.
+- Atmospheric rim from the target planet’s density, scale height and scattering tint.
 - Phase illumination (crescent/gibbous based on sun-planet-viewer angle).
 - Angular size computed from actual distance and radius.
 
@@ -393,7 +393,7 @@ Not camera exposure — a pupil model:
   - `adaptation = lerp(adaptation, target, speed · dt)`.
 - Output: `exposure` uniform for tone mapping.
 
-**Tone mapping**: AgX (better highlight colour preservation than ACES — flames and lava do not shift orange). WGSL implementation is approximately 20 lines (matrix transform + 1D curve).
+The CPU reference image writer and WGSL display path use the same neutral AgX transform with the same exposure bounds, colour transforms, contrast curve and output transfer function.
 
 **HDR display output**: when surface format is `Rgba16Float`, bypass LDR `[0, 1]` AgX clamping and emit linear scRGB HDR radiance scaled by physical exposure (without spurious `enable f16;` directives when `SHADER_F16` is absent). When surface format is `Bgra8UnormSrgb` or `Rgba8UnormSrgb`, apply AgX tone mapping + sRGB encoding with channel order matching the negotiated swapchain format (`BGRA` vs `RGBA`).
 
@@ -515,7 +515,7 @@ TemporalUpscaler trait
 
 All backends consume the same semantic inputs: `hdr_color`, `depth`, `motion`, `normal`, `exposure`, `reactive_mask`, `transparency_mask`, `jitter_offset`.
 
-On macOS the MetalFX temporal scaler consumes the active colour rectangle, reverse-Z depth and unjittered previous-minus-current motion in input pixels. The renderer encodes it on the same Metal queue after the scene command buffer and resets its history on camera cuts and resize. The portable path remains available when the native scaler is unavailable.
+On macOS the MetalFX temporal scaler consumes the active colour rectangle, reverse-Z depth and unjittered previous-minus-current motion in input pixels. Pass the negative of the camera ray sample offset on both axes as the projection jitter. The renderer encodes it on the same Metal queue after the scene command buffer and resets its history on camera cuts and resize. The portable path remains available when the native scaler is unavailable.
 
 Backend selection priority:
 

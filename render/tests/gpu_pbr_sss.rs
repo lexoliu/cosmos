@@ -1267,19 +1267,30 @@ fn wood_bark_renders_anisotropic_vertical_furrows() {
         ComputePresenter::new(&gpu.device, wgpu::TextureFormat::Rgba16Float, dim, dim);
     presenter.set_temporal_upscaling_enabled(false);
     presenter.upload_material_palette(&gpu.device, &gpu.queue, &palette);
-    presenter
-        .upsert_chunk_s64(ChunkCoord { x: 0, y: 0, z: 0 }, &trunk_chunk)
-        .expect("insert wood trunk chunk");
-    presenter.flush_scene_arena(&gpu.device, &gpu.queue);
+    let branch = build_chunk_s64(&mut builder, |voxels| {
+        for x in 12..20u8 {
+            voxels[LocalPos::new(x, 16, 12).to_index()] = 1;
+        }
+    });
     presenter.set_camera_origin(16, 16, 15);
     presenter.set_camera_offset(0.0, 0.5, 0.5);
     presenter.set_camera_angles(0.0, 0.0);
-    // Rotate both the growth axis and raking light through 90 degrees.
-    for horizontal in [false, true] {
-        if horizontal {
+    // A branch runs horizontally even when the planet's vertical does not.
+    for (chunk, sideways, horizontal) in [
+        (&trunk_chunk, false, false),
+        (&branch, false, true),
+        (&trunk_chunk, true, true),
+    ] {
+        presenter
+            .upsert_chunk_s64(ChunkCoord { x: 0, y: 0, z: 0 }, chunk)
+            .expect("insert wood");
+        presenter.flush_scene_arena(&gpu.device, &gpu.queue);
+        if sideways {
             let mut atmosphere = presenter.atmosphere_config();
             atmosphere.planet_center_m = [-5000, 16, 12];
             presenter.set_atmosphere(atmosphere);
+        }
+        if horizontal {
             presenter.set_sun_direction(0.35, 0.75, 0.56);
         } else {
             presenter.set_sun_direction(0.75, 0.35, 0.56);
@@ -1316,7 +1327,7 @@ fn wood_bark_renders_anisotropic_vertical_furrows() {
         };
         assert!(
             across > 0.008 && across > along * 1.35,
-            "furrows should follow radial growth: horizontal={horizontal}, across={across}, along={along}"
+            "furrows should follow the growth axis: sideways={sideways}, horizontal={horizontal}, across={across}, along={along}"
         );
     }
 }

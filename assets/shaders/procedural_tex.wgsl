@@ -30,6 +30,8 @@ struct Voronoi2D {
     cell_id: f32,
     /// Vector from sample point to nearest feature centre (gives analytical dome slope).
     to_center: vec2<f32>,
+    /// Spatial derivative of the distance difference, pointing into the cell.
+    edge_grad: vec2<f32>,
 }
 
 struct FaceFrame {
@@ -167,6 +169,7 @@ fn voronoi_2d(p: vec2<f32>) -> Voronoi2D {
     var d1 = 8.0;
     var d2 = 8.0;
     var best_vec = vec2<f32>(0.0, 0.0);
+    var next_vec = best_vec;
     var best_id = 0.5;
 
     for (var dy = -1; dy <= 1; dy += 1) {
@@ -177,18 +180,21 @@ fn voronoi_2d(p: vec2<f32>) -> Voronoi2D {
             let dist2 = dot(offset, offset);
             if (dist2 < d1) {
                 d2 = d1;
+                next_vec = best_vec;
                 d1 = dist2;
                 best_vec = offset;
                 best_id = rnd.x;
             } else if (dist2 < d2) {
                 d2 = dist2;
+                next_vec = offset;
             }
         }
     }
 
     let f1 = sqrt(d1);
     let f2 = sqrt(d2);
-    return Voronoi2D(f1, max(f2 - f1, 0.0), best_id, best_vec);
+    let edge_grad = best_vec / max(f1, 1e-5) - next_vec / max(f2, 1e-5);
+    return Voronoi2D(f1, max(f2 - f1, 0.0), best_id, best_vec, edge_grad);
 }
 
 /// Continuous world-space 2D face coordinates and matching orthonormal tangent
@@ -514,39 +520,52 @@ fn evaluate_wood_bark_surface(
     let uv = vec2<f32>(u + (warp - 0.5) * 0.095, world_pos.y);
     let grain = value_noise_2d_grad(uv * vec2<f32>(4.2, 2.7));
     var st = uv + vec2<f32>(grain.x * 0.038, grain.y * 0.012);
-    // The parallax displacement is bounded by a 14 mm bark layer.
-    let plate_scale = vec2<f32>(12.0, 2.8);
-    if (pom_fade > 1e-3) {
-        let depth = 1.0 - ridged_2d_grad(st * plate_scale).x;
+    // Narrow, staggered plates split along the grain. Displace the sample
+    // into each fissure, limited by the 14 mm depth of the bark layer.
+    // The underlying flutes run much farther along the trunk than individual
+    // plates. Their wider cross section remains visible after cracks filter out.
+    let fluting = value_noise_2d_grad(st * vec2<f32>(7.0, 0.90) + 3.7);
+    let flute_weight = 1.0 - smoothstep(0.06, 0.14, footprint);
+    let plate_scale = vec2<f32>(10.0, 2.3);
+    let relief = 1.0 - smoothstep(0.010, 0.042, footprint);
+    let groove = 0.18;
+    var plate = voronoi_2d(st * plate_scale);
+    if (pom_fade > 0.0 && plate.edge < groove) {
+        let depth = 1.0 - smoothstep(0.0, groove, plate.edge);
         st -= vec2<f32>(dot(view_dir, ff.t), dot(view_dir, ff.b))
             * (depth * 0.014 * pom_fade / max(n_dot_v, 0.35));
+        plate = voronoi_2d(st * plate_scale);
     }
-    let plate = ridged_2d_grad(st * plate_scale);
     let segment = value_noise_2d_grad(st * vec2<f32>(7.4, 9.5) + 9.6);
-    let secondary = ridged_2d_grad(st * vec2<f32>(29.5, 5.1) + segment.x * 0.32);
-    // Filter guard fibres when a pixel spans more than half a strand.
+    let secondary = value_noise_2d_grad(st * vec2<f32>(34.5, 5.1) + segment.x * 0.32);
     let fibres_w = 1.0 - smoothstep(0.003, 0.008, footprint);
     var fibres = vec3<f32>(0.5, 0.0, 0.0);
     if (fibres_w > 0.0) {
         fibres = value_noise_2d_grad(st * vec2<f32>(87.0, 13.0));
     }
-    let ridges = mix(0.56, plate.x, 1.0 - smoothstep(0.025, 0.065, footprint));
-    let cracks = (1.0 - ridges) * (0.65 + 0.35 * segment.x);
+    let bevel = clamp(plate.edge / groove, 0.0, 1.0);
+    let cracks = mix(0.24, 1.0 - smoothstep(0.0, 1.0, bevel), relief) * (0.55 + 0.45 * segment.x);
     let flakes = (secondary.x - 0.5) * fine_fade;
     let threads = (fibres.x - 0.5) * fibres_w;
-    let h = clamp(0.72 - cracks * 0.62 + flakes * 0.25 + threads * 0.12, 0.0, 1.0);
+    let flute = (fluting.x - 0.5) * flute_weight;
+    let h = clamp(0.72 + flute * 0.45 - cracks * 0.62 + flakes * 0.25 + threads * 0.12, 0.0, 1.0);
     var bark_n = geom_n;
     if (compute_normal) {
-        let slope = plate.yz * vec2<f32>(0.19, 0.055) * (0.50 + cracks)
-            + secondary.yz * vec2<f32>(0.14, 0.027) * fine_fade
+        // Differentiate the smooth bevel and convert from plate units to metres.
+        let edge_slope = plate.edge_grad * plate_scale * (0.014 / groove)
+            * (6.0 * bevel * (1.0 - bevel) * relief);
+        let slope = edge_slope + fluting.yz * vec2<f32>(0.26, 0.034) * flute_weight
+            + secondary.yz * vec2<f32>(0.22, 0.032) * fine_fade
             + fibres.yz * vec2<f32>(0.20, 0.044) * fibres_w
-            + segment.yz * 0.064;
+            + segment.yz * (0.064 * relief);
         bark_n = apply_tangent_grad_normal(geom_n, ff.t, ff.b, slope, bark_fade, 0.62);
     }
+    let age = mix(grain.x, plate.cell_id, 0.50 * relief);
     let sapwood = base_albedo * vec3<f32>(0.86, 0.94, 1.01);
-    let weathered = mix(sapwood, vec3<f32>(0.155, 0.136, 0.110), grain.x * 0.66);
-    let plates = weathered * (0.80 + 0.36 * segment.x + 0.46 * flakes + 0.58 * threads);
-    let bark = mix(plates, base_albedo * vec3<f32>(0.16, 0.17, 0.18), cracks);
+    let weathered = mix(sapwood, vec3<f32>(0.155, 0.136, 0.110), age * 0.66);
+    let plates = weathered * (0.98 + 0.58 * flute + (segment.x - 0.5) * 0.36 * relief
+                             + 0.46 * flakes + 0.58 * threads);
+    let bark = mix(plates, base_albedo * vec3<f32>(0.24, 0.23, 0.22), cracks);
     let moss = smoothstep(0.70, 0.94, warp) * smoothstep(0.4, 0.9, grain.x);
     let color = mix(bark, vec3<f32>(0.087, 0.105, 0.042), moss * 0.6);
     let rough = clamp(base_roughness + 0.11 * cracks - 0.12 * threads, 0.60, 0.99);
@@ -1552,6 +1571,29 @@ fn evaluate_procedural_surface_ex(
     );
 }
 
+// Orient grain along connected timber. At a fork, prefer the radial trunk
+// unless a transverse limb has more support on its two opposing faces.
+fn wood_frame(voxel: vec3<i32>, material: u32, radial: mat3x3<f32>) -> mat3x3<f32> {
+    var cache = empty_chunk_cache();
+    var best = 0u;
+    var frame = radial;
+    for (var i = 0u; i < 3u; i++) {
+        let axis = radial[(i + 1u) % 3u];
+        let step = vec3<i32>(axis);
+        let a = sample_scene_cached(voxel + step, &cache).material;
+        let b = sample_scene_cached(voxel - step, &cache).material;
+        let count = u32(a == material) + u32(b == material);
+        if (count > best) {
+            best = count;
+            frame = growth_frame(axis);
+            if (count == 2u) {
+                break;
+            }
+        }
+    }
+    return frame;
+}
+
 // All transport paths use body-local coordinates for moving surfaces.
 fn evaluate_hit(material: u32, pos_rel: vec3<f32>, geometric: vec3<f32>, v: vec3<f32>,
                 distance: f32, body_index: u32, need_normal: bool) -> ProceduralSurface {
@@ -1563,7 +1605,10 @@ fn evaluate_hit(material: u32, pos_rel: vec3<f32>, geometric: vec3<f32>, v: vec3
         let cell = floor(relative - geometric * 0.001);
         let voxel = scene_camera_voxel() + vec3<i32>(cell);
         let r = voxel_radial(voxel);
-        let basis = growth_frame(r);
+        var basis = growth_frame(r);
+        if (material_is_wood_bark(material) && distance < 64.0) {
+            basis = wood_frame(voxel, material, basis);
+        }
         let pos = surface_origin() + pos_rel;
         var sample_pos = pos;
         var bend = vec2<f32>(0.0);

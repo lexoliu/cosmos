@@ -272,7 +272,35 @@ class AffectedScopeTests(unittest.TestCase):
         self.assertFalse(job["needs_vulkan"])
         self.assertTrue(plan["run_test_crates"])
         self.assertFalse(plan["run_test_client"])
-        self.assertIsNone(plan["crates_doctest_cmd"])
+        self.assertIsNone(job["doctest"])
+
+    def test_material_registry_runs_its_rendering_consumers(self) -> None:
+        plan = affected_scope.compute_affected_scope(self.graph, ["assets/materials.toml"])
+        targets = {
+            arg
+            for job in plan["crates_shards"]
+            for cmd in job["commands"]
+            if "cosmos-render" in cmd
+            for prev, arg in zip(cmd, cmd[1:])
+            if prev == "--test"
+        }
+        self.assertEqual(targets, {"gpu_atmo_water", "gpu_pbr_sss"})
+
+    def test_member_docs_run_once_with_the_packages_already_built(self) -> None:
+        plan = affected_scope.compute_affected_scope(self.graph, ["Cargo.lock"])
+        tested = []
+        for job in plan["crates_shards"]:
+            if not job["doctest"]:
+                continue
+            self.assertEqual(job["doctest"][:3], ["cargo", "test", "--doc"])
+            libraries = job["doctest"][4::2]
+            tested.extend(libraries)
+            for library in libraries:
+                self.assertTrue(any(library in cmd for cmd in job["commands"]))
+        self.assertCountEqual(tested, [
+            name for name, pkg in self.graph.packages.items()
+            if name != "cosmos" and pkg.doctest_enabled
+        ])
 
     def test_planet_edit_triggers_determinism_on_both_test_jobs(self) -> None:
         planet_plan = affected_scope.compute_affected_scope(

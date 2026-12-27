@@ -55,7 +55,6 @@ jobs:
       client_needs_alsa_udev: ${{ steps.plan.outputs.client_needs_alsa_udev }}
       client_needs_vulkan: ${{ steps.plan.outputs.client_needs_vulkan }}
       clippy_cmds: ${{ steps.plan.outputs.clippy_cmds }}
-      crates_doctest_cmd: ${{ steps.plan.outputs.crates_doctest_cmd }}
       crates_determinism_cmds: ${{ steps.plan.outputs.crates_determinism_cmds }}
       client_nextest_cmds: ${{ steps.plan.outputs.client_nextest_cmds }}
       client_doctest_cmd: ${{ steps.plan.outputs.client_doctest_cmd }}
@@ -213,9 +212,9 @@ jobs:
                   subprocess.run(cmd, env=env, check=True)
           PY
       - name: Run doc-tests on affected member libraries
-        if: needs.scope.outputs.crates_doctest_cmd != 'null' && strategy.job-index == 0
+        if: matrix.doctest != null
         env:
-          DOCTEST_CMD: ${{ needs.scope.outputs.crates_doctest_cmd }}
+          DOCTEST_CMD: ${{ toJson(matrix.doctest) }}
         run: |
           python3 - <<'PY'
           import json, os, shlex, subprocess

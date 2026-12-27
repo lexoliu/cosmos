@@ -563,6 +563,10 @@ def compute_affected_scope(
                 _propagate_lib_change(graph, selections, lib_pkg)
             for test_pkg in test_only_pkgs:
                 selections[test_pkg].lib_unit_tests = True
+            if path == "assets/materials.toml":
+                selections["cosmos-render"].integration_tests.update(
+                    ("gpu_atmo_water", "gpu_pbr_sss")
+                )
             continue
 
         # 4. Fail-closed fallback on unknown paths.
@@ -646,16 +650,6 @@ def compute_affected_scope(
             )
             client_involved_pkgs.add(root_pkg)
 
-    crates_doctest_pkgs = [
-        p
-        for p in ordered_pkgs
-        if p != root_pkg and selections[p].lib_changed and graph.packages[p].doctest_enabled
-    ]
-    crates_doctest_cmd: list[str] | None = None
-    if crates_doctest_pkgs:
-        pkg_flags = [arg for p in crates_doctest_pkgs for arg in ("-p", p)]
-        crates_doctest_cmd = ["cargo", "test", "--doc", *pkg_flags]
-
     client_doctest_cmd: list[str] | None = None
     if root_sel.lib_changed and graph.packages[root_pkg].doctest_enabled:
         client_doctest_cmd = ["cargo", "test", "--doc", "-p", root_pkg]
@@ -731,17 +725,24 @@ def compute_affected_scope(
         commands = member_commands(packages)
         if not commands:
             continue
+        # Match Cargo's feature set to the build that already ran on
+        # this runner. Combining renderer and server docs rebuilt both.
+        docs = [
+            arg
+            for p in sorted(packages)
+            if selections[p].lib_changed and graph.packages[p].doctest_enabled
+            for arg in ("-p", p)
+        ]
         for index in range(1, count + 1):
             flags = ["--partition", f"count:{index}/{count}"] if count > 1 else []
-            # Only the first job runs doc tests and the determinism sweep.
-            deps = packages if crates_shards else packages.union(crates_doctest_pkgs)
             crates_shards.append({
                 "label": f"{label} ({index}/{count})",
                 "commands": [cmd + flags for cmd in commands],
-                "needs_alsa_udev": any_transitively_touches(deps, native_audio_input_targets),
-                "needs_vulkan": any_transitively_touches(deps, gpu_targets),
+                "doctest": ["cargo", "test", "--doc", *docs] if docs and index == 1 else None,
+                "needs_alsa_udev": any_transitively_touches(packages, native_audio_input_targets),
+                "needs_vulkan": any_transitively_touches(packages, gpu_targets),
             })
-    if not crates_shards and (crates_doctest_cmd or crates_determinism_cmds):
+    if members and not crates_shards:
         raise ValueError("member checks selected without a test target")
 
     client_shard_count = 4 if (run_test_client and root_sel.all_targets) else 1
@@ -766,7 +767,6 @@ def compute_affected_scope(
         "client_needs_vulkan": run_test_client
         and any_transitively_touches(client_involved_pkgs, gpu_targets),
         "clippy_cmds": clippy_cmds,
-        "crates_doctest_cmd": crates_doctest_cmd,
         "crates_determinism_cmds": crates_determinism_cmds,
         "client_nextest_cmds": client_nextest_cmds,
         "client_doctest_cmd": client_doctest_cmd,
@@ -870,7 +870,6 @@ def _write_github_output(output_path: Path, plan: dict[str, object]) -> None:
         "client_shard_count",
         "client_shards",
         "clippy_cmds",
-        "crates_doctest_cmd",
         "crates_determinism_cmds",
         "client_nextest_cmds",
         "client_doctest_cmd",

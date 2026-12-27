@@ -616,6 +616,61 @@ fn passing_cloud_shades_the_ground_and_clears_without_stale_light() {
 }
 
 #[test]
+fn interaction_probe_picks_solid_through_water_and_stops_at_a_wall() {
+    let gpu = shared_test_gpu();
+    let (device, queue) = (&gpu.device, &gpu.queue);
+    let format = wgpu::TextureFormat::Rgba16Float;
+    let mut presenter = ComputePresenter::new(device, format, 64, 64);
+    presenter.upload_material_palette(device, queue, &water_and_scene_palette());
+    presenter.set_water_material_id(5);
+    presenter.set_camera_angles(0.0, 0.0);
+    presenter.set_camera_offset(0.5, 0.5, 0.5);
+    let frame = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("interaction probe frame"),
+        size: wgpu::Extent3d {
+            width: 64,
+            height: 64,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format,
+        usage: wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+    let mut cells = [0; CHUNK_VOLUME];
+    let at = |z| LocalPos::new(16, 16, z).to_index();
+    cells[at(8)] = 1;
+    cells[at(9)] = 5;
+    for (origin, obstacle, expected_z, material) in [(12, 5, 8, 1), (10, 5, 8, 1), (12, 2, 10, 2)] {
+        cells[at(10)] = obstacle;
+        let chunk = S64Builder::new().build_for_chunk_material(&cells);
+        presenter
+            .upsert_chunk_s64(ChunkCoord { x: 0, y: 0, z: -1 }, &chunk)
+            .unwrap();
+        presenter.flush_scene_arena(device, queue);
+        presenter.set_camera_origin(16, 16, origin - 32);
+        presenter.encode_and_present(device, queue, &frame, 1);
+        device
+            .poll(wgpu::PollType::Wait {
+                submission_index: None,
+                // Cold Vulkan tests in this group ran for up to 32.2 s.
+                timeout: Some(std::time::Duration::from_secs(33)),
+            })
+            .unwrap();
+        let hit = presenter.collect_interaction_probe(device);
+        assert_ne!(hit.has_hit, 0);
+        assert_eq!((hit.hit_x, hit.hit_y, hit.hit_z), (16, 16, expected_z - 32));
+        assert_eq!(hit.place_z, hit.hit_z + 1);
+        for (actual, expected) in hit.hit_offset.into_iter().zip([0.5, 0.5, 1.0]) {
+            assert!((actual - expected).abs() < 0.001, "{hit:?}");
+        }
+        assert_eq!(hit.material, material);
+    }
+}
+
+#[test]
 fn windy_water_keeps_its_phase_when_the_planet_moves_to_the_origin() {
     let gpu = shared_test_gpu();
     let (d, q) = (&gpu.device, &gpu.queue);
@@ -686,7 +741,7 @@ fn layered_water(gpu: &TestGpu) -> (ComputePresenter, cosmos_render::material_gp
 }
 
 #[test]
-fn partial_water_preserves_radial_surface_and_probe_material_on_all_faces() {
+fn partial_liquids_preserve_radial_surfaces_and_only_water_allows_mining_through_them() {
     let gpu = shared_test_gpu();
     let (d, q) = (&gpu.device, &gpu.queue);
     let (mut presenter, layers) = layered_water(&gpu);
@@ -734,8 +789,14 @@ fn partial_water_preserves_radial_surface_and_probe_material_on_all_faces() {
                     planet_center_m: centre,
                     ..PlanetAtmosphereConfig::earth_like()
                 });
-                // One millimetre above or below covers even the thinnest films.
-                for (h, expected) in [(height - 0.001, 5), (height + 0.001, 3)] {
+                // The same layer is targetable as a non-water liquid, and
+                // transparent to the mining probe when registered as water.
+                for (water, h, expected) in [
+                    (0, height - 0.001, 5),
+                    (0, height + 0.001, 3),
+                    (5, height - 0.001, 3),
+                ] {
+                    presenter.set_water_material_id(water);
                     let mut offset = [0.5; 3];
                     offset[axis] = if direction > 0 { h } else { 1.0 - h };
                     presenter.set_camera_offset(offset[0], offset[1], offset[2]);

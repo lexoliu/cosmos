@@ -2,7 +2,7 @@ use std::collections::VecDeque;
 
 use cosmos_core::achievement::AchievementId;
 use cosmos_core::achievement::{AchievementRegistry, PlayerAchievements};
-use cosmos_core::actor::{ActorPose, MoveOutcome, WorldActor, can_interact_with, can_see_target};
+use cosmos_core::actor::{ActorPose, MoveOutcome, WorldActor, can_interact_with};
 use cosmos_core::behavior::behavior_tree_can_attack;
 use cosmos_core::coord::{CHUNK_SIZE, ChunkCoord, LocalPos, WorldPos};
 use cosmos_core::creature::{CreatureDef, creature_display_material_runtime};
@@ -125,6 +125,10 @@ pub enum TargetActionTrigger {
 pub enum TargetActionPromptKind {
     /// Break or mine the targeted voxel.
     Break,
+    /// Hold the primary control to mine a solid in Survival.
+    HoldToMine,
+    /// The held tool cannot mine this material.
+    StrongerTool,
     /// Harvest drops from a targeted creature.
     Harvest,
     /// Place the currently selected voxel or robot.
@@ -362,6 +366,12 @@ fn move_materialized_actor<A: WorldActor>(
     }
 }
 
+#[derive(Debug, Default)]
+struct RemoteSwim {
+    velocity: f64,
+    travel_m: f64,
+}
+
 /// Authoritative or client-predicted in-game session state.
 #[derive(Debug)]
 pub struct InGameSession {
@@ -377,6 +387,8 @@ pub struct InGameSession {
     recipes: RecipeRegistry,
     crops: CropRegistry,
     player: PlayerActorState,
+    // Eye relative to the current feet cell, including sub-voxel movement.
+    player_eye: Option<glam::Vec3>,
     next_actor_id: ActorId,
     machine_blocks: FxHashMap<WorldPos, MachineBlockState>,
     mechanical_blocks: FxHashMap<WorldPos, MechanicalState>,
@@ -441,6 +453,7 @@ pub struct InGameSession {
     world_tick: u64,
     remote_input_tick: u64,
     remote_prediction: PredictionHistory,
+    remote_swim: RemoteSwim,
     pending_remote_authoritative_ticks: VecDeque<Tick>,
 }
 
@@ -842,6 +855,7 @@ impl InGameSession {
             recipes,
             crops,
             player: PlayerActorState::new(spawn),
+            player_eye: None,
             next_actor_id: 1,
             machine_blocks: FxHashMap::default(),
             mechanical_blocks: FxHashMap::default(),
@@ -905,6 +919,7 @@ impl InGameSession {
             world_tick,
             remote_input_tick: 0,
             remote_prediction: PredictionHistory::new(),
+            remote_swim: RemoteSwim::default(),
             pending_remote_authoritative_ticks: VecDeque::new(),
         };
         session.populate_habitat(true);
@@ -1404,10 +1419,11 @@ impl InGameSession {
             return MineOutcome::EmptyTarget;
         }
         let (tool_tier, tool_efficiency) = self.selected_mining_tool();
-        if mat_def.hardness > Self::survival_max_harvestable_hardness(tool_tier) {
+        let required_tier = Self::survival_required_tier(mat_def.hardness);
+        if tool_tier < required_tier {
             self.mining.reset();
             return MineOutcome::InsufficientTier {
-                required_tier: required_tier_for_hardness(mat_def.hardness),
+                required_tier,
                 tool_tier,
                 material_hardness: mat_def.hardness,
             };
@@ -2258,6 +2274,36 @@ impl InGameSession {
             return;
         }
         self.player.pose.position = position;
+        self.player_eye = None;
+    }
+
+    /// Publish the local player's precise view for targeting and breathing.
+    pub fn sync_player_body(&mut self, body: &crate::player::PlayerBody) {
+        let (feet, eye) = body.eye();
+        self.set_player_voxel(feet);
+        self.player_eye = Some(eye);
+        self.player.movement.grounded = body.is_on_ground();
+        self.player.movement.swimming = body.is_swimming();
+        self.player.movement.zero_g = body.is_eva_mode();
+    }
+
+    /// Camera and interaction origin relative to the player's feet cell.
+    #[must_use]
+    pub fn eye_offset(&self) -> glam::Vec3 {
+        self.player_eye.unwrap_or_else(|| {
+            let up = glam::I64Vec3::from_array(
+                self.active_planet.radial_up_step(self.player_position()),
+            )
+            .as_vec3();
+            glam::Vec3::splat(0.5) + up * (self.player.pose.eye_height - 0.5)
+        })
+    }
+
+    fn eye_cell(&self) -> (WorldPos, glam::Vec3) {
+        cosmos_engine::player_sim::normalise_pos(
+            self.player_position(),
+            self.eye_offset().as_dvec3(),
+        )
     }
 
     /// Returns the player's current voxel position.
@@ -2270,6 +2316,8 @@ impl InGameSession {
     pub fn teleport_player_to(&mut self, position: WorldPos) {
         let pose = self.player.pose();
         self.player.set_pose(ActorPose { position, ..pose });
+        self.remote_swim = RemoteSwim::default();
+        self.player_eye = None;
         self.target = None;
     }
 
@@ -2386,6 +2434,7 @@ impl InGameSession {
             position: record.position,
             ..pose
         });
+        self.player_eye = None;
         self.inventory = record.inventory;
         assert!(
             record.selected_slot < QUICKBAR_SIZE,
@@ -2737,8 +2786,20 @@ impl InGameSession {
         &self.recipes
     }
 
-    /// Updates the session's active interaction target from a ray-probe result.
+    /// Apply a CPU pick aimed at the centre of the selected face.
     pub fn apply_probe(&mut self, probe: InteractionProbeResult) {
+        let Some(hit) = probe.hit else {
+            self.target = None;
+            return;
+        };
+        let (x, y, z) = hit.face.offset();
+        let normal = glam::IVec3::new(x, y, z).as_vec3();
+        self.apply_probe_at(probe, ((normal + 1.0) * 0.5).to_array());
+    }
+
+    /// Validate the ray from the current eye to the point reported by the GPU.
+    /// The previous frame's hit may now be behind a wall or gone altogether.
+    pub fn apply_probe_at(&mut self, probe: InteractionProbeResult, hit_offset: [f32; 3]) {
         self.target = probe.hit.and_then(|mut target| {
             // Check reach before touching chunk storage so aiming at distant
             // unloaded chunks never stalls the main thread with terrain gen.
@@ -2746,12 +2807,22 @@ impl InGameSession {
                 return None;
             }
             target.material = self.world.voxels().get_voxel(target.hit).material;
-            if target.material != 0 && can_see_target(&self.player, &self.world, target.hit).visible
-            {
-                Some(target)
-            } else {
-                None
+            if target.material == 0 {
+                return None;
             }
+            let (eye_cell, eye) = self.eye_cell();
+            let delta = cosmos_engine::player_sim::relative_position_m(
+                target.hit,
+                glam::Vec3::from_array(hit_offset),
+                eye_cell,
+            ) - eye.as_dvec3();
+            let clear = eye_cell
+                .ray_intervals(eye.as_dvec3().to_array(), delta.to_array())
+                .take_while(|(cell, _)| *cell != target.hit)
+                .all(|(cell, _)| {
+                    cell == eye_cell || self.world.voxels().get_voxel(cell).material == 0
+                });
+            clear.then_some(target)
         });
     }
 
@@ -3009,6 +3080,7 @@ impl InGameSession {
                 position: spawn,
                 ..pose
             });
+            self.player_eye = None;
             self.pending_respawn = Some(spawn);
         }
         self.sync_survival_meters();
@@ -3204,6 +3276,61 @@ impl InGameSession {
                 + self.mechanical_blocks.len()
                 + self.logistics_blocks.len()
                 + self.processor_blocks.len(),
+        }
+    }
+
+    /// Integrate held swim strokes on a remote client. The network represents
+    /// motion in metres, so only completed steps enter prediction and replay.
+    pub fn advance_remote_swim(&mut self, intent: crate::player::MoveIntent, dt: f32) {
+        if !self.is_remote() || intent.jump == intent.crouch {
+            self.remote_swim = RemoteSwim::default();
+            return;
+        }
+        let feet = self.player_position();
+        let outward = self.active_planet.surface_up(feet);
+        let (x, y, z) = outward.offset();
+        let up = glam::IVec3::new(x, y, z).as_dvec3();
+        let (base, offset) = cosmos_engine::player_sim::normalise_pos(feet, (1.0 - up) * 0.5);
+        let immersion = cosmos_engine::player_sim::body::Immersion::sample(
+            self.world.voxels(),
+            &self.materials,
+            base,
+            offset,
+            up,
+        );
+        // A grid player rests with their feet in the top liquid cell. A
+        // further upward step would leave them standing on air without gravity.
+        if !immersion.swimming() || (intent.jump && !immersion.eye_underwater()) {
+            self.remote_swim = RemoteSwim::default();
+            return;
+        }
+        let direction = if intent.jump {
+            outward
+        } else {
+            outward.opposite()
+        };
+        let ahead = |distance| direction.surface_offset(feet, 0, distance, 0);
+        if self.world.voxels().get_voxel(ahead(1)).material != 0
+            || (intent.jump && self.world.voxels().get_voxel(ahead(2)).material != 0)
+        {
+            self.remote_swim = RemoteSwim::default();
+            return;
+        }
+        let g = self.local_gravity_magnitude_at(world_pos_center_dvec3(feet));
+        let dt = f64::from(dt);
+        let stroke = &mut self.remote_swim;
+        let effort = f64::from(intent.jump) - f64::from(intent.crouch);
+        if effort * stroke.velocity < 0.0 {
+            *stroke = RemoteSwim::default();
+        }
+        let velocity = immersion
+            .swim_velocity(up * stroke.velocity, DVec3::ZERO, effort, g, dt)
+            .dot(up);
+        stroke.travel_m = f64::midpoint(stroke.velocity, velocity).mul_add(dt, stroke.travel_m);
+        stroke.velocity = velocity;
+        if stroke.travel_m * effort >= 1.0 {
+            stroke.travel_m -= effort;
+            self.move_player(direction);
         }
     }
 
@@ -4801,10 +4928,23 @@ impl InGameSession {
         {
             return Some(TargetActionPromptKind::Harvest);
         }
-        self.build_target_positions(target.hit, target.face)
+        if !self
+            .build_target_positions(target.hit, target.face)
             .into_iter()
             .any(|pos| self.can_break_target_position(pos, target.hit))
-            .then_some(TargetActionPromptKind::Break)
+        {
+            return None;
+        }
+        if !self.is_remote() && self.game_mode == GameMode::Survival {
+            let hardness = self.materials[target.material].hardness;
+            let (tier, _) = self.selected_mining_tool();
+            return Some(if tier < Self::survival_required_tier(hardness) {
+                TargetActionPromptKind::StrongerTool
+            } else {
+                TargetActionPromptKind::HoldToMine
+            });
+        }
+        Some(TargetActionPromptKind::Break)
     }
 
     fn can_break_target_position(&self, pos: WorldPos, direct_hit: WorldPos) -> bool {
@@ -5218,16 +5358,10 @@ impl InGameSession {
             })
     }
 
-    const fn survival_max_harvestable_hardness(tool_tier: u8) -> f32 {
-        match tool_tier {
-            // Bare hands can mine wood, dirt, sand, leaves, and stone cleanly;
-            // harder metals/alloys such as steel (6.5) require a stone or iron pickaxe.
-            0 => 6.0,
-            1 => 7.5,
-            2 => 9.0,
-            3 => 10.0,
-            _ => f32::INFINITY,
-        }
+    fn survival_required_tier(hardness: f32) -> u8 {
+        // Survival lets bare hands collect stone and a stone pick collect
+        // steel. Its harvest thresholds are one tier below the engine table.
+        required_tier_for_hardness(hardness).saturating_sub(1)
     }
 
     fn mining_arm_speed_scale(&self) -> f32 {
@@ -6255,14 +6389,28 @@ impl InGameSession {
     }
 
     fn sample_survival_environment(&mut self, pos: WorldPos) -> SurvivalEnvironment {
-        let up = self.active_planet.radial_up_step(pos);
-        let head_pos = WorldPos {
-            x: pos.x + up[0],
-            y: pos.y + up[1],
-            z: pos.z + up[2],
-        };
+        let (head_pos, offset) = self.eye_cell();
+        let up = self.active_planet.radial_up_step(head_pos);
         let body_voxel = self.world.get_voxel_lazy(pos);
-        let head_voxel = self.world.get_voxel_lazy(head_pos);
+        let mut head_voxel = self.world.get_voxel_lazy(head_pos);
+        let mut head_submerged = false;
+        if head_voxel.fluid_level > 0
+            && self.materials[head_voxel.fluid_type].phase_at_293k == Phase::Liquid
+        {
+            let vertical = glam::I64Vec3::from_array(up).as_dvec3();
+            let height = (offset.as_dvec3() - 0.5).dot(vertical) + 0.5;
+            head_submerged =
+                height < cosmos_core::voxel::decode_liquid_fraction(head_voxel.fluid_level);
+            if !head_submerged {
+                // A partly filled cell only stores one phase. Sample the gas
+                // immediately above the free surface for oxygen and pressure.
+                head_voxel = self.world.get_voxel_lazy(WorldPos {
+                    x: head_pos.x + up[0],
+                    y: head_pos.y + up[1],
+                    z: head_pos.z + up[2],
+                });
+            }
+        }
 
         let ambient_temperature_k = if body_voxel.material == 0 {
             body_voxel.temperature_kelvin()
@@ -6272,11 +6420,6 @@ impl InGameSession {
             body_voxel.temperature_kelvin()
         };
         let ambient_pressure_pa = head_voxel.pressure_pascal();
-        let head_submerged = head_voxel.fluid_level > 0
-            && self
-                .materials
-                .get(head_voxel.fluid_type)
-                .is_some_and(|material| material.phase_at_293k == Phase::Liquid);
         let air_id = self.materials.id_of("air");
         let oxygen_id = self.materials.id_of("oxygen");
         let breathable_gas = !head_submerged
@@ -8130,6 +8273,116 @@ mod tests {
         assert_eq!(logistics.capacity, Some(12));
         assert_eq!(logistics.stored_items, Some(4));
         assert!(logistics.powered);
+    }
+
+    #[test]
+    fn mining_uses_the_visible_part_of_the_next_face_after_the_top_block_breaks() {
+        use cosmos_core::voxel::Voxel;
+        let (_, mut session) = survival_session();
+        let feet = WorldPos {
+            x: 0,
+            y: 5006,
+            z: 0,
+        };
+        let hit = offset(feet, 0, -2, -1);
+        let place = offset(hit, 0, 1, 0);
+        let material = session.materials.id_of("stone").unwrap();
+        for y in 0..=1 {
+            for z in -1..=0 {
+                session
+                    .world
+                    .set_voxel_lazy(offset(feet, 0, y, z), Voxel::VACUUM);
+            }
+        }
+        for cell in [hit, place, offset(feet, 0, -1, 0)] {
+            session.world.set_voxel_lazy(cell, Voxel::solid(material));
+        }
+        session.sync_player_body(&crate::player::PlayerBody::spawn_at(feet));
+        let target = InteractionTarget {
+            hit,
+            place,
+            face: Direction::PosY,
+            material,
+        };
+        let probe = || InteractionProbeResult { hit: Some(target) };
+        let visible = [0.5, 1.0, 0.42];
+        session.apply_probe_at(probe(), visible);
+        assert!(
+            session.target().is_none(),
+            "top block still occludes the face"
+        );
+        session.world.set_voxel_lazy(place, Voxel::VACUUM);
+        session.apply_probe_at(probe(), visible);
+        assert_eq!(session.target(), Some(target));
+        session.apply_probe_at(probe(), [0.5, 1.0, 0.95]);
+        assert!(session.target().is_none(), "floor hides the near edge");
+        session.world.set_voxel_lazy(hit, Voxel::VACUUM);
+        session.apply_probe_at(probe(), visible);
+        assert!(session.target().is_none(), "stale GPU hit after removal");
+    }
+
+    #[test]
+    fn mining_prompt_and_required_tool_tier_agree() {
+        use super::{MineOutcome, TargetActionPromptKind};
+        use cosmos_core::voxel::Voxel;
+        let (_, mut session) = survival_session();
+        let feet = session.player_position();
+        let hit = offset(feet, 0, 1, -1);
+        for (name, prompt) in [
+            ("steel", TargetActionPromptKind::StrongerTool),
+            ("stone", TargetActionPromptKind::HoldToMine),
+        ] {
+            let material = session.materials.id_of(name).unwrap();
+            session.world.set_voxel_lazy(hit, Voxel::solid(material));
+            let target = InteractionTarget {
+                hit,
+                place: offset(hit, 0, 0, 1),
+                face: Direction::PosZ,
+                material,
+            };
+            session.apply_probe(InteractionProbeResult { hit: Some(target) });
+            assert_eq!(session.target_break_action_kind(target), Some(prompt));
+            let outcome = session.step_mining_target(0.01);
+            if name == "steel" {
+                assert!(matches!(
+                    outcome,
+                    MineOutcome::InsufficientTier {
+                        required_tier: 1,
+                        tool_tier: 0,
+                        ..
+                    }
+                ));
+                assert!(session.mining_session().target.is_none());
+            } else {
+                assert!(session.mining_session().progress_fraction() > 0.0);
+            }
+        }
+    }
+
+    #[test]
+    fn survival_breathes_above_a_partly_filled_head_cell() {
+        use cosmos_core::voxel::Voxel;
+        let (_, mut session) = survival_session();
+        let feet = session.player_position();
+        let head = offset(feet, 0, 1, 0);
+        let water = session.materials.id_of("water").unwrap();
+        let air = session.materials.id_of("air").unwrap();
+        let atmosphere = Voxel::new(0, air, 255, 293.0, 101_325.0);
+        session
+            .world
+            .set_voxel_lazy(offset(head, 0, 1, 0), atmosphere);
+        session.sync_player_body(&crate::player::PlayerBody::spawn_at(feet));
+        for (level, submerged) in [(159, true), (157, false)] {
+            session
+                .world
+                .set_voxel_lazy(head, Voxel::new(0, water, level, 293.0, 110_000.0));
+            let env = session.survival_environment();
+            assert_eq!(env.head_submerged, submerged);
+            assert_eq!(env.breathable_gas, !submerged);
+            if !submerged {
+                assert!((env.ambient_pressure_pa - atmosphere.pressure_pascal()).abs() < 1.0);
+            }
+        }
     }
 
     #[test]
@@ -10890,6 +11143,7 @@ mod tests {
             let _ = session.tick_world();
             body.step(
                 session.world().voxels(),
+                session.materials(),
                 crate::player::MoveIntent::default(),
                 0.05,
             );

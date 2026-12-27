@@ -1518,7 +1518,7 @@ fn trace_static_scene_gi(origin: vec3<f32>, dir: vec3<f32>, max_distance: f32) -
 /// Exact-L2 static visibility ray march for emissive voxel lights and whole-voxel
 /// targeting. Dedicated function without foliage micro-DDA to keep shader register
 /// pressure minimal in `restir_di.wgsl` and `gi.wgsl`.
-fn trace_static_scene_vis(origin: vec3<f32>, dir: vec3<f32>, max_distance: f32) -> RayHit {
+fn trace_static_scene_vis(origin: vec3<f32>, dir: vec3<f32>, max_distance: f32, through_water: bool) -> RayHit {
     if (scene_is_empty()) {
         return scene_ray_miss();
     }
@@ -1554,12 +1554,13 @@ fn trace_static_scene_vis(origin: vec3<f32>, dir: vec3<f32>, max_distance: f32) 
 
     for (var i = 0u; i < 128u; i += 1u) {
         let sample = sample_scene_cached_lod(voxel, &cache, lod_for_distance(t));
-        if (sample.fill < 1.0) {
+        let solid = sample.material != 0u && !(through_water && sample.material == params.water_material_id);
+        if (solid && sample.fill < 1.0) {
             let hit = trace_liquid_layer(sample, voxel, origin_cell, origin_frac, dir, inv_dir, t, t_limit, normal);
             if (hit.hit) {
                 return hit;
             }
-        } else if (sample.material != 0u) {
+        } else if (solid) {
             var hit_n = normal;
             if (hit_n.x == 0 && hit_n.y == 0 && hit_n.z == 0) {
                 hit_n = default_face_normal(dir, step_sign);
@@ -1579,11 +1580,6 @@ fn trace_static_scene_vis(origin: vec3<f32>, dir: vec3<f32>, max_distance: f32) 
     }
 
     return scene_ray_miss();
-}
-
-/// Block targeting uses solid foliage silhouettes and the actual liquid level.
-fn trace_static_scene_solid(origin: vec3<f32>, dir: vec3<f32>, max_distance: f32) -> RayHit {
-    return trace_static_scene_vis(origin, dir, max_distance);
 }
 
 /// Fast secondary-GI ray march: full 1 m L2 near-field (<= 8 m), 4 m L1 beyond.
@@ -1623,8 +1619,8 @@ fn trace_scene(origin: vec3<f32>, dir: vec3<f32>, max_distance: f32) -> RayHit {
 
 /// Whole-voxel scene ray march for interaction targeting so players target whole
 /// leaf blocks reliably without clicking through sub-voxel foliage gaps.
-fn trace_scene_solid(origin: vec3<f32>, dir: vec3<f32>, max_distance: f32) -> RayHit {
-    let static_hit = trace_static_scene_solid(origin, dir, max_distance);
+fn trace_scene_solid(origin: vec3<f32>, dir: vec3<f32>, max_distance: f32, through_water: bool) -> RayHit {
+    let static_hit = trace_static_scene_vis(origin, dir, max_distance, through_water);
     let dyn_limit = select(max_distance, static_hit.distance, static_hit.hit);
     let dyn_hit = trace_dynamic_bodies(
         origin,

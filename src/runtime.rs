@@ -135,7 +135,7 @@ pub struct ClientRuntime {
     player_body: Option<PlayerBody>,
     held_movement: HeldMovement,
     held_flight: HeldFlightInput,
-    primary_mouse_held: bool,
+    primary_held: bool,
     jump_double_tap: DoubleTapDetector,
     cursor_grabbed: bool,
     /// Wall time the previous frame took, for integrating the player body.
@@ -468,7 +468,7 @@ impl ClientRuntime {
             player_body: None,
             held_movement: HeldMovement::default(),
             held_flight: HeldFlightInput::default(),
-            primary_mouse_held: false,
+            primary_held: false,
             jump_double_tap: DoubleTapDetector::default(),
             cursor_grabbed: false,
             last_frame_seconds: 0.0,
@@ -515,12 +515,15 @@ impl ClientRuntime {
                     self.active_gamepad = Some(event.id);
                 }
                 EventType::Disconnected => {
+                    self.hud_overlay.gamepad_prompts = false;
+                    self.clear_held_inputs();
                     if self.active_gamepad == Some(event.id) {
                         self.active_gamepad = self.gilrs.gamepads().next().map(|(id, _)| id);
                     }
                 }
                 EventType::ButtonPressed(button, _) => {
                     if let Some(binding) = Self::map_gamepad_button(button) {
+                        self.hud_overlay.gamepad_prompts = true;
                         self.handle_gamepad_movement_button(binding, true);
                         self.handle_gamepad_button_pressed(event_loop, binding);
                     }
@@ -528,6 +531,15 @@ impl ClientRuntime {
                 EventType::ButtonReleased(button, _) => {
                     if let Some(binding) = Self::map_gamepad_button(button) {
                         self.handle_gamepad_movement_button(binding, false);
+                        if binding
+                            == self
+                                .app
+                                .settings
+                                .gamepad
+                                .binding(GamepadBindingAction::BreakTarget)
+                        {
+                            self.release_primary();
+                        }
                     }
                 }
                 _ => {}
@@ -864,18 +876,8 @@ impl ClientRuntime {
                     session.cycle_slot(1);
                 }
             }
-            InputAction::BreakTarget => {
-                if let AppScreen::InGame(session) = &mut self.app.screen {
-                    let _ = session.break_target();
-                    self.render_bridge.sync_session(session);
-                }
-            }
-            InputAction::InteractTarget => {
-                if let AppScreen::InGame(session) = &mut self.app.screen {
-                    let _ = session.interact_target();
-                    self.render_bridge.sync_session(session);
-                }
-            }
+            InputAction::BreakTarget => self.press_primary(),
+            InputAction::InteractTarget => self.press_secondary(),
             InputAction::TogglePauseMenu => {
                 if matches!(self.app.screen, AppScreen::InGame(_)) {
                     self.pause_menu_visible = !self.pause_menu_visible;
@@ -1124,9 +1126,7 @@ impl ClientRuntime {
         self.scene_uploaded = false;
         self.uploaded_scene_generation = None;
         self.player_body = None;
-        self.held_movement = HeldMovement::default();
-        self.held_flight = HeldFlightInput::default();
-        self.primary_mouse_held = false;
+        self.clear_held_inputs();
         self.chunk_streamer = None;
         self.pause_menu_visible = false;
     }
@@ -1444,7 +1444,72 @@ impl ClientRuntime {
         self.save_thumbnail = Some(SaveThumbnailTexture { path, texture });
     }
 
+    fn handle_key_event(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        event: &winit::event::KeyEvent,
+        egui_response: bool,
+    ) {
+        // Movement is held-state, not an event stream, so releases
+        // matter as much as presses. A release is always honoured even
+        // when egui consumed the event, or a key held while a panel
+        // opens would stay stuck down.
+        let interface_owns_input = self.interface_owns_input();
+        let pressed = event.state == ElementState::Pressed;
+        let controls = &self.app.settings.controls;
+        if controls
+            .binding(BindingAction::PrimaryAction)
+            .matches_key(&event.logical_key)
+        {
+            if !pressed {
+                self.release_primary();
+            } else if event.repeat {
+                return;
+            }
+        } else if event.repeat
+            && controls
+                .binding(BindingAction::SecondaryAction)
+                .matches_key(&event.logical_key)
+        {
+            return;
+        }
+        let piloting = matches!(
+            &self.app.screen,
+            AppScreen::InGame(session) if session.input_focus() == InputFocus::FlightControl
+        );
+        if piloting || !pressed {
+            let _ = self.held_flight.update_key(
+                &event.logical_key,
+                event.physical_key,
+                pressed && !interface_owns_input && piloting,
+                event.repeat,
+            );
+        }
+        if let Some(slot) = movement_slot(&self.app.settings.controls, &event.logical_key) {
+            *self.held_movement.slot(slot) = pressed && !interface_owns_input && !piloting;
+            // Fresh double-tap on Jump toggles free flight in Creative mode;
+            // ignore OS key-repeat events so holding Space never toggles flight.
+            if slot == MovementSlot::Jump
+                && pressed
+                && !event.repeat
+                && !interface_owns_input
+                && !piloting
+                && self.is_local_creative_session()
+                && self.jump_double_tap.record_press(Instant::now())
+            {
+                self.toggle_creative_flight();
+            }
+        }
+        // Escape and the panel toggles still have to reach the game
+        // while the interface has the keyboard, or there would be no
+        // way to close the thing holding it.
+        if event.state == ElementState::Pressed && !(egui_response && interface_owns_input) {
+            self.handle_pressed_key(event_loop, &event.logical_key);
+        }
+    }
+
     fn handle_pressed_key(&mut self, event_loop: &ActiveEventLoop, key: &Key) {
+        self.hud_overlay.gamepad_prompts = false;
         if self.handle_pending_key_rebind(key) {
             return;
         }
@@ -1672,13 +1737,19 @@ impl ClientRuntime {
             }
         } else {
             let _ = window.set_cursor_grab(CursorGrabMode::None);
-            self.held_movement = HeldMovement::default();
-            self.held_flight = HeldFlightInput::default();
-            self.primary_mouse_held = false;
-            self.jump_double_tap.reset();
         }
         window.set_cursor_visible(!want_grab);
         self.cursor_grabbed = want_grab;
+        if !want_grab {
+            self.clear_held_inputs();
+        }
+    }
+
+    fn clear_held_inputs(&mut self) {
+        self.held_movement = HeldMovement::default();
+        self.held_flight = HeldFlightInput::default();
+        self.release_primary();
+        self.jump_double_tap.reset();
     }
 
     const fn is_local_singleplayer_paused(&self) -> bool {
@@ -1709,9 +1780,16 @@ impl ClientRuntime {
             return;
         }
         if session.is_remote() {
-            // Remote positions are server-authoritative and still travel
-            // through the prediction path, one voxel per input.
             self.player_body = None;
+            let intent = if inputs_locked
+                || session.chat().is_open()
+                || session.input_focus() != InputFocus::PlayerMovement
+            {
+                MoveIntent::default()
+            } else {
+                self.held_movement.intent(0.0)
+            };
+            session.advance_remote_swim(intent, frame_seconds);
             return;
         }
         if session.input_focus() == InputFocus::FlightControl {
@@ -1794,13 +1872,14 @@ impl ClientRuntime {
         let gravity = GravityContext::from_planets(&planets, body.world_position_dvec3());
         body.step_with_gravity_and_pitch(
             session.world().voxels(),
+            session.materials(),
             intent,
             pitch,
             &gravity,
             frame_seconds,
         );
         let world_pos = body.world_position_dvec3();
-        session.set_player_voxel(body.voxel());
+        session.sync_player_body(body);
         session.update_space_progression(world_pos);
 
         let (voxel, eye) = body.eye();
@@ -2012,7 +2091,7 @@ impl ClientRuntime {
             .expect("gpu checked above")
             .render_compute_to_surface(&frame, preset);
         if let AppScreen::InGame(session) = &mut self.app.screen {
-            session.apply_probe(self.render_bridge.decode_probe(probe));
+            session.apply_probe_at(self.render_bridge.decode_probe(probe), probe.hit_offset);
         }
 
         let pause_action = self.render_egui_overlay(&frame.texture, frame_started_at);
@@ -2092,6 +2171,8 @@ impl ClientRuntime {
             // the session itself.
             if session.is_remote() {
                 camera.set_position(session.player_position());
+                let eye = session.eye_offset();
+                camera.set_eye_offset(eye.x, eye.y, eye.z);
             }
         }
         if let Some(camera) = self.camera {
@@ -2194,13 +2275,13 @@ impl ClientRuntime {
         }
         let inputs_locked = self.interface_owns_input();
         let AppScreen::InGame(session) = &mut self.app.screen else {
-            self.primary_mouse_held = false;
+            self.primary_held = false;
             return;
         };
         if session.is_remote() {
             return;
         }
-        if self.primary_mouse_held
+        if self.primary_held
             && !inputs_locked
             && session.input_focus() == InputFocus::PlayerMovement
             && session.game_mode() == GameMode::Survival
@@ -2211,7 +2292,8 @@ impl ClientRuntime {
             ) {
                 self.render_bridge.sync_session(session);
             }
-        } else if inputs_locked {
+        } else if self.primary_held {
+            self.primary_held = false;
             session.reset_mining();
         }
         let falling_stats = session.step_falling_blocks(frame_seconds);
@@ -2425,6 +2507,18 @@ fn resolve_in_game_key_action_with_controls(
     }
     if chat_open || modal_open || piloting {
         return InputAction::None;
+    }
+    if controls
+        .binding(BindingAction::PrimaryAction)
+        .matches_key(key)
+    {
+        return InputAction::BreakTarget;
+    }
+    if controls
+        .binding(BindingAction::SecondaryAction)
+        .matches_key(key)
+    {
+        return InputAction::InteractTarget;
     }
     if controls.binding(BindingAction::OpenChat).matches_key(key) {
         return InputAction::OpenChat;
@@ -2647,58 +2741,17 @@ impl ApplicationHandler for ClientRuntime {
             WindowEvent::Focused(false) => {
                 // Keys released while the window is not focused never arrive,
                 // so the player would keep walking after alt-tabbing back.
-                self.held_movement = HeldMovement::default();
-                self.held_flight = HeldFlightInput::default();
-                self.primary_mouse_held = false;
-                self.jump_double_tap.reset();
+                self.clear_held_inputs();
             }
             WindowEvent::MouseWheel { delta, .. } if !egui_response => {
                 self.handle_mouse_wheel(delta);
             }
             WindowEvent::KeyboardInput { event, .. } => {
-                // Movement is held-state, not an event stream, so releases
-                // matter as much as presses. A release is always honoured even
-                // when egui consumed the event, or a key held while a panel
-                // opens would stay stuck down.
-                let interface_owns_input = self.interface_owns_input();
-                let pressed = event.state == ElementState::Pressed;
-                let piloting = matches!(
-                    &self.app.screen,
-                    AppScreen::InGame(session) if session.input_focus() == InputFocus::FlightControl
-                );
-                if piloting || !pressed {
-                    let _ = self.held_flight.update_key(
-                        &event.logical_key,
-                        event.physical_key,
-                        pressed && !interface_owns_input && piloting,
-                        event.repeat,
-                    );
-                }
-                if let Some(slot) = movement_slot(&self.app.settings.controls, &event.logical_key) {
-                    *self.held_movement.slot(slot) = pressed && !interface_owns_input && !piloting;
-                    // Fresh double-tap on Jump toggles free flight in Creative mode;
-                    // ignore OS key-repeat events so holding Space never toggles flight.
-                    if slot == MovementSlot::Jump
-                        && pressed
-                        && !event.repeat
-                        && !interface_owns_input
-                        && !piloting
-                        && self.is_local_creative_session()
-                        && self.jump_double_tap.record_press(Instant::now())
-                    {
-                        self.toggle_creative_flight();
-                    }
-                }
-                // Escape and the panel toggles still have to reach the game
-                // while the interface has the keyboard, or there would be no
-                // way to close the thing holding it.
-                if event.state == ElementState::Pressed && !(egui_response && interface_owns_input)
-                {
-                    self.handle_pressed_key(event_loop, &event.logical_key);
-                }
+                self.handle_key_event(event_loop, &event, egui_response);
             }
             WindowEvent::MouseInput { state, button, .. } => match state {
                 ElementState::Pressed => {
+                    self.hud_overlay.gamepad_prompts = false;
                     self.handle_mouse_press(button, egui_response);
                 }
                 ElementState::Released => {
@@ -2709,10 +2762,7 @@ impl ApplicationHandler for ClientRuntime {
                         .binding(BindingAction::PrimaryAction)
                         .matches_mouse(button)
                     {
-                        self.primary_mouse_held = false;
-                        if let AppScreen::InGame(session) = &mut self.app.screen {
-                            session.reset_mining();
-                        }
+                        self.release_primary();
                     }
                 }
             },
@@ -2787,31 +2837,46 @@ impl ClientRuntime {
             .controls
             .binding(BindingAction::SecondaryAction)
             .matches_mouse(button);
+        if primary {
+            self.press_primary();
+        } else if secondary {
+            self.press_secondary();
+        }
+    }
+
+    fn press_primary(&mut self) {
+        if self.interface_owns_input() {
+            return;
+        }
+        let AppScreen::InGame(session) = &mut self.app.screen else {
+            return;
+        };
+        if session.input_focus() != InputFocus::PlayerMovement {
+            return;
+        }
+        if !session.is_remote() && session.game_mode() == GameMode::Survival {
+            // Accumulate time once in the frame loop. A press may arrive
+            // before the first frame's asynchronous probe is available.
+            self.primary_held = true;
+        } else if session.break_target() {
+            self.render_bridge.sync_session(session);
+        }
+    }
+
+    const fn release_primary(&mut self) {
+        self.primary_held = false;
         if let AppScreen::InGame(session) = &mut self.app.screen {
-            if session.chat().is_open() {
-                return;
-            }
-            if primary {
-                if !session.is_remote()
-                    && session.game_mode() == GameMode::Survival
-                    && session.input_focus() == InputFocus::PlayerMovement
-                {
-                    self.primary_mouse_held = true;
-                    let step_dt = self.last_frame_seconds.clamp(1.0 / 60.0, 0.05);
-                    if matches!(
-                        session.step_mining_target(step_dt),
-                        MineOutcome::Harvested { .. }
-                    ) {
-                        self.render_bridge.sync_session(session);
-                    }
-                } else {
-                    let _ = session.break_target();
-                    self.render_bridge.sync_session(session);
-                }
-            } else if secondary {
-                let _ = session.interact_target();
-                self.render_bridge.sync_session(session);
-            }
+            session.reset_mining();
+        }
+    }
+
+    fn press_secondary(&mut self) {
+        if !self.interface_owns_input()
+            && let AppScreen::InGame(session) = &mut self.app.screen
+            && session.input_focus() == InputFocus::PlayerMovement
+            && session.interact_target()
+        {
+            self.render_bridge.sync_session(session);
         }
     }
 }
@@ -2826,6 +2891,252 @@ mod tests {
     use crate::settings::InputBindings;
     use std::time::Instant;
     use winit::keyboard::{Key, KeyCode, NamedKey, PhysicalKey};
+
+    #[test]
+    fn held_jump_swims_to_breathable_air_and_crouch_dives() {
+        use crate::app::{
+            AppScreen,
+            tests::{test_app, test_session},
+        };
+        use cosmos_core::{coord::WorldPos, voxel::Voxel};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let mut app = test_app(tmp.path());
+        let mut session = test_session(&app);
+        let mut feet = session.player_position();
+        feet.y += 4;
+        let water = session.materials().id_of("water").unwrap();
+        let air = session.materials().id_of("air").unwrap();
+        for y in -2..=7 {
+            let cell = WorldPos {
+                y: feet.y + y,
+                ..feet
+            };
+            let fluid = if y < 4 { water } else { air };
+            session
+                .world_mut()
+                .set_voxel_lazy(cell, Voxel::new(0, fluid, 255, 293.0, 101_325.0));
+        }
+        let body = super::PlayerBody::spawn_at(feet);
+        session.sync_player_body(&body);
+        assert!(session.survival_environment().head_submerged);
+        app.screen = AppScreen::InGame(session);
+        let mut client = super::ClientRuntime::new(app);
+        client.player_body = Some(body);
+        for (rising, frames) in [(true, 180), (false, 60)] {
+            client.held_movement.jump = rising;
+            client.held_movement.crouch = !rising;
+            for _ in 0..frames {
+                client.advance_player_body(1.0 / 60.0);
+            }
+            let AppScreen::InGame(session) = &mut client.app.screen else {
+                panic!()
+            };
+            let environment = session.survival_environment();
+            assert_eq!(environment.breathable_gas, rising);
+            assert_ne!(environment.head_submerged, rising);
+            assert!(!client.player_body.unwrap().is_flying());
+        }
+    }
+
+    #[test]
+    fn remote_swimming_sends_only_submerged_steps_with_headroom() {
+        use crate::app::{
+            AppScreen,
+            tests::{test_app, test_session},
+        };
+        use cosmos_core::{
+            coord::WorldPos, direction::Direction, identity::IdentityCode, voxel::Voxel,
+        };
+        use cosmos_net::ClientPacket;
+        let tmp = tempfile::tempdir().unwrap();
+        let mut app = test_app(tmp.path());
+        let mut session = test_session(&app);
+        session.configure_as_remote_client(IdentityCode::from_bytes([2; 8]));
+        let feet = session.player_position();
+        let at = |dy| WorldPos {
+            y: feet.y + dy,
+            ..feet
+        };
+        let water = session.materials().id_of("water").unwrap();
+        let air = session.materials().id_of("air").unwrap();
+        let stone = session.materials().id_of("stone").unwrap();
+        let liquid = Voxel::new(0, water, 255, 293.0, 101_325.0);
+        for dy in 0..=3 {
+            session.world_mut().set_voxel_lazy(at(dy), liquid);
+        }
+        session
+            .world_mut()
+            .set_voxel_lazy(at(2), Voxel::solid(stone));
+        session
+            .world_mut()
+            .set_voxel_lazy(at(4), Voxel::new(0, air, 255, 293.0, 101_325.0));
+        app.screen = AppScreen::InGame(session);
+        let mut client = super::ClientRuntime::new(app);
+        client.held_movement.jump = true;
+        for _ in 0..90 {
+            client.advance_player_body(1.0 / 60.0);
+        }
+        let AppScreen::InGame(session) = &mut client.app.screen else {
+            panic!()
+        };
+        assert_eq!(session.player_position(), feet);
+        assert_eq!(
+            session.drain_client_packets(),
+            [] as [cosmos_net::ClientPacket; 0]
+        );
+        session.world_mut().set_voxel_lazy(at(2), liquid);
+        for _ in 0..240 {
+            client.advance_player_body(1.0 / 60.0);
+        }
+        let AppScreen::InGame(session) = &mut client.app.screen else {
+            panic!()
+        };
+        assert_eq!(session.player_position(), at(3));
+        assert!(session.survival_environment().breathable_gas);
+        let packets = session.drain_client_packets();
+        assert_eq!(packets.len(), 3);
+        assert!(packets.iter().all(|p| matches!(
+            p,
+            ClientPacket::Input {
+                direction: Direction::PosY,
+                ..
+            }
+        )));
+        client.held_movement.jump = false;
+        client.held_movement.crouch = true;
+        for _ in 0..60 {
+            client.advance_player_body(1.0 / 60.0);
+        }
+        let AppScreen::InGame(session) = &mut client.app.screen else {
+            panic!()
+        };
+        assert!(session.survival_environment().head_submerged);
+        assert!(matches!(
+            session.drain_client_packets().first(),
+            Some(ClientPacket::Input {
+                direction: Direction::NegY,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn rebound_mining_and_placement_keys_respect_ui_focus() {
+        use crate::settings::InputBinding;
+        let controls = InputBindings {
+            primary_action: InputBinding::character('j'),
+            secondary_action: InputBinding::character('k'),
+            ..InputBindings::default()
+        };
+        for (key, action) in [
+            ("j", InputAction::BreakTarget),
+            ("k", InputAction::InteractTarget),
+        ] {
+            let key = Key::Character(key.into());
+            let resolve = |chat, modal, piloting| {
+                resolve_in_game_key_action_with_controls(&controls, chat, modal, piloting, &key)
+            };
+            assert_eq!(resolve(false, false, false), action);
+            assert_eq!(resolve(true, false, false), InputAction::None);
+            assert_eq!(resolve(false, true, false), InputAction::None);
+            assert_eq!(resolve(false, false, true), InputAction::None);
+        }
+    }
+
+    #[test]
+    fn pressed_primary_mines_a_visible_block_above_a_sill_and_stops_on_release() {
+        use crate::app::{
+            AppScreen,
+            tests::{test_app, test_session},
+        };
+        use crate::ingame::{InteractionProbeResult, InteractionTarget};
+        use cosmos_core::{coord::WorldPos, direction::Direction, voxel::Voxel};
+        use winit::event::MouseButton;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let mut app = test_app(tmp.path());
+        let mut session = test_session(&app);
+        let mut feet = session.player_position();
+        feet.y += 3;
+        let cell = |height: i64, dz: i64| WorldPos {
+            z: feet.z + dz,
+            y: feet.y + height,
+            ..feet
+        };
+        let wood = session.materials().id_of("wood").unwrap();
+        for height in 0..=2 {
+            for dz in -3..=0 {
+                session
+                    .world_mut()
+                    .set_voxel_lazy(cell(height, dz), Voxel::VACUUM);
+            }
+        }
+        let hit = cell(1, -3);
+        let place = cell(1, -2);
+        let sill = cell(0, -1);
+        let wall = cell(1, -1);
+        for pos in [hit, sill, wall] {
+            session.world_mut().set_voxel_lazy(pos, Voxel::solid(wood));
+        }
+        let body = super::PlayerBody::spawn_at(feet);
+        session.sync_player_body(&body);
+        let probe = || InteractionProbeResult {
+            hit: Some(InteractionTarget {
+                hit,
+                place,
+                face: Direction::PosZ,
+                material: wood,
+            }),
+        };
+        session.apply_probe(probe());
+        assert!(
+            session.target().is_none(),
+            "an eye-high wall occludes the block"
+        );
+        session.world_mut().set_voxel_lazy(wall, Voxel::VACUUM);
+        session.apply_probe(probe());
+        assert_eq!(session.target().unwrap().hit, hit);
+        app.screen = AppScreen::InGame(session);
+        let mut client = super::ClientRuntime::new(app);
+        client.handle_mouse_press(MouseButton::Left, false);
+        client.advance_mining_and_falling_blocks(1.0 / 60.0);
+        let AppScreen::InGame(session) = &client.app.screen else {
+            panic!()
+        };
+        let timer = session.mining_session();
+        let before = session.inventory().count_material(session.items(), wood);
+        assert!(timer.progress_fraction() > 0.0);
+        client.release_primary();
+        client.advance_mining_and_falling_blocks(timer.required_seconds);
+        let AppScreen::InGame(session) = &client.app.screen else {
+            panic!()
+        };
+        assert!(session.mining_session().target.is_none());
+        assert_eq!(session.world().voxels().get_voxel(hit).material, wood);
+        client.handle_mouse_press(MouseButton::Left, false);
+        let duration = std::time::Duration::from_secs_f32(timer.required_seconds);
+        let frame = std::time::Duration::from_secs_f32(1.0 / 60.0);
+        for _ in 0..=duration.as_nanos().div_ceil(frame.as_nanos()) {
+            let AppScreen::InGame(session) = &mut client.app.screen else {
+                panic!()
+            };
+            session.apply_probe(probe());
+            client.advance_mining_and_falling_blocks(frame.as_secs_f32());
+        }
+        let AppScreen::InGame(session) = &mut client.app.screen else {
+            panic!()
+        };
+        assert_eq!(session.world().voxels().get_voxel(hit).material, 0);
+        assert_eq!(session.world().voxels().get_voxel(sill).material, wood);
+        assert_eq!(
+            session.inventory().count_material(session.items(), wood),
+            before + 1
+        );
+        assert_eq!(session.take_break_effects().len(), 1);
+        session.apply_probe(probe());
+        assert!(session.target().is_none());
+    }
 
     /// Playing: the game gets everything. This is the case both faults broke
     /// -- egui claimed the keyboard from a focused widget and the pointer from

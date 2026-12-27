@@ -942,7 +942,7 @@ fn next_session_id() -> cosmos_net::SessionId {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use tempfile::TempDir;
 
     use super::{AppScreen, CosmosApp};
@@ -957,7 +957,7 @@ mod tests {
     use cosmos_compiled_assets as compiled_assets;
     use cosmos_planet::{GameWorld, SpawnArea};
 
-    fn test_app(save_dir: &std::path::Path) -> CosmosApp {
+    pub fn test_app(save_dir: &std::path::Path) -> CosmosApp {
         let planets = compiled_assets::planets();
         let biomes = compiled_assets::biomes();
         let vegetation = compiled_assets::vegetation();
@@ -1004,7 +1004,7 @@ mod tests {
         }
     }
 
-    fn test_session(app: &CosmosApp) -> InGameSession {
+    pub fn test_session(app: &CosmosApp) -> InGameSession {
         let active_planet = app
             .planets
             .get_by_name("start")

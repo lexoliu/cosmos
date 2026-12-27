@@ -96,6 +96,105 @@ const SWIM_BUOYANCY_FACTOR: f64 = 1.15;
 /// Linear fluid drag rate while submerged (`1/s`).
 const SWIM_DRAG_PER_SEC: f64 = 3.5;
 
+/// Length of the player's radial centreline in liquid, expressed as a fraction
+/// of standing height. The same sample controls swimming and breathing.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Immersion {
+    fraction: f64,
+    eye_underwater: bool,
+    up: DVec3,
+}
+
+impl Immersion {
+    /// Intersect the feet-to-crown segment with liquid cells. Offsets are
+    /// relative to the feet voxel, so distant planets retain sub-voxel precision.
+    /// `up` is the unit vector opposite local gravity.
+    #[must_use]
+    pub fn sample(
+        world: &VoxelWorld,
+        materials: &MaterialRegistry,
+        feet: WorldPos,
+        offset: Vec3,
+        up: DVec3,
+    ) -> Self {
+        let start = offset.as_dvec3();
+        let speed = up.abs();
+        // Same cardinal frame and X/Y/Z tie break as the rendered free surface.
+        let vertical = if speed.x >= speed.y.max(speed.z) {
+            0
+        } else {
+            usize::from(speed.z > speed.y) + 1
+        };
+        let mut fraction = 0.0;
+        let mut eye_underwater = false;
+        let delta = up * PLAYER_HEIGHT_M;
+        for (cell, span) in feet.ray_intervals(start.to_array(), delta.to_array()) {
+            let voxel = world.get_voxel(cell);
+            let liquid = |id| id != 0 && materials[id].phase_at_293k == Phase::Liquid;
+            let fill = if liquid(voxel.material) {
+                1.0
+            } else if voxel.material == 0 && voxel.fluid_level > 0 && liquid(voxel.fluid_type) {
+                cosmos_core::voxel::decode_liquid_fraction(voxel.fluid_level)
+            } else {
+                continue;
+            };
+            let relative = relative_position_m(feet, offset, cell)[vertical];
+            let bottom = if up[vertical] > 0.0 {
+                relative
+            } else {
+                1.0 - relative
+            };
+            let surface = (fill - bottom) / delta[vertical].abs();
+            let wet_end = surface.min(span.end);
+            fraction += (wet_end - span.start).max(0.0);
+            eye_underwater |=
+                (span.start..wet_end).contains(&(PLAYER_EYE_HEIGHT_M / PLAYER_HEIGHT_M));
+        }
+        Self {
+            fraction,
+            eye_underwater,
+            up,
+        }
+    }
+
+    /// Whether the waterline is above the player's eyes.
+    #[must_use]
+    pub const fn eye_underwater(self) -> bool {
+        self.eye_underwater
+    }
+
+    /// Retain ground control in water shallower than the lower shin.
+    #[must_use]
+    pub fn swimming(self) -> bool {
+        self.fraction > 0.15
+    }
+
+    /// Integrate radial buoyancy, stroke input and fluid drag over a physics
+    /// substep. Tangent input is in units of full swim effort.
+    #[must_use]
+    pub fn swim_velocity(
+        self,
+        velocity: DVec3,
+        tangent: DVec3,
+        vertical: f64,
+        gravity_mps2: f64,
+        dt: f64,
+    ) -> DVec3 {
+        // Exact solution for constant acceleration and linear drag during dt.
+        // Up/down strokes use 60% of the horizontal acceleration budget.
+        let lift = gravity_mps2 * (self.fraction * SWIM_BUOYANCY_FACTOR - 1.0)
+            + vertical * (0.6 * SWIM_ACCEL_MPS2);
+        let radial = velocity.dot(self.up);
+        let sideways = velocity - self.up * radial;
+        let radial_step = -(-SWIM_DRAG_PER_SEC * dt).exp_m1();
+        let rising = radial + (lift / SWIM_DRAG_PER_SEC - radial) * radial_step;
+        let response = SWIM_ACCEL_MPS2 / SWIM_MAX_SPEED_MPS;
+        let damping = response + SWIM_DRAG_PER_SEC;
+        let terminal = tangent * (SWIM_ACCEL_MPS2 / damping);
+        sideways + (terminal - sideways) * -(-damping * dt).exp_m1() + self.up * rising
+    }
+}
+
 /// Maximum substep duration in SI seconds to prevent tunnelling across thin walls.
 const MAX_SUBSTEP_DT_S: f64 = 0.025;
 
@@ -531,10 +630,10 @@ impl PlayerBody {
         self.resolve_penetration(world, materials);
 
         // 3. Detect fluid immersion and climbing contact.
-        let (submersion, head_submerged) = self.sample_fluid_submersion(world, materials);
-        self.movement.head_submerged = head_submerged;
-        self.movement.swimming = !in_zero_g && submersion > 0.15;
-        outcome.submersion_fraction = submersion;
+        let immersion = Immersion::sample(world, materials, self.voxel, self.offset, self.up);
+        self.movement.head_submerged = immersion.eye_underwater();
+        self.movement.swimming = !in_zero_g && immersion.swimming();
+        outcome.submersion_fraction = immersion.fraction as f32;
 
         let wants_climb = !in_zero_g
             && !self.movement.swimming
@@ -631,63 +730,44 @@ impl PlayerBody {
         } else {
             1.0
         };
-        let target_speed = if self.movement.swimming {
-            SWIM_MAX_SPEED_MPS * speed_scale
-        } else {
-            BASE_WALK_SPEED_MPS * speed_scale * sprint_scale
-        };
-
         let tangent_input =
             self.forward * f64::from(input.forward) + self.right * f64::from(input.right);
-        let tangent_input_len = tangent_input.length();
-        let desired_tangent_vel = if tangent_input_len > 1e-6 {
-            (tangent_input / tangent_input_len) * (target_speed * tangent_input_len.min(1.0))
-        } else {
-            DVec3::ZERO
-        };
+        let effort = tangent_input.clamp_length_max(1.0) * speed_scale;
 
         // Decompose velocity into radial and tangent components.
         let mut v_radial = self.velocity.dot(self.up);
         let mut v_tangent = self.velocity - self.up * v_radial;
 
-        let accel = if self.movement.swimming {
-            SWIM_ACCEL_MPS2
-        } else if self.movement.grounded || self.movement.climbing {
-            GROUND_ACCEL_MPS2
-        } else {
-            AIR_ACCEL_MPS2
-        };
-        let blend = (accel * dt).min(1.0);
-        v_tangent += (desired_tangent_vel - v_tangent) * blend;
-
         let mut jumped_this_step = false;
-        if self.movement.climbing {
+        if self.movement.swimming {
             self.movement.grounded = false;
-            v_radial = CLIMB_SPEED_MPS * speed_scale.max(0.25);
-        } else if self.movement.swimming {
-            self.movement.grounded = false;
-            let buoyancy = gravity_mag * f64::from(submersion) * SWIM_BUOYANCY_FACTOR;
-            let swim_vert = if input.jump {
-                SWIM_ACCEL_MPS2 * 0.6
-            } else if input.crouch {
-                -SWIM_ACCEL_MPS2 * 0.6
-            } else {
-                0.0
-            };
-            v_radial += (buoyancy - gravity_mag + swim_vert) * dt;
-            let drag = (1.0 - SWIM_DRAG_PER_SEC * dt).clamp(0.0, 1.0);
-            v_radial *= drag;
-            v_tangent *= drag;
+            let vertical = f64::from(input.jump) - f64::from(input.crouch);
+            let velocity =
+                immersion.swim_velocity(self.velocity, effort, vertical, gravity_mag, dt);
+            v_radial = velocity.dot(self.up);
+            v_tangent = velocity - self.up * v_radial;
         } else {
-            if jump_pressed && self.movement.grounded && modifiers.can_jump {
-                let jump_scale = f64::from(modifiers.jump_multiplier.clamp(0.0, 1.0));
-                if jump_scale > 0.0 {
-                    v_radial = BASE_JUMP_SPEED_MPS * jump_scale;
-                    self.movement.grounded = false;
-                    jumped_this_step = true;
+            let accel = if self.movement.grounded || self.movement.climbing {
+                GROUND_ACCEL_MPS2
+            } else {
+                AIR_ACCEL_MPS2
+            };
+            let desired = effort * (BASE_WALK_SPEED_MPS * sprint_scale);
+            v_tangent += (desired - v_tangent) * (accel * dt).min(1.0);
+            if self.movement.climbing {
+                self.movement.grounded = false;
+                v_radial = CLIMB_SPEED_MPS * speed_scale.max(0.25);
+            } else {
+                if jump_pressed && self.movement.grounded && modifiers.can_jump {
+                    let jump_scale = f64::from(modifiers.jump_multiplier.clamp(0.0, 1.0));
+                    if jump_scale > 0.0 {
+                        v_radial = BASE_JUMP_SPEED_MPS * jump_scale;
+                        self.movement.grounded = false;
+                        jumped_this_step = true;
+                    }
                 }
+                v_radial = (v_radial - gravity_mag * dt).max(-MAX_FALL_SPEED_MPS);
             }
-            v_radial = (v_radial - gravity_mag * dt).max(-MAX_FALL_SPEED_MPS);
         }
 
         self.velocity = v_tangent + self.up * v_radial;
@@ -977,40 +1057,6 @@ impl PlayerBody {
         let (probe_v, probe_o) =
             normalise_pos(self.voxel, self.offset.as_dvec3() - self.up * probe_dist);
         intersects_solid_capsule(world, materials, probe_v, probe_o, self.up)
-    }
-
-    /// Samples fluid submersion fraction (`0.0..=1.0`) and whether the head is submerged.
-    fn sample_fluid_submersion(
-        &self,
-        world: &VoxelWorld,
-        materials: &MaterialRegistry,
-    ) -> (f32, bool) {
-        let feet = self.sample_fluid_at_height(world, materials, 0.20);
-        let torso = self.sample_fluid_at_height(world, materials, 0.90);
-        let head = self.sample_fluid_at_height(world, materials, PLAYER_EYE_HEIGHT_M);
-        let avg = (feet + torso + head) / 3.0;
-        (avg, head > 0.25)
-    }
-
-    fn sample_fluid_at_height(
-        &self,
-        world: &VoxelWorld,
-        materials: &MaterialRegistry,
-        height_m: f64,
-    ) -> f32 {
-        let (vpos, _) = normalise_pos(self.voxel, self.offset.as_dvec3() + self.up * height_m);
-        let voxel = world.get_voxel(vpos);
-        if voxel.fluid_level > 0 {
-            return f32::from(voxel.fluid_level) / 255.0;
-        }
-        if voxel.material != 0
-            && materials
-                .get(voxel.material)
-                .is_some_and(|def| def.phase_at_293k == Phase::Liquid)
-        {
-            return 1.0;
-        }
-        0.0
     }
 
     /// Checks whether a climbable solid surface sits immediately ahead along local `forward`.

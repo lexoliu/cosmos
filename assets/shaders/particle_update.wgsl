@@ -103,7 +103,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (any(floor(pos) != floor(next_pos))) {
         let travel = length(vel) * dt;
         let direction = vel / length(vel);
-        let hit = trace_static_scene_solid(pos, direction, travel);
+        let hit = trace_static_scene_vis(pos, direction, travel, false);
         if (hit.hit) {
             if (p.phys.w <= 0.01 || hit.distance <= 0.0) {
                 kill_particle(slot);

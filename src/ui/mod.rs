@@ -84,6 +84,8 @@ pub fn draw_screen_ui(
                     friends: &friends,
                     local_identity_code,
                     local_pubkey,
+                    controls: app.settings.controls,
+                    gamepad: app.settings.gamepad,
                     crosshair_style,
                     gameplay_settings,
                 },

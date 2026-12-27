@@ -37,13 +37,17 @@ fn clear_interaction_probe() {
     interaction_probe.place_z = 0;
     interaction_probe.face = 0u;
     interaction_probe.material = 0u;
+    interaction_probe.hit_offset_x = 0.0;
+    interaction_probe.hit_offset_y = 0.0;
+    interaction_probe.hit_offset_z = 0.0;
 }
 
 /// Trace down the unjittered view axis and record what the player is looking at,
 /// so the client can target a block without re-tracing on the CPU.
 fn update_interaction_probe() {
     clear_interaction_probe();
-    let hit = trace_scene_solid(camera_origin(), forward_dir(), PROBE_MAX_DISTANCE);
+    // The free surface is visible, but only the solid behind it can be mined.
+    let hit = trace_scene_solid(camera_origin(), forward_dir(), PROBE_MAX_DISTANCE, true);
     if (!hit.hit) {
         return;
     }
@@ -58,6 +62,15 @@ fn update_interaction_probe() {
     interaction_probe.place_z = place.z;
     interaction_probe.face = face_id(hit_normal);
     interaction_probe.material = hit.material;
+    // Subtract integer coordinates before adding sub-voxel offsets so
+    // the contact stays on the selected face even far from the origin.
+    let base = vec3<i32>(params.camera_x, params.camera_y, params.camera_z);
+    let eye = vec3<f32>(params.camera_frac_x, params.camera_frac_y, params.camera_frac_z);
+    let contact = clamp(vec3<f32>(base - hit_voxel) + eye + forward_dir() * hit.distance,
+                        vec3<f32>(0.0), vec3<f32>(1.0));
+    interaction_probe.hit_offset_x = contact.x;
+    interaction_probe.hit_offset_y = contact.y;
+    interaction_probe.hit_offset_z = contact.z;
     interaction_probe.has_hit = 1u;
 }
 

@@ -46,6 +46,50 @@ pub struct LocalPos {
 }
 
 impl WorldPos {
+    /// Visit the cells crossed by a segment in order, with each interval
+    /// expressed as a fraction of the segment. The start is relative to this
+    /// voxel, in [0, 1) on each axis. Coincident boundary crossings advance
+    /// together so merely grazing an edge never enters a neighbouring cell.
+    pub fn ray_intervals(
+        self,
+        offset: [f64; 3],
+        delta: [f64; 3],
+    ) -> impl Iterator<Item = (Self, std::ops::Range<f64>)> {
+        let mut cell = [self.x, self.y, self.z];
+        let step = delta.map(|d| if d < 0.0 { -1 } else { 1 });
+        let stride = delta.map(|d| d.abs().recip());
+        let mut crossing: [f64; 3] = std::array::from_fn(|i| {
+            if delta[i] > 0.0 {
+                (1.0 - offset[i]) / delta[i]
+            } else if delta[i] < 0.0 {
+                -offset[i] / delta[i]
+            } else {
+                f64::INFINITY
+            }
+        });
+        let mut next_entry = Some(0.0);
+        std::iter::from_fn(move || {
+            while let Some(enter) = next_entry.take() {
+                let [x, y, z] = cell;
+                let leave = crossing[0].min(crossing[1]).min(crossing[2]).min(1.0);
+                let span = enter..leave;
+                if leave < 1.0 {
+                    next_entry = Some(leave);
+                    for i in 0..3 {
+                        if crossing[i] <= leave {
+                            cell[i] += step[i];
+                            crossing[i] += stride[i];
+                        }
+                    }
+                }
+                if !span.is_empty() {
+                    return Some((Self { x, y, z }, span));
+                }
+            }
+            None
+        })
+    }
+
     /// Splits this global voxel position into its containing [`ChunkCoord`] and [`LocalPos`].
     ///
     /// # Panics
@@ -132,6 +176,37 @@ impl LocalPos {
 mod tests {
     use super::{CHUNK_SIZE_I64, CHUNK_VOLUME, LocalPos, WorldPos};
     use proptest::prelude::*;
+
+    #[test]
+    fn ray_intervals_cross_edges_and_negative_boundary_starts_without_side_cells() {
+        let origin = WorldPos {
+            x: 1_i64 << 55,
+            y: -2,
+            z: 0,
+        };
+        let ray = origin
+            .ray_intervals([0.5, 0.5, 0.0], [2.0, -2.0, -1.0])
+            .collect::<Vec<_>>();
+        assert_eq!(ray.len(), 3);
+        for ((cell, span), (i, expected)) in
+            ray.into_iter()
+                .zip([(0, 0.0..0.25), (1, 0.25..0.75), (2, 0.75..1.0)])
+        {
+            assert_eq!(
+                cell,
+                WorldPos {
+                    x: origin.x + i,
+                    y: origin.y - i,
+                    z: -1
+                }
+            );
+            assert_eq!(span, expected);
+        }
+        let straight = origin
+            .ray_intervals([0.0; 3], [1.0, 0.0, 0.0])
+            .collect::<Vec<_>>();
+        assert_eq!(straight, [(origin, 0.0..1.0)]);
+    }
 
     const MIN_WORLD_COMPONENT: i64 = i32::MIN as i64 * CHUNK_SIZE_I64;
     const MAX_WORLD_COMPONENT: i64 = i32::MAX as i64 * CHUNK_SIZE_I64 + (CHUNK_SIZE_I64 - 1);

@@ -147,7 +147,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 
     // Unified half-resolution bilateral upsample for GI, specular reflections,
     // and subsurface scattering (reads 8 B/texel `half_nd_in` once per tap).
-    let need_reflect = metallic > 0.0 || material_roughness_of(material) < 0.5;
+    let need_reflect = traces_reflection(metallic, roughness);
     let need_sss = material_subsurface_of(material) > 0.01 && !crystal_boundary(normal_material.w);
     let half_lit = upsample_half_lighting(coord, pos_depth.w, geometric, abs(dot(geometric, v)), need_reflect, need_sss);
 

@@ -334,12 +334,12 @@ fn run_initial_temporal(gid: vec2<u32>, coord: vec2<i32>) -> bool {
 }
 
 fn cache_surface(coord: vec2<i32>, pd: vec4<f32>, nm: vec4<u32>, geom_n: vec3<f32>,
-                 v: vec3<f32>, need_normal: bool) -> ProceduralSurface {
+                 v: vec3<f32>) -> ProceduralSurface {
     let slot = unpack_gbuffer_body_slot(nm.w);
     let body = select(SCENE_NO_BODY, slot - 1u, slot != 0u);
     let submerged = (params.scene_flags & SCENE_SUBMERGED) != 0u;
     let proc = evaluate_hit(unpack_gbuffer_material(nm.w), pd.xyz, geom_n, v, pd.w,
-                            body, need_normal || submerged, submerged);
+                            body, submerged);
     textureStore(surface_out, coord, pack_surface(proc.albedo, proc.roughness, proc.normal));
     return proc;
 }
@@ -355,7 +355,7 @@ fn submerged_material(@builtin(global_invocation_id) gid: vec3<u32>) {
     let pd = textureLoad(pos_depth_in, coord, 0);
     let nm = textureLoad(normal_material_in, coord, 0);
     if (pd.w > 0.0 && unpack_gbuffer_material(nm.w) != 0u) {
-        _ = cache_surface(coord, pd, nm, restir_safe_normal(nm.xyz), normalize(-pd.xyz), true);
+        _ = cache_surface(coord, pd, nm, restir_safe_normal(nm.xyz), normalize(-pd.xyz));
     }
 }
 
@@ -393,8 +393,9 @@ fn run_spatial_and_resolve(gid: vec2<u32>, coord: vec2<i32>) {
         }
     }
     let v = normalize(-pd.xyz);
-    let need_normal = has_sun || has_emissives || material_metallic_of(material) > 0.0 || material_roughness_of(material) < 0.5;
-    let proc = cache_surface(coord, pd, nm, geom_n, v, need_normal);
+    // A film of water or a polished facet can reflect the sky even on
+    // the unlit side of a nominally matte material.
+    let proc = cache_surface(coord, pd, nm, geom_n, v);
     if (!has_sun && !has_emissives) {
         textureStore(di_out, coord, vec4<f32>(0.0, 0.0, 0.0, 1.0));
         return;

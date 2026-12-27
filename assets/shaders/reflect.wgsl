@@ -89,7 +89,7 @@ fn trace_reflection_radiance(
     if (allow_second_bounce) {
         let hit_rough = material_roughness_of(hit.material);
         let hit_metal = material_metallic_of(hit.material);
-        if (hit_metal > 0.0 || hit_rough < 0.5) {
+        if (traces_reflection(hit_metal, hit_rough)) {
             let hit_n = normalize(vec3<f32>(hit.normal));
             let hit_v = -dir;
             let hit_f0 = surface_f0(hit.material, bounce_color(hit, hit_world, hit_n));
@@ -141,12 +141,11 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 
     let normal_material = textureLoad(normal_material_in, read, 0);
     let surface_material = unpack_gbuffer_material(normal_material.w);
-    let roughness = material_roughness_of(surface_material);
+    let surface = unpack_surface(textureLoad(surface_in, read, 0).xy);
     let metallic = material_metallic_of(surface_material);
 
     // The water pass traces its own wave-normal reflection.
-    if (is_liquid_water(surface_material)
-        || !(metallic > 0.0 || roughness < 0.5)) {
+    if (is_liquid_water(surface_material) || !traces_reflection(metallic, surface.roughness)) {
         textureStore(reflect_out, coord, vec4<f32>(0.0));
         return;
     }
@@ -156,14 +155,12 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let v = -ray_dir;
     let surface_world = camera_origin() + pos_depth.xyz;
 
-    let surface = unpack_surface(textureLoad(surface_in, read, 0).xy);
     let n = surface.normal;
-    let eff_roughness = surface.roughness;
     let f0 = surface_f0(surface_material, surface.color);
 
     // STBN-driven GGX VNDF importance sampling.
     let u = stbn_vec2(gid.xy, params.frame_index, 2u);
-    let sample = sample_ggx_vndf(n, v, eff_roughness, u);
+    let sample = sample_ggx_vndf(n, v, surface.roughness, u);
     let n_dot_v = max(dot(n, v), 1e-4);
     let v_dot_h = max(dot(v, sample.h), 0.0);
     let allow_second_bounce = params.reflection_bounces >= 2u;
@@ -192,7 +189,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 
     let fresnel = F_Schlick(v_dot_h, f0);
     let single_scatter = select(vec3<f32>(0.0), fresnel * sample.weight_g, valid_ss);
-    let multi_scatter = kulla_conty_indirect_ms(n_dot_v, eff_roughness, f0);
+    let multi_scatter = kulla_conty_indirect_ms(n_dot_v, surface.roughness, f0);
     let contribution = max((single_scatter + multi_scatter) * li, vec3<f32>(0.0));
 
     textureStore(reflect_out, coord, vec4<f32>(contribution, 1.0));

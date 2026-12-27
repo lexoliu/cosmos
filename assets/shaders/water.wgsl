@@ -93,7 +93,7 @@ fn shade_water_bed(
     let n_dot_l = max(dot(n, beam.direction), 0.0);
     let depth = max(0.0, -dot(ray_dir, r_hat) * d);
     var direct = vec3<f32>(0.0);
-    if (any(sun_vis.rgb > vec3<f32>(0.0))) {
+    if (n_dot_l > 0.0 && any(sun_vis.rgb > vec3<f32>(0.0))) {
         let gain = caustic_gain(hit_pos, r_hat, beam.direction, sun_vis.w);
         let brdf = surface_brdf(n, -ray_dir, beam.direction, body_color, surface.roughness, f0);
         direct = brdf * beam.irradiance * sun_vis.rgb * (n_dot_l * gain);
@@ -171,12 +171,13 @@ fn shade_submerged(hit: RayHit, origin: vec3<f32>, view: vec3<f32>,
     let spread = select(IOR_AIR / IOR_WATER, 1.0, SUBMERGED);
     var weight = vec3<f32>(1.0);
     var radiance = vec3<f32>(0.0);
+    let beam = refracted_sun(up, sun_dir());
     // Two internal reflections span both sides of a single water column.
     for (var bounce = 0u; bounce < 2u; bounce += 1u) {
         if (!current.hit || current.material != 0u) {
             break;
         }
-        let volume = water_segment(current.distance, dir, up, refracted_sun(up, sun_dir()), visibility);
+        let volume = water_segment(current.distance, dir, up, beam, visibility);
         radiance += weight * volume.scatter;
         weight *= volume.transmission;
         footprint_distance += spread * current.distance;
@@ -193,9 +194,8 @@ fn shade_submerged(hit: RayHit, origin: vec3<f32>, view: vec3<f32>,
         current = trace_water_medium(point, dir, MAX_WATER_TRACE_DIST);
     }
     if (current.hit && current.material == 0u) {
-        return radiance + weight * water_segment(current.distance, dir, up, refracted_sun(up, sun_dir()), visibility).scatter;
+        return radiance + weight * water_segment(current.distance, dir, up, beam, visibility).scatter;
     }
-    let beam = refracted_sun(up, sun_dir());
     let transmission = bed_visibility(current, point, dir, beam);
     // A reflected or refracted path has no primary surface cache.
     var surface: Surface;
@@ -203,7 +203,7 @@ fn shade_submerged(hit: RayHit, origin: vec3<f32>, view: vec3<f32>,
         let relative = (point - camera_origin()) + dir * current.distance;
         let sample = evaluate_hit(current.material, relative, current.normal, -dir,
                                   footprint_distance + spread * current.distance,
-                                  current.body_index, true, true);
+                                  current.body_index, true);
         surface = Surface(sample.albedo, sample.roughness, sample.normal);
     }
     return radiance + weight * shade_water_bed(current, point, dir, up, visibility, beam, transmission, surface);
@@ -289,7 +289,7 @@ fn publish_path(q: SampleGroup, pos: vec3<f32>, face: vec3<f32>, kind: u32,
     }
 }
 
-fn submerged_radiance(q: SampleGroup, origin: vec3<f32>) -> vec3<f32> {
+fn submerged_radiance(q: SampleGroup, origin: vec3<f32>, nm: vec4<u32>) -> vec3<f32> {
     let view = view_ray(jittered_screen_uv(q.pixel));
     let r_hat = radial_up_at(origin);
     let sun = sun_dir();
@@ -300,7 +300,6 @@ fn submerged_radiance(q: SampleGroup, origin: vec3<f32>) -> vec3<f32> {
     }
     // The primary pass already found the first boundary, including its
     // body slot. Reconstruct the terrain cell in camera-relative metres.
-    let nm = textureLoad(normal_material_in, q.pixel, 0);
     let n = decode_normal(nm.xyz);
     let eye = vec3<f32>(params.camera_frac_x, params.camera_frac_y, params.camera_frac_z);
     let voxel = scene_camera_voxel() + vec3<i32>(floor(eye + pd.xyz - n * 0.0005));
@@ -344,7 +343,8 @@ fn submerged_radiance(q: SampleGroup, origin: vec3<f32>) -> vec3<f32> {
             let tir_hit = trace_water_medium(tir_origin, r_tir, MAX_WATER_TRACE_DIST);
             light.reflected = shade_submerged(tir_hit, tir_origin, r_tir, surf_up, cam_light);
             if (kind == TRANSMITTED_PATH) {
-                light.refracted = trace_water_above_surface(exit_pos, refr_primary, -n_down, surf_up, true);
+                // The wave bends the ray. Cross the same voxel face as the reference path.
+                light.refracted = trace_water_above_surface(exit_pos, refr_primary, -hit.normal, surf_up, true);
             }
             if (!rim) {
                 publish_path(q, pos, hit.normal, kind, n_down, light);
@@ -470,9 +470,8 @@ fn filtered_light(q: SampleGroup, pos: vec3<f32>, face: vec3<f32>, kind: u32,
     return light;
 }
 
-fn surface_radiance(q: SampleGroup) -> vec3<f32> {
+fn surface_radiance(q: SampleGroup, normal_material: vec4<u32>) -> vec3<f32> {
     let coord = vec2<i32>(q.pixel);
-    let normal_material = textureLoad(normal_material_in, coord, 0);
     let pos_depth = textureLoad(pos_depth_in, coord, 0);
     let view = pos_depth.xyz / pos_depth.w;
     let r_hat = radial_up_at(camera_origin() + pos_depth.xyz);
@@ -612,7 +611,7 @@ fn trace_crystal(pd: vec4<f32>, geometric: vec3<f32>, entry_face: vec3<f32>, fir
                 }
                 continue;
             }
-            let finish = evaluate_hit(next, pos - origin, geom, -dir, footprint, hit.body_index, true, water);
+            let finish = evaluate_hit(next, pos - origin, geom, -dir, footprint, hit.body_index, water);
             if (terrain_crystal(hit)) {
                 face = crystal_normal(dir, geom, finish.normal);
                 frost = ice_frost(next, finish.albedo, finish.roughness);
@@ -788,10 +787,10 @@ fn main(
             if (crystal_boundary(nm.w)) {
                 continue;
             }
-            let rgb = submerged_radiance(q, origin);
+            let rgb = submerged_radiance(q, origin, nm);
             textureStore(hdr_out, coord, vec4<f32>(half_radiance(rgb), 1.0));
         } else if (is_liquid_water(unpack_gbuffer_material(nm.w))) {
-            let color = surface_radiance(q);
+            let color = surface_radiance(q, nm);
             textureStore(hdr_out, coord, vec4<f32>(half_radiance(color), 1.0));
         } else {
             textureStore(hdr_out, coord, textureLoad(hdr_in, coord, 0));

@@ -99,6 +99,12 @@ fn crystal_boundary(packed: u32) -> bool {
     return unpack_gbuffer_body_slot(packed) == 0u && is_crystal(unpack_gbuffer_material(packed));
 }
 
+// Evaluate the finish seen by the camera, including a film on wet
+// sediment. The reflection pass and its full-resolution resolve must agree.
+fn traces_reflection(metallic: f32, roughness: f32) -> bool {
+    return metallic > 0.0 || roughness < 0.5;
+}
+
 fn surface_diffuse(packed: u32, albedo: vec3<f32>, metallic: f32) -> vec3<f32> {
     return select(albedo * (1.0 - metallic), vec3<f32>(0.0), crystal_boundary(packed));
 }

@@ -196,7 +196,7 @@ Reproject each reservoir with the motion vector and validate the previous surfac
 
 ### Reflections — `reflect.wgsl`
 
-- Trigger: `metallic > 0.0 || roughness < 0.5`.
+- Trace when `metallic > 0.0 || roughness < 0.5`. Both tracing and reconstruction use the resolved surface roughness, including the water film on a damp bank.
 - **Default half resolution** (including Ultra preset).
 - **GGX importance sampling**: STBN-driven random values sample microfacet normal H → reflection direction `R = reflect(-V, H)`. Naturally produces sharp reflections on smooth surfaces, blurry on rough surfaces.
 - **Fresnel weighting**: `F_Schlick(VdotH, F0)` controls reflection intensity. Dielectrics (glass, water) reflect strongly at grazing angles.

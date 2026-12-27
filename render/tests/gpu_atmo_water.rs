@@ -1648,19 +1648,34 @@ fn water_wets_a_sand_bank_higher_than_gravel_and_rises_further_in_low_gravity() 
         let traced = reference
             .render_presenter_scene(d, q, &presenter, &config)
             .expect("complete reference frame");
-        [
-            central_luminance(&live, w, h),
-            central_luminance(&traced.pixels, w, h),
-        ]
+        let (rw, rh, reflected) = presenter.render_and_readback_reflect_raw(d, q);
+        // The first row below centre sees the bank eight centimetres
+        // above the water. Only the damp film should reflect the sky.
+        let glint = mean_rgb(&reflected, rw, rw / 2 - 4, rh / 2, rw / 2 + 4, rh / 2 + 1);
+        (
+            [
+                central_luminance(&live, w, h),
+                central_luminance(&traced.pixels, w, h),
+            ],
+            cosmos_render::reference::luminance(glint),
+        )
     };
     // The centre is 12 cm above the water. At Earth gravity the fringe
     // reaches roughly 30 cm in sand but only 5 cm in coarse gravel.
     let sand = cosmos_render::MATERIAL_FLAG_SAND_RIPPLE;
     let gravel = cosmos_render::MATERIAL_FLAG_GRAVEL_COBBLE;
-    let wet = bank(sand, 9.81);
-    let dry = bank(sand, 50.0);
-    let stones = bank(gravel, 9.81);
-    let lunar = bank(gravel, 1.62);
+    let (wet, wet_glint) = bank(sand, 9.81);
+    let (dry, dry_glint) = bank(sand, 50.0);
+    let (stones, gravel_glint) = bank(gravel, 9.81);
+    let (lunar, lunar_glint) = bank(gravel, 1.62);
+    assert!(
+        wet_glint > 0.0 && lunar_glint > 0.0,
+        "wet sand {wet_glint}, gravel {lunar_glint}"
+    );
+    assert!(
+        dry_glint < f32::EPSILON && gravel_glint < f32::EPSILON,
+        "dry sand {dry_glint}, gravel {gravel_glint}"
+    );
     for path in 0..2 {
         assert!(
             wet[path] < dry[path] * 0.93,

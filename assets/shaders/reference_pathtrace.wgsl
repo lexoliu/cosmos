@@ -330,7 +330,7 @@ fn trace_path(pixel: vec2<u32>, sample_idx: u32) -> vec3<f32> {
             var face = geometric;
             if (entering_crystal) {
                 let finish = evaluate_hit(material, hit_pos - camera_origin(), geometric, -ray_dir,
-                                          footprint_distance, hit.body_index, true, submerged);
+                                          footprint_distance, hit.body_index, submerged);
                 face = crystal_normal(ray_dir, geometric, finish.normal);
                 ice_layer = ice_frost(material, finish.albedo, finish.roughness);
             } else if (submerged || medium == 0u) {
@@ -372,7 +372,7 @@ fn trace_path(pixel: vec2<u32>, sample_idx: u32) -> vec3<f32> {
         }
         let metallic = material_metallic_of(material);
         let v = -ray_dir;
-        let surface = evaluate_hit(material, hit_pos - scene_camera_origin(), geometric, v, footprint_distance, hit.body_index, true, submerged);
+        let surface = evaluate_hit(material, hit_pos - scene_camera_origin(), geometric, v, footprint_distance, hit.body_index, submerged);
         let albedo = surface.albedo;
         let roughness = surface.roughness;
         let n = surface.normal;

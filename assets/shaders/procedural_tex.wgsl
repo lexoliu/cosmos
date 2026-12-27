@@ -406,7 +406,7 @@ fn procedural_normal_3d(
 // Birch sheds its papery outer bark in horizontal strips, interrupted by
 // short, dark lenticels. The cut face shares the timber end-grain model.
 fn birch_surface(color: vec3<f32>, rough: f32, p: vec3<f32>, n: vec3<f32>,
-                 fine: f32, detail: f32, normals: bool) -> ProceduralSurface {
+                 fine: f32, detail: f32) -> ProceduralSurface {
     let ff = face_frame(p, n);
     let plate = value_noise_2d_grad(ff.uv * vec2<f32>(2.0, 5.0) + ff.slice);
     let uv = vec2<f32>(ff.uv.x, ff.uv.y + plate.x * 0.03);
@@ -417,18 +417,15 @@ fn birch_surface(color: vec3<f32>, rough: f32, p: vec3<f32>, n: vec3<f32>,
     let scar = max(slit, seam);
     let paper = color * mix(0.80, 1.10, plate.x);
     let albedo = mix(paper, vec3<f32>(0.064, 0.042, 0.029), scar);
-    var normal = n;
-    if (normals) {
-        let grad = -peel.yz * vec2<f32>(0.22, 1.0) - pores.yz * vec2<f32>(0.14, 1.0) * fine;
-        normal = apply_tangent_grad_normal(n, ff.t, ff.b, grad, 0.09 * detail, 0.30);
-    }
+    let grad = -peel.yz * vec2<f32>(0.22, 1.0) - pores.yz * vec2<f32>(0.14, 1.0) * fine;
+    let normal = apply_tangent_grad_normal(n, ff.t, ff.b, grad, 0.09 * detail, 0.30);
     return ProceduralSurface(albedo, mix(rough, 0.96, scar), normal, 1.0 - scar);
 }
 
 // Water-storing ribs meet in a radial rosette at the growing tip. Stagger
 // the areoles along the ridges and band-limit the spines to close views.
 fn cactus_surface(color: vec3<f32>, rough: f32, p: vec3<f32>, n: vec3<f32>,
-                  fine: f32, detail: f32, normals: bool) -> ProceduralSurface {
+                  fine: f32, detail: f32) -> ProceduralSurface {
     let ff = face_frame(p, n);
     let bloom = value_noise_2d_grad(ff.uv * 3.0 + ff.slice);
     let wax = color * mix(0.83, 1.13, bloom.x);
@@ -444,12 +441,9 @@ fn cactus_surface(color: vec3<f32>, rough: f32, p: vec3<f32>, n: vec3<f32>,
     let spot = vec2<f32>(fract(across + 0.5) - 0.5, fract(row) - 0.5);
     let areole = select(1.0 - smoothstep(0.055, 0.14, length(spot)), 0.0, crown) * fine;
     let albedo = mix(wax * mix(0.55, 1.12, ridge), vec3<f32>(0.64, 0.52, 0.29), areole);
-    var normal = n;
-    if (normals) {
-        let tangent = select(vec2<f32>(1.0, 0.0), vec2<f32>(-r.y, r.x) / max(length(r), 0.08), crown);
-        normal = apply_tangent_grad_normal(n, ff.t, ff.b, -sin(phase) * tangent,
-            0.44 * detail, 0.48);
-    }
+    let tangent = select(vec2<f32>(1.0, 0.0), vec2<f32>(-r.y, r.x) / max(length(r), 0.08), crown);
+    let normal = apply_tangent_grad_normal(n, ff.t, ff.b, -sin(phase) * tangent,
+        0.44 * detail, 0.48);
     return ProceduralSurface(albedo, mix(rough, 0.88, areole), normal, ridge);
 }
 
@@ -462,7 +456,6 @@ fn evaluate_wood_bark_surface(
     geom_n: vec3<f32>,
     view_dir: vec3<f32>,
     distance: f32,
-    compute_normal: bool,
 ) -> ProceduralSurface {
     let n_dot_v = max(dot(geom_n, view_dir), 0.05);
     let footprint = 2.0 * pixel_radius_m(distance) / n_dot_v;
@@ -495,7 +488,7 @@ fn evaluate_wood_bark_surface(
         let bark_edge = base_albedo * vec3<f32>(0.40, 0.35, 0.31);
         let final_albedo = mix(ring_col, bark_edge, outer_bark_mask);
         var end_n = geom_n;
-        if (compute_normal && bark_fade > 1e-3) {
+        if (bark_fade > 1e-3) {
             let ff = face_frame(world_pos, geom_n);
             let micro = fbm_2d_grad(ff.uv * 16.0, fine_fade, fine_fade);
             let ring_slope = cos(ring_phase) * local_xz / max(radius, 1e-4) * 0.45;
@@ -549,17 +542,14 @@ fn evaluate_wood_bark_surface(
     let threads = (fibres.x - 0.5) * fibres_w;
     let flute = (fluting.x - 0.5) * flute_weight;
     let h = clamp(0.72 + flute * 0.45 - cracks * 0.62 + flakes * 0.25 + threads * 0.12, 0.0, 1.0);
-    var bark_n = geom_n;
-    if (compute_normal) {
-        // Differentiate the smooth bevel and convert from plate units to metres.
-        let edge_slope = plate.edge_grad * plate_scale * (0.014 / groove)
-            * (6.0 * bevel * (1.0 - bevel) * relief);
-        let slope = edge_slope + fluting.yz * vec2<f32>(0.26, 0.034) * flute_weight
-            + secondary.yz * vec2<f32>(0.22, 0.032) * fine_fade
-            + fibres.yz * vec2<f32>(0.20, 0.044) * fibres_w
-            + segment.yz * (0.064 * relief);
-        bark_n = apply_tangent_grad_normal(geom_n, ff.t, ff.b, slope, bark_fade, 0.62);
-    }
+    // Differentiate the smooth bevel and convert from plate units to metres.
+    let edge_slope = plate.edge_grad * plate_scale * (0.014 / groove)
+        * (6.0 * bevel * (1.0 - bevel) * relief);
+    let slope = edge_slope + fluting.yz * vec2<f32>(0.26, 0.034) * flute_weight
+        + secondary.yz * vec2<f32>(0.22, 0.032) * fine_fade
+        + fibres.yz * vec2<f32>(0.20, 0.044) * fibres_w
+        + segment.yz * (0.064 * relief);
+    let bark_n = apply_tangent_grad_normal(geom_n, ff.t, ff.b, slope, bark_fade, 0.62);
     let age = mix(grain.x, plate.cell_id, 0.50 * relief);
     let sapwood = base_albedo * vec3<f32>(0.86, 0.94, 1.01);
     let weathered = mix(sapwood, vec3<f32>(0.155, 0.136, 0.110), age * 0.66);
@@ -586,7 +576,6 @@ fn evaluate_crumbly_soil(
     micro_fade: f32,
     fine_fade: f32,
     detail_fade: f32,
-    compute_normal: bool,
 ) -> ProceduralSurface {
     let ff = face_frame(world_pos, geom_n);
     let slice_off = vec2<f32>(ff.slice * 7.3, ff.slice * 13.1);
@@ -663,7 +652,7 @@ fn evaluate_crumbly_soil(
     }
 
     var soil_n = geom_n;
-    if (compute_normal && detail_fade > 1e-3) {
+    if (detail_fade > 1e-3) {
         soil_n = apply_tangent_grad_normal(
             geom_n,
             ff.t,
@@ -685,13 +674,12 @@ fn evaluate_grass_turf_surface(
     micro_fade: f32,
     fine_fade: f32,
     detail_fade: f32,
-    compute_normal: bool,
     bend: vec2<f32>,
 ) -> ProceduralSurface {
     if (geom_n.y < -0.5 || (geom_n.y < 0.5 && fract(world_pos.y) < 0.48)) {
         // Even the longest skirt and its contact shadow end above mid-height.
         return evaluate_crumbly_soil(5u, 0.0, ROOT_SOIL, 0.97, world_pos, geom_n,
-            micro_fade, fine_fade, detail_fade, compute_normal);
+            micro_fade, fine_fade, detail_fade);
     }
     let ff = face_frame(world_pos, geom_n);
     let meadow_macro = value_noise_3d(world_pos * 0.16 + vec3<f32>(3.7, 1.1, 8.3));
@@ -747,7 +735,7 @@ fn evaluate_grass_turf_surface(
 
     if (geom_n.y >= 0.5) {
         var top_n = geom_n;
-        if (compute_normal && detail_fade > 1e-3) {
+        if (detail_fade > 1e-3) {
             top_n = apply_tangent_grad_normal(
                 geom_n,
                 ff.t,
@@ -773,7 +761,6 @@ fn evaluate_grass_turf_surface(
         micro_fade,
         fine_fade,
         detail_fade,
-        compute_normal,
     );
 
     let local_y = fract(world_pos.y);
@@ -800,7 +787,7 @@ fn evaluate_grass_turf_surface(
     let side_albedo = mix(dirt_surf.albedo * overhang_ao, skirt_albedo, turf_mask);
     let side_rough = mix(dirt_surf.roughness, turf_rough, turf_mask);
     var side_n = dirt_surf.normal;
-    if (compute_normal && detail_fade > 1e-3 && turf_mask > 0.02) {
+    if (detail_fade > 1e-3 && turf_mask > 0.02) {
         let lip_rim = exp(-pow((local_y - lip_edge) / 0.026, 2.0)) * 2.4;
         let skirt_grad = vec2<f32>(hang_blades.y * 1.6, hang_blades.z * 0.45 + lip_rim);
         let skirt_n = apply_tangent_grad_normal(
@@ -831,7 +818,6 @@ fn evaluate_rock_stone_surface(
     fine_fade: f32,
     detail_fade: f32,
     pom_fade: f32,
-    compute_normal: bool,
 ) -> ProceduralSurface {
     let surface_relief = smoothstep(0.15, 0.85, base_roughness) * (1.0 - metallic * 0.75);
     let height_scale = 0.055 * surface_relief * pom_fade;
@@ -912,7 +898,7 @@ fn evaluate_rock_stone_surface(
     }
 
     var shaded_n = geom_n;
-    if (compute_normal && detail_fade > 1e-3) {
+    if (detail_fade > 1e-3) {
         shaded_n = apply_tangent_grad_normal(
             geom_n,
             ff.t,
@@ -952,7 +938,6 @@ fn evaluate_sand_ripple_surface(
     micro_fade: f32,
     fine_fade: f32,
     detail_fade: f32,
-    compute_normal: bool,
 ) -> ProceduralSurface {
     let ff = face_frame(world_pos, geom_n);
     let macro_3d = value_noise_3d(world_pos * 0.18 + vec3<f32>(8.3, 2.1, 14.7));
@@ -1012,7 +997,7 @@ fn evaluate_sand_ripple_surface(
     let sand_rough = clamp(base_roughness - sparkle * 0.58 + (0.5 - relief) * 0.06, 0.18, 0.99);
 
     var sand_n = geom_n;
-    if (compute_normal && detail_fade > 1e-3) {
+    if (detail_fade > 1e-3) {
         let grad_uv = slope + grains.yz * (0.0935 * fine_fade);
         sand_n = apply_tangent_grad_normal(geom_n, ff.t, ff.b, grad_uv, detail_fade, 0.38);
     }
@@ -1029,7 +1014,6 @@ fn evaluate_gravel_cobble_surface(
     micro_fade: f32,
     fine_fade: f32,
     detail_fade: f32,
-    compute_normal: bool,
 ) -> ProceduralSurface {
     let ff = face_frame(world_pos, geom_n);
     let warp = fbm_2d_grad(ff.uv * 6.5 + vec2<f32>(ff.slice * 3.1, 7.7), fine_fade, 0.0);
@@ -1060,7 +1044,7 @@ fn evaluate_gravel_cobble_surface(
     let gravel_rough = clamp(base_roughness - pebble_shape * 0.16 + (1.0 - pebble_shape) * 0.08, 0.52, 0.99);
 
     var gravel_n = geom_n;
-    if (compute_normal && detail_fade > 1e-3) {
+    if (detail_fade > 1e-3) {
         let grad_uv = cobble.to_center * (2.3 * pebble_shape * detail_fade)
             + rot2_oct_inv(sub_pebble.to_center) * (1.2 * sub_shape * fine_fade)
             + grit.yz * (1.05 * fine_fade);
@@ -1081,7 +1065,6 @@ fn evaluate_ore_vein_surface(
     fine_fade: f32,
     detail_fade: f32,
     pom_fade: f32,
-    compute_normal: bool,
 ) -> ProceduralSurface {
     let host_stone = evaluate_rock_stone_surface(
         material,
@@ -1095,7 +1078,6 @@ fn evaluate_ore_vein_surface(
         fine_fade,
         detail_fade,
         pom_fade,
-        compute_normal,
     );
 
     let ff = face_frame(world_pos, geom_n);
@@ -1118,7 +1100,7 @@ fn evaluate_ore_vein_surface(
     let final_rough = clamp(mix(host_stone.roughness, mix(0.40, 0.18, crystal.x), vein_blend), 0.14, 0.98);
 
     var final_n = host_stone.normal;
-    if (compute_normal && vein_blend > 0.05 && detail_fade > 1e-3) {
+    if (vein_blend > 0.05 && detail_fade > 1e-3) {
         let crystal_n = apply_tangent_grad_normal(
             geom_n,
             ff.t,
@@ -1142,7 +1124,6 @@ fn evaluate_crystal_ice_surface(
     micro_fade: f32,
     fine_fade: f32,
     detail_fade: f32,
-    compute_normal: bool,
 ) -> ProceduralSurface {
     let ff = face_frame(world_pos, geom_n);
     let local_uv = fract(ff.uv);
@@ -1154,7 +1135,7 @@ fn evaluate_crystal_ice_surface(
         let glass_albedo = mix(base_albedo, base_albedo * vec3<f32>(0.86, 0.94, 0.96), frame_bevel * 0.45 * detail_fade);
         let glass_rough = clamp(base_roughness + frame_bevel * 0.10, 0.02, 0.25);
         var glass_n = geom_n;
-        if (compute_normal && detail_fade > 1e-3) {
+        if (detail_fade > 1e-3) {
             let bevel_dir = vec2<f32>(
                 select(-1.0, 1.0, local_uv.x > 0.5) * f32(min(local_uv.x, 1.0 - local_uv.x) < 0.045),
                 select(-1.0, 1.0, local_uv.y > 0.5) * f32(min(local_uv.y, 1.0 - local_uv.y) < 0.045),
@@ -1184,7 +1165,7 @@ fn evaluate_crystal_ice_surface(
     );
     let ice_rough = clamp(base_roughness + crack_line * 0.24 + smoothstep(0.55, 0.88, frost.x) * 0.18 * fine_fade, 0.04, 0.55);
     var ice_n = geom_n;
-    if (compute_normal && detail_fade > 1e-3) {
+    if (detail_fade > 1e-3) {
         let grad_uv = fractures.to_center * (crack_line * 1.4) + frost.yz * (0.55 * fine_fade);
         ice_n = apply_tangent_grad_normal(geom_n, ff.t, ff.b, grad_uv, 0.045 * detail_fade, 0.26);
     }
@@ -1201,7 +1182,6 @@ fn evaluate_engineered_metal_surface(
     micro_fade: f32,
     fine_fade: f32,
     detail_fade: f32,
-    compute_normal: bool,
 ) -> ProceduralSurface {
     let ff = face_frame(world_pos, geom_n);
     let local_uv = fract(ff.uv);
@@ -1234,7 +1214,7 @@ fn evaluate_engineered_metal_surface(
     }
 
     var metal_n = geom_n;
-    if (compute_normal && detail_fade > 1e-3) {
+    if (detail_fade > 1e-3) {
         let bevel_x = select(-1.0, 1.0, local_uv.x > 0.5) * f32(min(local_uv.x, 1.0 - local_uv.x) < 0.038);
         let bevel_y = select(-1.0, 1.0, local_uv.y > 0.5) * f32(min(local_uv.y, 1.0 - local_uv.y) < 0.038);
         let seam_grad = vec2<f32>(bevel_x, bevel_y) * (seam_groove * 2.2);
@@ -1260,7 +1240,6 @@ fn evaluate_organic_bio_surface(
     micro_fade: f32,
     fine_fade: f32,
     detail_fade: f32,
-    compute_normal: bool,
 ) -> ProceduralSurface {
     let ff = face_frame(world_pos, geom_n);
     let warp = fbm_2d_grad(ff.uv * 4.0 + vec2<f32>(ff.slice * 2.1, 4.9), fine_fade, 0.0);
@@ -1290,7 +1269,7 @@ fn evaluate_organic_bio_surface(
     }
 
     var bio_n = geom_n;
-    if (compute_normal && detail_fade > 1e-3) {
+    if (detail_fade > 1e-3) {
         bio_n = apply_tangent_grad_normal(geom_n, ff.t, ff.b, grad_uv, 0.080 * detail_fade, 0.38);
     }
     return ProceduralSurface(bio_albedo, bio_rough, bio_n, fiber.x);
@@ -1305,7 +1284,6 @@ fn evaluate_masonry_brick_surface(
     micro_fade: f32,
     fine_fade: f32,
     detail_fade: f32,
-    compute_normal: bool,
 ) -> ProceduralSurface {
     let ff = face_frame(world_pos, geom_n);
     let row = floor(ff.uv.y * 4.0);
@@ -1331,7 +1309,7 @@ fn evaluate_masonry_brick_surface(
     let masonry_rough = clamp(mix(0.98, base_roughness - (grit.x - 0.5) * 0.08, brick_mask), 0.72, 0.99);
 
     var masonry_n = geom_n;
-    if (compute_normal && detail_fade > 1e-3) {
+    if (detail_fade > 1e-3) {
         let bx = select(-1.0, 1.0, f.x > 0.5) * (1.0 - mortar_x) * 2.2;
         let by = select(-1.0, 1.0, f.y > 0.5) * (1.0 - mortar_y) * 2.2;
         let grad_uv = vec2<f32>(bx, by) + grit.yz * (1.15 * fine_fade);
@@ -1350,7 +1328,6 @@ fn evaluate_procedural_surface_ex(
     geom_n: vec3<f32>,
     view_dir: vec3<f32>,
     distance: f32,
-    compute_normal: bool,
 ) -> ProceduralSurface {
     let base_albedo = material_albedo_of(material);
     let base_roughness = material_roughness_of(material);
@@ -1375,10 +1352,10 @@ fn evaluate_procedural_surface_ex(
     }
 
     if (surface_class == CACTUS_STEM) {
-        return cactus_surface(base_albedo, base_roughness, world_pos, geom_n, fine_fade, detail_fade, compute_normal);
+        return cactus_surface(base_albedo, base_roughness, world_pos, geom_n, fine_fade, detail_fade);
     }
     if (surface_class == BIRCH_BARK && abs(geom_n.y) < 0.5) {
-        return birch_surface(base_albedo, base_roughness, world_pos, geom_n, fine_fade, detail_fade, compute_normal);
+        return birch_surface(base_albedo, base_roughness, world_pos, geom_n, fine_fade, detail_fade);
     }
     if (material_is_wood_bark(material)) {
         return evaluate_wood_bark_surface(
@@ -1388,7 +1365,6 @@ fn evaluate_procedural_surface_ex(
             geom_n,
             view_dir,
             distance,
-            compute_normal,
         );
     }
 
@@ -1411,7 +1387,7 @@ fn evaluate_procedural_surface_ex(
         let vein_mod = 1.0 + (leaf_vein.x - 0.5) * 0.34 * fine_fade;
         let leaf_albedo = base_albedo * mix(vec3<f32>(1.0), shade_tint, 0.70 + 0.30 * detail_fade) * vein_mod;
         var leaf_n = geom_n;
-        if (compute_normal && fine_fade > 1e-3) {
+        if (fine_fade > 1e-3) {
             let grad_uv = leaf_clusters.yz * 1.1 + rot2_oct_inv(leaf_vein.yz * (vein_scale / 22.0)) * 1.15;
             leaf_n = apply_tangent_grad_normal(geom_n, ff.t, ff.b, grad_uv, 0.075 * fine_fade, 0.38);
         }
@@ -1428,7 +1404,6 @@ fn evaluate_procedural_surface_ex(
             micro_fade,
             fine_fade,
             detail_fade,
-            compute_normal,
             bend,
         );
     }
@@ -1453,7 +1428,7 @@ fn evaluate_procedural_surface_ex(
         let snow_albedo = min(base_albedo * hollow_tint * powder_mod + vec3<f32>(sparkle * 0.26), vec3<f32>(1.0));
         let snow_rough = clamp(base_roughness - sparkle * 0.62 + (0.5 - sastrugi.x) * 0.06, 0.14, 0.96);
         var snow_n = geom_n;
-        if (compute_normal && detail_fade > 1e-3) {
+        if (detail_fade > 1e-3) {
             let grad_uv = sastrugi.yz * vec2<f32>(1.20, 0.45) * detail_fade + powder.yz * (0.75 * fine_fade);
             snow_n = apply_tangent_grad_normal(geom_n, ff.t, ff.b, grad_uv, 0.060 * detail_fade, 0.30);
         }
@@ -1471,7 +1446,6 @@ fn evaluate_procedural_surface_ex(
             micro_fade,
             fine_fade,
             detail_fade,
-            compute_normal,
         );
     }
 
@@ -1490,7 +1464,7 @@ fn evaluate_procedural_surface_ex(
         let lava_albedo = mix(cool_basalt, hot_magma, crack);
         let lava_rough = mix(0.92, 0.18, crack);
         var lava_n = geom_n;
-        if (compute_normal && detail_fade > 1e-3) {
+        if (detail_fade > 1e-3) {
             let grad_uv = (crust_a.yz + rot2_oct_inv(crust_b.yz) * 0.7) * (1.0 - crack) + ropy.yz * 1.1;
             lava_n = apply_tangent_grad_normal(geom_n, ff.t, ff.b, grad_uv, 0.085 * detail_fade, 0.40);
         }
@@ -1509,7 +1483,6 @@ fn evaluate_procedural_surface_ex(
             micro_fade,
             fine_fade,
             detail_fade,
-            compute_normal,
         );
     }
 
@@ -1522,7 +1495,6 @@ fn evaluate_procedural_surface_ex(
             micro_fade,
             fine_fade,
             detail_fade,
-            compute_normal,
         );
     }
 
@@ -1538,7 +1510,6 @@ fn evaluate_procedural_surface_ex(
             fine_fade,
             detail_fade,
             pom_fade,
-            compute_normal,
         );
     }
 
@@ -1552,7 +1523,6 @@ fn evaluate_procedural_surface_ex(
             micro_fade,
             fine_fade,
             detail_fade,
-            compute_normal,
         );
     }
 
@@ -1566,7 +1536,6 @@ fn evaluate_procedural_surface_ex(
             micro_fade,
             fine_fade,
             detail_fade,
-            compute_normal,
         );
     }
 
@@ -1580,7 +1549,6 @@ fn evaluate_procedural_surface_ex(
             micro_fade,
             fine_fade,
             detail_fade,
-            compute_normal,
         );
     }
 
@@ -1593,7 +1561,6 @@ fn evaluate_procedural_surface_ex(
             micro_fade,
             fine_fade,
             detail_fade,
-            compute_normal,
         );
     }
 
@@ -1609,7 +1576,6 @@ fn evaluate_procedural_surface_ex(
         fine_fade,
         detail_fade,
         pom_fade,
-        compute_normal,
     );
 }
 
@@ -1699,13 +1665,13 @@ fn contour_slope(body: DynamicBodyGpu, cell: vec3<i32>, n: vec3<i32>, axis: vec3
 }
 
 fn animal_surface(body: DynamicBodyGpu, material: u32, pos: vec3<f32>, face: vec3<f32>,
-                  view: vec3<f32>, distance: f32, compute_normal: bool) -> ProceduralSurface {
+                  view: vec3<f32>, distance: f32) -> ProceduralSurface {
     let n = round(face);
     let step_m = body.local_aabb_min.w;
     let footprint = 2.0 * pixel_radius_m(distance) / max(abs(dot(n, view)), 0.05);
     let detail = 1.0 - smoothstep(0.5, 1.0, footprint / step_m);
     var normal = n;
-    if (compute_normal && detail > 0.0) {
+    if (detail > 0.0) {
         let grid = pos / step_m;
         let cell = vec3<i32>(floor(grid - n * 0.01));
         let ff = face_frame(grid - vec3<f32>(cell) - 0.5, n);
@@ -1738,7 +1704,7 @@ fn animal_surface(body: DynamicBodyGpu, material: u32, pos: vec3<f32>, face: vec
     let hair = value_noise_2d_grad(warped * vec2<f32>(125.0, 23.0) + vec2<f32>(tufts.x, 0.0));
     let grain = (tufts.x - 0.5) * tuft_weight + (hair.x - 0.5) * hair_weight;
     let color = base * (1.0 + 0.28 * (undercoat - 0.5) * detail + 0.26 * grain);
-    if (compute_normal && tuft_weight > 0.0) {
+    if (tuft_weight > 0.0) {
         let slope = tufts.yz * vec2<f32>(1.0, 9.0 / 31.25) * tuft_weight
             + hair.yz * vec2<f32>(1.0, 23.0 / 125.0) * hair_weight;
         normal = apply_tangent_grad_normal(normal, across, along, slope, 0.11, 0.28);
@@ -1749,7 +1715,7 @@ fn animal_surface(body: DynamicBodyGpu, material: u32, pos: vec3<f32>, face: vec
 
 // All transport paths use body-local coordinates for moving surfaces.
 fn evaluate_hit(material: u32, pos_rel: vec3<f32>, geometric: vec3<f32>, v: vec3<f32>,
-                distance: f32, body_index: u32, need_normal: bool, submerged: bool) -> ProceduralSurface {
+                distance: f32, body_index: u32, submerged: bool) -> ProceduralSurface {
     var surface: ProceduralSurface;
     if (body_index == SCENE_NO_BODY) {
         let frac = vec3<f32>(params.camera_frac_x, params.camera_frac_y, params.camera_frac_z);
@@ -1785,7 +1751,7 @@ fn evaluate_hit(material: u32, pos_rel: vec3<f32>, geometric: vec3<f32>, v: vec3
             }
         }
         surface = evaluate_procedural_surface_ex(material, wet, bend, sample_pos * basis,
-            geometric * basis, v * basis, distance, need_normal);
+            geometric * basis, v * basis, distance);
         if (wet > 0.0) {
             surface.albedo = mix(surface.albedo, saturated_albedo(surface.albedo), wet);
             // A thin air-water film bridges pore relief on a damp bank.
@@ -1803,9 +1769,9 @@ fn evaluate_hit(material: u32, pos_rel: vec3<f32>, geometric: vec3<f32>, v: vec3
         let view = quat_rotate(body.inv_rotation, v);
         let kind = material_surface_class(material);
         if (kind == COAT || kind == WET_TISSUE) {
-            surface = animal_surface(body, material, pos, n, view, distance, need_normal);
+            surface = animal_surface(body, material, pos, n, view, distance);
         } else {
-            surface = evaluate_procedural_surface_ex(material, 0.0, vec2<f32>(0.0), pos, n, view, distance, need_normal);
+            surface = evaluate_procedural_surface_ex(material, 0.0, vec2<f32>(0.0), pos, n, view, distance);
         }
         surface.normal = normalize(quat_rotate(body.rotation, surface.normal));
     }

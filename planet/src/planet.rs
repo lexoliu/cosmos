@@ -118,6 +118,36 @@ pub struct SatelliteDef {
     pub surface_material: MaterialId,
 }
 
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "the registry validates positive periods, resolved to the nearest simulation tick"
+)]
+fn period_ticks(seconds: f32, rate: std::num::NonZeroU32) -> u64 {
+    (f64::from(seconds) * f64::from(rate.get()))
+        .round()
+        .max(1.0) as u64
+}
+
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "reduce whole cycles in integer ticks before conversion"
+)]
+fn cycle_fraction(tick: u64, period: u64) -> f64 {
+    (tick % period) as f64 / period as f64
+}
+
+impl SatelliteDef {
+    /// Orbital angle in radians from conjunction, including the initial phase.
+    #[must_use]
+    pub fn orbital_angle(&self, tick: u64, rate: std::num::NonZeroU32) -> f64 {
+        let phase = cycle_fraction(tick, period_ticks(self.orbital_period_seconds, rate));
+        phase
+            .mul_add(std::f64::consts::TAU, f64::from(self.initial_phase_rad))
+            .rem_euclid(std::f64::consts::TAU)
+    }
+}
+
 /// Compile-time static representation of a [`SatelliteDef`].
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct StaticSatelliteDef {
@@ -234,19 +264,17 @@ impl PlanetDef {
         cosmos_core::direction::spin_axis(self.axial_tilt_rad)
     }
 
+    /// Duration of a day, resolved to the nearest simulation tick.
+    #[must_use]
+    pub fn rotation_period_ticks(&self, rate: std::num::NonZeroU32) -> u64 {
+        period_ticks(self.rotation_period_seconds, rate)
+    }
+
     /// Fraction of one rotation since midnight at the prime meridian.
     #[must_use]
-    #[expect(
-        clippy::cast_possible_truncation,
-        clippy::cast_sign_loss,
-        clippy::cast_precision_loss,
-        reason = "registered periods are positive seconds and the phase is in [0,1)"
-    )]
+    #[expect(clippy::cast_possible_truncation, reason = "the phase is in [0,1)")]
     pub fn rotation_phase(&self, tick: u64, rate: std::num::NonZeroU32) -> f32 {
-        let ticks = (f64::from(self.rotation_period_seconds) * f64::from(rate.get()))
-            .round()
-            .max(1.0) as u64;
-        ((tick % ticks) as f64 / ticks as f64) as f32
+        cycle_fraction(tick, self.rotation_period_ticks(rate)) as f32
     }
 
     /// Outer radius of the planet's atmosphere (or surface if airless), in metres.

@@ -1,9 +1,14 @@
 //! Transfer the current planetary sky to the presenter once per weather step.
 
+use cosmos_core::biome::BiomeRegistry;
 use cosmos_core::coord::{CHUNK_SIZE, WorldPos};
+use cosmos_core::material::MaterialRegistry;
 use cosmos_core::sim::{SimSalt, chunk_rng, rand_core::Rng};
 use cosmos_engine::{AuthoritativeSimulation, config::TICK_RATE, sun_direction_for_planet};
-use cosmos_render::{ComputePresenter, ParticleEmitterRequest, ParticleEmitterType, WeatherTexel};
+use cosmos_planet::{PlanetDef, VegetationRegistry};
+use cosmos_render::{
+    ComputePresenter, ParticleEmitterRequest, ParticleEmitterType, PlanetSurfaceMap, WeatherTexel,
+};
 use cosmos_simulate::{PrecipitationEvent, PrecipitationKind};
 use glam::Vec3;
 
@@ -14,10 +19,102 @@ pub(super) struct WeatherVisuals {
     uploaded: Option<(WorldPos, u64)>,
     has_clouds: bool,
     texels: Vec<WeatherTexel>,
+    surface: Option<(WorldPos, PlanetSurfaceMap)>,
+    pending: Option<(WorldPos, flume::Receiver<PlanetSurfaceMap>)>,
 }
 
 impl WeatherVisuals {
+    /// Generate distant terrain alongside spawn chunks. Never hold up the
+    /// render loop during a planet change or a remote join.
+    pub(super) fn prepare_surface(
+        &mut self,
+        planet: &PlanetDef,
+        biomes: &BiomeRegistry,
+        vegetation: &VegetationRegistry,
+        materials: &MaterialRegistry,
+    ) {
+        if self
+            .surface
+            .as_ref()
+            .is_some_and(|(center, _)| *center == planet.center)
+            || self
+                .pending
+                .as_ref()
+                .is_some_and(|(center, _)| *center == planet.center)
+        {
+            return;
+        }
+        self.surface = None;
+        let (tx, rx) = flume::bounded(1);
+        self.pending = Some((planet.center, rx));
+        let planet = planet.clone();
+        let biomes = biomes.clone();
+        let vegetation = vegetation.clone();
+        let palette = materials.clone();
+        rayon::spawn(move || {
+            let sample =
+                cosmos_planet::generator::surface_cover_sampler(&planet, &biomes, &vegetation);
+            let color = |material: u16| Vec3::from_array(palette[material].optical.albedo);
+            let map = PlanetSurfaceMap::from_sampler(|direction| {
+                let cover = sample(direction);
+                let ground = color(cover.material);
+                let albedo = cover.canopy.map_or(ground, |(material, fraction)| {
+                    ground.lerp(color(material), fraction)
+                });
+                (albedo.to_array(), cover.elevation_m)
+            });
+            // The player can leave the world while the job is running.
+            let _ = tx.try_send(map);
+        });
+    }
+
     pub(super) fn sync(
+        &mut self,
+        session: &InGameSession,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        presenter: &mut ComputePresenter,
+    ) {
+        self.sync_weather(session, device, queue, presenter);
+        self.prepare_surface(
+            session.active_planet(),
+            session.world().biomes(),
+            session.world().vegetation(),
+            session.materials(),
+        );
+        if let Some((center, rx)) = &self.pending {
+            match rx.try_recv() {
+                Ok(surface) => {
+                    presenter.upload_planet_surface(queue, &surface);
+                    self.surface = Some((*center, surface));
+                    self.pending = None;
+                }
+                Err(flume::TryRecvError::Empty) => {}
+                Err(flume::TryRecvError::Disconnected) => {
+                    tracing::error!(?center, "planet surface worker exited without a result");
+                    debug_assert!(false, "planet surface worker exited without a result");
+                    self.pending = None;
+                }
+            }
+        }
+    }
+
+    pub(super) fn sync_thumbnail(
+        &self,
+        session: &InGameSession,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        presenter: &mut ComputePresenter,
+    ) {
+        Self::default().sync_weather(session, device, queue, presenter);
+        if let Some((center, surface)) = &self.surface
+            && *center == session.active_planet().center
+        {
+            presenter.upload_planet_surface(queue, surface);
+        }
+    }
+
+    fn sync_weather(
         &mut self,
         session: &InGameSession,
         device: &wgpu::Device,

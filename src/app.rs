@@ -52,7 +52,7 @@ pub enum AppScreen {
 pub struct LoadingSession {
     state: LoadingState,
     world: GameWorld,
-    active_planet: PlanetDef,
+    pub(crate) active_planet: PlanetDef,
     game_mode: GameMode,
     remaining_chunks: Vec<cosmos_core::coord::ChunkCoord>,
     resume: Option<ResumeSnapshot>,

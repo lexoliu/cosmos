@@ -1303,7 +1303,8 @@ impl ClientRuntime {
         presenter.set_frame_index(self.frame_index);
         let [x, y, z] = camera.eye_offset;
         presenter.set_camera_offset(x, y, z);
-        weather::WeatherVisuals::default().sync(session, &gpu.device, &gpu.queue, &mut presenter);
+        self.weather
+            .sync_thumbnail(session, &gpu.device, &gpu.queue, &mut presenter);
         presenter.set_time_s(self.render_time_s);
         let origin = [camera.position.x, camera.position.y, camera.position.z];
         let impostors = Self::build_planet_impostors(
@@ -1964,6 +1965,14 @@ impl ClientRuntime {
             self.app.screen,
             AppScreen::Loading(_) | AppScreen::RemoteLoading(_)
         ) {
+            if let AppScreen::Loading(loading) = &self.app.screen {
+                self.weather.prepare_surface(
+                    &loading.active_planet,
+                    &self.app.biomes,
+                    &self.app.vegetation,
+                    &self.app.materials,
+                );
+            }
             let _ = self.app.render_preset();
             self.sync_ingame_state();
             self.update_window_title();

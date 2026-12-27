@@ -762,7 +762,7 @@ fn growth_stage(species: &VegetationSpeciesDef, roll: u64) -> &TreeGrowthStage {
 
 fn taper_whorls(
     segments: &mut [BranchSegment],
-    colonized_tips: &mut [[f32; 3]],
+    colonized_tips: &mut Vec<[f32; 3]>,
     base_trunk_h: f32,
     radius: f32,
 ) {
@@ -782,11 +782,19 @@ fn taper_whorls(
             joint[2] *= width / reach;
         }
     };
-    for branch in segments {
+    for branch in &mut *segments {
         taper(&mut branch.start);
         taper(&mut branch.end);
     }
     colonized_tips.iter_mut().for_each(taper);
+    // Evergreen shoots retain needles from earlier growth flushes.
+    // Include successive lateral joints, leaving the bare leader alone.
+    colonized_tips.extend(
+        segments
+            .iter()
+            .map(|seg| seg.end)
+            .filter(|[x, _, z]| *x != 0.0 || *z != 0.0),
+    );
 }
 
 /// Evaluate a deterministic L-system + space-colonization tree skeleton in the
@@ -873,7 +881,8 @@ pub fn generate_tree_skeleton(
             &mut canopy_rng,
         );
 
-        if species.name == "frost_pine" {
+        let conifer = species.name == "frost_pine";
+        if conifer {
             taper_whorls(
                 &mut segments,
                 &mut colonized_tips,
@@ -884,9 +893,14 @@ pub fn generate_tree_skeleton(
 
         // The radius in the registry describes a terminal mass, not the
         // entire crown. Leave light wells between neighbouring branches.
-        let effective_leaf_r = (leaf_radius * 0.65)
-            .min(f32::from(stage.canopy_radius))
-            .max(1.0);
+        // A whorl spreads out to its full needle radius. Broad leaves
+        // occupy the terminal two thirds of the growth envelope.
+        let shoot_radius = if conifer {
+            leaf_radius
+        } else {
+            leaf_radius * 0.65
+        };
+        let effective_leaf_r = shoot_radius.min(f32::from(stage.canopy_radius)).max(1.0);
         let min_cluster_dist_sq = (effective_leaf_r * 0.55).max(1.0).powi(2);
 
         for tip in colonized_tips {
@@ -1813,6 +1827,19 @@ mod tests {
                 .iter()
                 .map(|seg| seg.end[1])
                 .fold(0.0, f32::max);
+            // Every lateral shoot beyond the bole carries needles, even
+            // when a newer shoot has grown past that joint.
+            for branch in &pine.segments {
+                let tip = branch.end;
+                if tip[0].hypot(tip[2]) > f32::from(conifer.lsystem.trunk_radius) {
+                    assert!(
+                        pine.leaves.iter().any(|needles| {
+                            super::vec3_dist_sq(tip, needles.center) <= needles.radius_m.powi(2)
+                        }),
+                        "bare outer shoot {tip:?} on pine {seed}"
+                    );
+                }
+            }
             let spread = |upper| {
                 pine.leaves
                     .iter()

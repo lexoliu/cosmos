@@ -7537,13 +7537,15 @@ mod tests {
         use cosmos_planet::generator::surface_habitat;
         let (planet, mut session) = survival_session();
         let spawn = session.player_position();
-        // Dry lowland, tundra, polar desert and snowy forest on seed 1.
-        // The dry lowland faces +X. The other sites straddle both Z poles.
-        for (biome, species, [x, y, z]) in [
-            ("desert", "sand_worm", [4755, -355, -1503]),
-            ("tundra", "ice_bear", [-754, 700, 4890]),
-            ("ice_desert", "ice_bear", [-538, -1559, -4734]),
-            ("snow_forest", "ice_bear", [327, 1247, 4847]),
+        // Surface sites on seed 1. Wait for the next spawn interval
+        // where the first draw is obstructed by the terrain or canopy.
+        for (biome, species, [x, y, z], attempt) in [
+            ("desert", "sand_worm", [4755, -355, -1503], 1),
+            ("tundra", "ice_bear", [-754, 700, 4890], 1),
+            ("ice_desert", "ice_bear", [-538, -1559, -4734], 1),
+            ("snow_forest", "ice_bear", [-63, 4395, 2417], 1),
+            ("glacier", "ice_bear", [438, 2115, 4518], 1),
+            ("taiga", "ice_bear", [942, -3407, -3554], 2),
         ] {
             let def = session.find_creature_def(species);
             let observer = WorldPos { x, y, z };
@@ -7553,14 +7555,14 @@ mod tests {
                     .name,
                 biome
             );
-            let interval = u64::from(def.spawn_conditions.spawn_interval_ticks);
+            let tick = u64::from(def.spawn_conditions.spawn_interval_ticks) * attempt;
             let [lo, hi] = def.spawn_conditions.group_size.map(usize::from);
-            session.set_world_tick(interval);
+            session.set_world_tick(tick);
             // The same species at the same time needs a suitable local biome.
             assert_eq!(
                 session
                     .habitat_terrain()
-                    .spawn_group(&def, spawn, interval, Vec::new(), hi),
+                    .spawn_group(&def, spawn, tick, Vec::new(), hi),
                 [] as [cosmos_core::coord::WorldPos; 0]
             );
             let existing = session.creatures.keys().copied().collect::<Vec<_>>();

@@ -145,7 +145,7 @@ ore_weights = [
   { material = 9, weight = 0.85 },
   { material = 2, weight = 0.9 },
 ]
-base_temperature = 252.0
+base_temperature = 265.0
 precipitation = 0.54
 
 [[biome]]
@@ -177,7 +177,7 @@ ore_weights = [
   { material = 9, weight = 0.82 },
   { material = 2, weight = 0.88 },
 ]
-base_temperature = 246.0
+base_temperature = 260.0
 precipitation = 0.31
 
 [[biome]]

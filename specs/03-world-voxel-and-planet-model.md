@@ -336,9 +336,11 @@ The (temperature, moisture) pair maps to a biome via a Whittaker-style classific
 | | Dry | Moderate | Wet |
 |---|---|---|---|
 | **Hot** | Desert | Savanna | Tropical forest |
-| **Temperate** | Grassland | Temperate forest | Swamp |
-| **Cold** | Tundra | Boreal forest | Snow forest |
-| **Frozen** | Ice desert | Taiga | Glacier |
+| **Temperate** | Grassland | Temperate forest | Swamp at the water table, temperate forest on higher ground |
+| **Cold** | Tundra | Boreal forest, thinning to taiga below 265 K | Snow forest |
+| **Frozen** | Ice desert | Ice desert | Glacier |
+
+At the cold forest margin, sites too dark or too cold for frost pine seedlings become tundra. Below 245 K only wet regions accumulate glaciers. The mangrove root zone extends two metres above sea level. Local moisture relative to the biome’s usual precipitation limits tree establishment and projected canopy cover alike.
 
 Each planet resolves classes against its own biome table. Relief changes continuously with the geological province. Sand settles in asymmetric dunes in desert basins, ice sheets smooth lowlands around exposed peaks, and rocky worlds distinguish collapsed vents, eroded caps and impact rims. Mineral biomes have their own deposits and no unregistered vegetation or animals.
 

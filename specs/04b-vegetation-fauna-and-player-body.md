@@ -183,7 +183,7 @@ Generation pipeline:
 | Swamp / ocean edge | Mangrove | 5-10 m | Broad, root stilts | Root structures extend into water |
 | Underground (all) | Giant mushroom | 4-12 m | Cap (hemisphere) | Bioluminescent cap material (emission > 0) |
 
-The species registry binds the growth stages, material pairs and allowed biomes. The generator checks local climate and root support before placing plants. Oak and birch differ in bark and crown shape. Frost pine grows tiers of needles, mangrove grows stilt roots, and cactus has branching succulent stems with no leaf voxels. Harvesting resolves the material through its item definition.
+The species registry binds the growth stages, material pairs and allowed biomes. The generator checks local climate and root support before placing plants. Oak and birch differ in bark and crown shape. Frost pine retains needles along successive whorls of lateral branches. Mangroves root in tidal soil on stilts. Cactus has succulent stems with no leaf voxels. Harvesting resolves the material through its item definition.
 
 ### Sapling growth simulation
 

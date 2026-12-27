@@ -601,9 +601,8 @@ pub fn surface_cover_sampler(
             // Crown area divided by the square of the minimum spacing.
             let relative_radius = f32::from(width) / f32::from(species.min_spacing);
             let projected = std::f32::consts::PI * relative_radius * relative_radius;
-            let fraction =
-                (projected * tree_density(sample.biome, &density, mean, direction)).min(1.0);
-            cover.canopy = Some((material, fraction));
+            let fraction = (projected * tree_density(sample, &density, mean, direction)).min(1.0);
+            cover.canopy = (fraction > 0.0).then_some((material, fraction));
             cover.elevation_m = fraction.mul_add(f32::from(stage.trunk_height), cover.elevation_m);
         }
         cover
@@ -868,7 +867,9 @@ impl BiomeSampler {
             .mul_add(32.0, planet.surface_temperature_k + insolation_offset_k);
         let surface_temp_k = TROPOSPHERIC_LAPSE_RATE_K_PER_M.mul_add(-elevation, lowland);
 
-        let biome = planet_biomes.resolve(surface_temp_k, moisture_signal);
+        let insolation = cos_sq_lat.sqrt();
+        let tidal = planet.sea_level.is_some() && elevation <= f32::from(PROP_ROOT_REACH_M);
+        let biome = planet_biomes.resolve(surface_temp_k, moisture_signal, insolation, tidal);
         let blended_surface_temp_k =
             (biome.base_temperature - surface_temp_k).mul_add(0.35, surface_temp_k);
 
@@ -891,7 +892,7 @@ impl BiomeSampler {
 
         SurfaceSample {
             biome,
-            insolation: cos_sq_lat.sqrt(),
+            insolation,
             moisture: moisture_signal,
             temperature_k,
             pressure_pa,
@@ -933,8 +934,14 @@ impl<'a> PlanetBiomes<'a> {
 
     /// The planet's biome for a climate: its Whittaker class when the planet
     /// has one, otherwise the closest entry it does have.
-    fn resolve(&self, target_temperature: f32, target_moisture: f32) -> &'a BiomeDef {
-        let class = whittaker_class(target_temperature, target_moisture);
+    fn resolve(
+        &self,
+        target_temperature: f32,
+        target_moisture: f32,
+        insolation: f32,
+        tidal: bool,
+    ) -> &'a BiomeDef {
+        let class = whittaker_class(target_temperature, target_moisture, insolation, tidal);
         if let Some(index) = self.by_class[class] {
             return self.entries[index];
         }
@@ -973,24 +980,41 @@ const WHITTAKER_CLASSES: [&str; 12] = [
     "glacier",
 ];
 
-fn whittaker_class(target_temperature: f32, target_moisture: f32) -> usize {
-    let thermal_band = if target_temperature >= 305.0 {
-        0
-    } else if target_temperature >= 280.0 {
-        1
-    } else if target_temperature >= 245.0 {
-        2
+// Mangrove stilt roots can bridge the two metres above the local water table.
+const PROP_ROOT_REACH_M: u8 = 2;
+
+fn whittaker_class(temperature: f32, moisture: f32, insolation: f32, tidal: bool) -> usize {
+    let dry = moisture < 0.33;
+    let wet = moisture >= 0.66;
+    let moisture_band = usize::from(!dry) + usize::from(wet);
+    let (thermal, water) = if temperature >= 305.0 {
+        (0, moisture_band)
+    } else if temperature >= 280.0 {
+        // Rain on a well-drained upland supports forest. Swamps also
+        // require a water table within reach of the roots.
+        (
+            1,
+            if tidal {
+                moisture_band
+            } else {
+                moisture_band.min(1)
+            },
+        )
+    } else if temperature < 245.0 {
+        // Permanent ice accumulates only where precipitation sustains it.
+        (3, if wet { 2 } else { 0 })
+    } else if dry || temperature < 255.0 || insolation < 0.35 {
+        // The frost pine seedling sets the thermal and noon-light limits
+        // of the forest. The exposed polar fringe above it is tundra.
+        (2, 0)
+    } else if !wet && temperature < 265.0 {
+        // Open taiga occupies the cold half of the range between its
+        // 260 K climate centre and the 270 K boreal forest centre.
+        (3, 1)
     } else {
-        3
+        (2, moisture_band)
     };
-    let moisture_band = if target_moisture < 0.33 {
-        0
-    } else if target_moisture < 0.66 {
-        1
-    } else {
-        2
-    };
-    thermal_band * 3 + moisture_band
+    thermal * 3 + water
 }
 
 /// Radial barometric pressure `P(d) = P0 * exp(-max(d - R, 0) / H)` in pascals.
@@ -1861,7 +1885,7 @@ fn evaluate_tree_cell_candidate<'a>(
     // positive noise floor otherwise suppresses nearly all arid species.
     #[expect(clippy::cast_precision_loss, reason = "planetary radius fits in f64")]
     let density = tree_density(
-        sample.biome,
+        sample,
         &biome_sampler.vegetation,
         planet.radius as f64,
         r_hat,
@@ -2191,14 +2215,28 @@ fn vegetation_noise(planet: &PlanetDef) -> FastNoiseLite {
     build_biome_noise(planet.seed.wrapping_add(303), 0.05)
 }
 
-fn tree_density(biome: &BiomeDef, noise: &FastNoiseLite, radius: f64, r_hat: [f64; 3]) -> f32 {
+fn tree_density(
+    sample: SurfaceSample<'_>,
+    noise: &FastNoiseLite,
+    radius: f64,
+    r_hat: [f64; 3],
+) -> f32 {
     #[expect(
         clippy::cast_possible_truncation,
         reason = "planetary radius fits in f64 and fastnoise-lite expects f32 samples"
     )]
     let [vx, vy, vz] = r_hat.map(|x| (x * radius) as f32);
     let noise_01 = f32::midpoint(noise.get_noise_3d(vx, vy, vz), 1.0).clamp(0.0, 1.0);
-    biome.vegetation_density * (0.5 + noise_01)
+    // Relative water supply limits recruitment inside a climate band.
+    // Use the biome's normal precipitation as the reference, so arid
+    // specialists reach their normal density on much less water.
+    let biome = sample.biome;
+    let supply = if sample.moisture < biome.precipitation {
+        sample.moisture / biome.precipitation
+    } else {
+        1.0
+    };
+    biome.vegetation_density * (0.5 + noise_01) * supply
 }
 
 fn select_species_3d<'a>(
@@ -2227,10 +2265,8 @@ fn select_species_3d<'a>(
                 .growth_stages
                 .first()
                 .expect("validated growth stages");
-            // Mangrove prop roots reach the water table within two metres;
-            // inland swamp soils remain saturated independently of sea level.
-            let tidal = sample.biome.name == "swamp"
-                || (planet.sea_level.is_some() && planet.altitude_m(world) <= 2);
+            let tidal = planet.sea_level.is_some()
+                && planet.altitude_m(world) <= i64::from(PROP_ROOT_REACH_M);
             (sample.temperature_k >= f32::from(seedling.min_temperature)
                 && sample.insolation >= seedling.min_light
                 && if species.name == "mangrove" {
@@ -2400,8 +2436,6 @@ fn stamp_cave_shrine_radial(
     let frame = radial_tangent_frame(instance.r_hat);
     let room_radius = i64::from(corridor_width.max(2)) + 2;
     let step = i32::from(corridor_width.max(2) + 5);
-    let planet_biomes = PlanetBiomes::new(planet, biomes);
-
     let mut centers = Vec::with_capacity(usize::from(room_count));
     for room in 0..room_count {
         let offset_u = i32::from(room) * step - (i32::from(room_count) * step) / 2;
@@ -2439,7 +2473,7 @@ fn stamp_cave_shrine_radial(
     }
 
     // Place ore altar pedestals at chamber centers.
-    let sample_biome = planet_biomes.resolve(290.0, 0.6);
+    let sample_biome = surface_sampler(planet, biomes)(instance.r_hat).biome;
     for (idx, center) in centers.into_iter().enumerate() {
         if let Some(local) = world_to_local(chunk.coord(), center) {
             let mut voxel = chunk.get(local);
@@ -3153,7 +3187,9 @@ mod tests {
         let table = super::PlanetBiomes::new(planet, &biomes);
         let terrain = TerrainNoise::new(planet.seed, planet.noise_params);
         let climate = super::BiomeSampler::new(planet);
+        let trees = vegetation();
         let mut land = std::collections::BTreeSet::new();
+        let mut established = std::collections::BTreeSet::new();
         let mut sea = 0;
         for dir in sphere_directions(8192) {
             let radius = surface_radius_from_unit(planet, &terrain, dir);
@@ -3164,18 +3200,39 @@ mod tests {
                 continue;
             }
             let sample = climate.sample_3d(planet, &table, dir, radius, radius);
-            land.insert(sample.biome.name.as_str());
+            let name = sample.biome.name.as_str();
+            land.insert(name);
+            if name == "swamp" {
+                assert!(radius - water <= f64::from(super::PROP_ROOT_REACH_M));
+            }
+            if radius <= water + 0.5 {
+                continue;
+            }
+            let ground = super::radial_position(planet, dir, radius);
+            let species = super::select_species_3d(sample, &trees, planet, ground);
+            if let Some(species) = species {
+                established.insert(name);
+                if species.name == "mangrove" {
+                    assert!(planet.altitude_m(ground) <= i64::from(super::PROP_ROOT_REACH_M));
+                }
+            }
+            if matches!(name, "taiga" | "snow_forest" | "boreal_forest") && radius > water + 2.0 {
+                assert_eq!(
+                    species.map(|p| p.name.as_str()),
+                    Some("frost_pine"),
+                    "{name} at {ground:?}"
+                );
+            }
         }
         assert!(sea > 0);
-        for biome in [
-            "desert",
-            "grassland",
-            "temperate_forest",
-            "tropical_forest",
-            "tundra",
-            "snow_forest",
-        ] {
-            assert!(land.contains(biome), "missing {biome} in {land:?}");
+        for name in &planet.biome_table {
+            assert!(land.contains(name.as_str()), "missing {name} in {land:?}");
+            let biome = biomes.get_by_name(name).unwrap();
+            assert_eq!(
+                established.contains(name.as_str()),
+                !biome.tree_species.is_empty(),
+                "no viable stands in {name}"
+            );
         }
     }
 
@@ -3575,6 +3632,19 @@ mod tests {
             moisture: 0.0,
             ..summer
         };
+        let density = super::vegetation_noise(planet);
+        let recruitment = |sample| super::tree_density(sample, &density, 1.0, [0.0, 1.0, 0.0]);
+        let half = super::SurfaceSample {
+            moisture: summer.biome.precipitation * 0.5,
+            ..summer
+        };
+        assert_eq!(recruitment(dry), 0.0);
+        assert!(
+            0.5f32
+                .mul_add(-recruitment(summer), recruitment(half))
+                .abs()
+                < f32::EPSILON
+        );
         let mut shrubs = 0;
         let mut tidal_mangroves = 0;
         let sea = planet.sea_level.unwrap();

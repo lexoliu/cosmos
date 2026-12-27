@@ -563,6 +563,82 @@ fn compute_taau_converges_drs_and_prevents_disocclusion_ghosting() {
 }
 
 #[cfg(all(target_os = "macos", feature = "metalfx"))]
+fn assert_metalfx_registration(gpu: &TestGpu, presenter: &mut ComputePresenter) {
+    // An odd number of output pixels per tile makes the two edge directions
+    // cross different subpixel phases. Compare against an unjittered native view.
+    let (d, q) = (&gpu.device, &gpu.queue);
+    let mut voxels = solid_chunk(1);
+    for y in 0..32u8 {
+        for x in 0..32u8 {
+            voxels[LocalPos::new(x, y, 31).to_index()] = 1 + u16::from((x ^ y) & 1);
+        }
+    }
+    let wall = S64Builder::new().build_for_chunk_material(&voxels);
+    presenter
+        .upsert_chunk_s64(ChunkCoord { x: 0, y: 0, z: -1 }, &wall)
+        .unwrap();
+    presenter.flush_scene_arena(d, q);
+    presenter.set_camera_origin(16, 16, 15);
+    presenter.set_camera_angles(0.0, 0.0);
+    // The wall is 15.5 m away. Project 9 output pixels per metre.
+    let half_fov = (108.0_f32 / (9.0 * 15.5)).atan();
+    presenter.set_camera_fov_degrees(2.0 * half_fov.to_degrees());
+    presenter.set_camera_offset(0.0, 0.0, 0.5);
+    presenter.set_temporal_upscaling_enabled(false);
+    presenter.set_frame_index(0);
+    let native = presenter.render_to_rgb(d, q, 1);
+    let contrast = |[r, g, _]: [u8; 3]| i32::from(r) - i32::from(g);
+    assert!(contrast(rgb_at(&native, 196, 104)) > 30);
+    assert!(contrast(rgb_at(&native, 196, 113)) < -30);
+    presenter.set_temporal_upscaling_enabled(true);
+    let scale = RenderScale::new(0.5);
+    presenter.set_render_scale(d, scale);
+    presenter.reset_temporal_history();
+
+    let mut registered = 0u64;
+    let mut displaced = [0u64; 2];
+    let phases = cosmos_render::jitter_phase_count(scale);
+    for index in 0..phases {
+        // Translate by one output pixel on both axes per frame.
+        let shift = u16::try_from(index).unwrap();
+        let delta = f32::from(shift % 9) / 9.0;
+        let origin = 16 + i32::from(shift / 9);
+        presenter.set_camera_origin(origin, origin, 15);
+        presenter.set_camera_offset(delta, delta, 0.5);
+        presenter.set_frame_index(index + 1);
+        let frame = presenter.render_to_rgb(d, q, 1);
+        if index < phases / 2 {
+            continue;
+        }
+        // Measure red-green contrast against the known motion, excluding
+        // the silhouette. Wrong projection jitter blurs the moving edges.
+        let error = |dx: u32, dy: u32| {
+            let mut total = 0;
+            for y in 40..native.height - 40 {
+                for x in 90..native.width - 90 {
+                    let expected = contrast(rgb_at(&native, x, y));
+                    let actual = contrast(rgb_at(&frame, x - index + dx - 1, y + index + dy - 1));
+                    total += u64::from(expected.abs_diff(actual));
+                }
+            }
+            total
+        };
+        registered += error(1, 1);
+        displaced[0] += error(0, 1).min(error(2, 1));
+        displaced[1] += error(1, 0).min(error(1, 2));
+    }
+    // Require a 15% registration margin on each axis. At 2x on M2 Max
+    // the correct sign gives 26–32%, the opposite sign gives just 5–8%.
+    for neighbor in displaced {
+        assert!(
+            100 * registered < 85 * neighbor,
+            "moving grid lost registration: centered={registered}, displaced={displaced:?}"
+        );
+    }
+    presenter.set_render_scale(d, RenderScale::full());
+}
+
+#[cfg(all(target_os = "macos", feature = "metalfx"))]
 #[test]
 fn metalfx_reconstructs_current_surface_across_scale_resize_and_camera_cut() {
     let gpu = create_test_gpu_without_timestamps();
@@ -584,8 +660,10 @@ fn metalfx_reconstructs_current_surface_across_scale_resize_and_camera_cut() {
         return;
     }
     presenter.upload_material_palette(d, q, &test_palette());
-    presenter.set_camera_origin(16, 16, 4);
     presenter.set_sun_direction(0.0, 0.5, 0.86);
+    assert_metalfx_registration(&gpu, &mut presenter);
+    presenter.set_camera_fov_degrees(cosmos_render::DEFAULT_CAMERA_FOV_DEGREES);
+    presenter.set_camera_origin(16, 16, 4);
     let mut builder = S64Builder::new();
     let mut controller = DynamicResolutionController::new(16.67, RenderScale::full());
     presenter.set_camera_angles(0.0, 0.0);

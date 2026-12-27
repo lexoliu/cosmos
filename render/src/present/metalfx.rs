@@ -255,8 +255,10 @@ impl TemporalUpscaler for MetalFx {
             // raymarch stores unjittered previous UV minus current UV.
             scaler.setMotionVectorScaleX(w as f32);
             scaler.setMotionVectorScaleY(h as f32);
-            scaler.setJitterOffsetX(inputs.jitter_offset[0]);
-            scaler.setJitterOffsetY(inputs.jitter_offset[1]);
+            // Ray generation offsets the sample location in image space.
+            // The projection of a stationary point shifts by the opposite amount.
+            scaler.setJitterOffsetX(-inputs.jitter_offset[0]);
+            scaler.setJitterOffsetY(-inputs.jitter_offset[1]);
             scaler.setReset(self.reset || inputs.reset_history || !inputs.history_valid);
             encoder.as_hal_mut::<Metal, _, _>(|hal| {
                 let buffer = hal

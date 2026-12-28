@@ -131,63 +131,95 @@ impl PlayerBody {
         true
     }
 
+    /// Project an attempted stride onto the nearest walkable support.
+    /// A vertical face can block the probe before it reaches the floor.
+    fn supported(self, terrain: &Terrain<'_>, probe: Vec3) -> Option<Self> {
+        let inside = self.intersects(terrain);
+        let other = if inside { probe } else { -probe };
+        if self.translated(other).intersects(terrain) == inside {
+            return None;
+        }
+        let (clear, blocked) = if inside {
+            (other, Vec3::ZERO)
+        } else {
+            (Vec3::ZERO, other)
+        };
+        let (contact, normal) = self.contact_plane(terrain, clear, blocked);
+        (normal.dot(self.local_up) >= SUPPORT_COS).then(|| Self {
+            on_ground: true,
+            step_lift: 0.0,
+            ..self.translated(contact)
+        })
+    }
+
     /// Follow a supporting voxel face along the tangent. Even a perfectly flat
     /// voxel floor slopes relative to the radial frame away from the poles.
-    fn follow_surface(&mut self, terrain: &Terrain<'_>, delta: Vec3) -> bool {
+    fn follow_surface(&mut self, terrain: &Terrain<'_>, delta: Vec3, drive: Vec3) -> bool {
         let up = self.local_up;
         let end = self.translated(delta);
         let distance = delta.length();
         // The dominant voxel face has cos(theta) >= 1/sqrt(3). Its height
         // changes by at most sqrt(2) times the projected horizontal travel.
         let rise = std::f32::consts::SQRT_2.mul_add(distance, CONTACT_MARGIN);
-        if !end.intersects(terrain) {
-            *self = end;
-            let drop = -up * rise;
-            self.on_ground = self.translate(terrain, drop);
-            if !self.on_ground {
-                // Walking off a cliff leaves the body at its true altitude.
-                *self = end;
-            }
-            self.step_lift = 0.0;
+        if self.step_lift == 0.0
+            && let Some(grounded) = end.supported(terrain, up * rise)
+        {
+            *self = grounded;
             return true;
         }
-        let mut lift = up * rise;
-        if end.translated(lift).intersects(terrain) {
-            // A one-metre riser needs headroom over the whole motion. Do not
-            // ratchet up a wall by starting a new step while already climbing.
-            let remaining = 1.0 - self.step_lift;
-            lift = up * remaining;
-            if remaining <= 0.0
-                || end.translated(lift).intersects(terrain)
-                || self.translated(lift).intersects(terrain)
-            {
-                return false;
-            }
+        if drive.dot(delta) <= 0.0 {
+            return false;
         }
-        let required = end.contact(terrain, lift, Vec3::ZERO);
-        if required.length() > rise {
-            // Raise the capsule over several substeps, with no extra forward
-            // impulse. Releasing movement cancels the step and gravity resumes.
-            let increment = up * rise;
-            if self.translated(increment).intersects(terrain) {
-                return false;
-            }
-            *self = self.translated(increment);
-            self.step_lift += rise;
-            self.on_ground = false;
-        } else {
-            *self = end.translated(required);
-            self.step_lift = 0.0;
-            self.on_ground = true;
+        // Climb parallel to the voxel face. A radial lift would shove
+        // the shoulder into an uphill riser, or pull the feet off it.
+        let axis = up.abs().max_position();
+        let top = Vec3::AXES[axis] * up[axis].signum();
+        let forward = delta.reject_from_normalized(top).normalize();
+        let across = self.translated(forward * distance);
+        // Verify clearance on both sides for the rest of a one-metre
+        // step. Never start another lift without first finding support.
+        let remaining = 1.0 - self.step_lift + CONTACT_MARGIN;
+        let lift = top * remaining;
+        if remaining <= 0.0
+            || self.translated(lift).intersects(terrain)
+            || across.translated(lift).intersects(terrain)
+        {
+            return false;
         }
+        if !across.intersects(terrain) {
+            let Some(grounded) = across.supported(terrain, top * rise) else {
+                return false;
+            };
+            *self = grounded;
+            return true;
+        }
+
+        // Spend this stride on clearing the lip first, then moving
+        // across it. The probe distance is not a climbing speed.
+        let required = across.contact(terrain, lift, Vec3::ZERO).length();
+        let height = required.min(distance);
+        let next = self.translated(top * height + forward * (distance - height));
+        if next.intersects(terrain) {
+            return false;
+        }
+        *self = next;
+        self.step_lift += height;
+        self.on_ground = false;
         true
     }
 
-    pub(super) fn walk(&mut self, terrain: &Terrain<'_>, tangent: Vec3, radial: f32, right: Vec3) {
+    pub(super) fn walk(
+        &mut self,
+        terrain: &Terrain<'_>,
+        tangent: Vec3,
+        radial: f32,
+        right: Vec3,
+        drive: Vec3,
+    ) {
         if (self.on_ground || self.step_lift > 0.0)
             && radial <= 0.0
             && tangent != Vec3::ZERO
-            && self.follow_surface(terrain, tangent)
+            && self.follow_surface(terrain, tangent, drive)
         {
             self.velocity -= self.local_up * self.velocity.dot(self.local_up);
             return;
@@ -229,7 +261,11 @@ impl PlayerBody {
             // Gravity and a voxel wall are rarely exactly parallel. A side
             // contact must not end a jump or count as a landing.
             let remaining = travel - clear;
-            travel = remaining - normal * (remaining.dot(normal) - CONTACT_MARGIN);
+            // Establish the clearance before the next sweep. If the floor
+            // and wall meet at the current pose, a margin applied only at
+            // the endpoint vanishes as the sweep bisects towards the floor.
+            self.translate(terrain, normal * CONTACT_MARGIN);
+            travel = remaining - normal * remaining.dot(normal).min(0.0);
         }
     }
 }

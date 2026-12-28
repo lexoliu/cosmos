@@ -26,15 +26,15 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::task::{Context, Poll, Wake, Waker};
 use std::thread;
 
-use cosmos_core::coord::{CHUNK_VOLUME, ChunkCoord, LocalPos};
+use cosmos_core::coord::{CHUNK_VOLUME, ChunkCoord, LocalPos, WorldPos};
 use cosmos_core::material::{MaterialRegistry, OpticalProps};
 use cosmos_render::shader::{resolved_source_for, sources};
 use cosmos_render::{
-    ComputePresenter, ComputeShaderKind, KULLA_CONTY_LUT_SIZE, KullaContyLut, KullaContyLutData,
-    MATERIAL_FLAG_GRANULAR_SOIL, MATERIAL_FLAG_GRASS_TURF, MATERIAL_FLAG_POROUS_FOLIAGE,
-    MATERIAL_FLAG_WOOD_BARK, MaterialGpu, QualityTier, ReferenceConfig, ReferenceRenderer,
-    RenderScale, S64, S64Builder, build_material_palette, encode_rgb8_png,
-    request_device_with_optional_features,
+    ComputePresenter, ComputeShaderKind, DYNAMIC_BODY_DEFAULT_FLAGS, DynamicBodyTransform,
+    KULLA_CONTY_LUT_SIZE, KullaContyLut, KullaContyLutData, MATERIAL_FLAG_GRANULAR_SOIL,
+    MATERIAL_FLAG_GRASS_TURF, MATERIAL_FLAG_POROUS_FOLIAGE, MATERIAL_FLAG_WOOD_BARK, MaterialGpu,
+    QualityTier, ReferenceConfig, ReferenceRenderer, RenderScale, S64, S64Builder,
+    build_material_palette, encode_rgb8_png, request_device_with_optional_features,
 };
 
 struct ThreadWaker(thread::Thread);
@@ -938,6 +938,141 @@ fn zero_enable_f16_and_zero_allocation_drs_with_pbr_sss() {
     );
 }
 
+const fn porous_leaves() -> MaterialGpu {
+    let mut leaves = translucent_material(
+        [0.16, 0.42, 0.12],
+        0.78,
+        1.42,
+        0.72,
+        [0.42, 0.14, 0.55],
+        0.65,
+        [0.34, 0.74, 0.16],
+    );
+    leaves.subsurface_color_pad[3] = MATERIAL_FLAG_POROUS_FOLIAGE;
+    leaves
+}
+
+fn assert_leaf_coverage(ww: u32, wh: u32, wall_hdr: &[[f32; 4]]) {
+    let mut sky_pixels = 0u32;
+    let mut leaf_pixels = 0u32;
+    for y in (wh / 4)..((wh * 3) / 4) {
+        for x in (ww / 4)..((ww * 3) / 4) {
+            let px = wall_hdr[(y * ww + x) as usize];
+            if px[3] < 0.5 {
+                sky_pixels += 1;
+            } else {
+                leaf_pixels += 1;
+            }
+        }
+    }
+    let total = (sky_pixels + leaf_pixels).max(1) as f32;
+    let sky_frac = (sky_pixels as f32) / total;
+    assert!(
+        sky_frac > 0.05 && sky_frac < 0.70,
+        "1-voxel porous leaf wall must reveal open sky gaps while keeping lush leaf coverage (sky_frac={sky_frac:.3}, sky={sky_pixels}, leaf={leaf_pixels})"
+    );
+}
+
+#[test]
+fn detached_leaves_keep_their_gaps_and_lighting_in_motion() {
+    let gpu = shared_test_gpu();
+    let (device, queue) = (&gpu.device, &gpu.queue);
+    let mut p = ComputePresenter::new(device, wgpu::TextureFormat::Rgba16Float, 96, 64);
+    p.set_temporal_upscaling_enabled(false);
+    p.upload_material_palette(device, queue, &[MaterialGpu::empty(), porous_leaves()]);
+    p.set_camera_origin(16, 16, 22);
+    p.set_camera_offset(0.5, 0.5, 0.5);
+    p.set_camera_angles(0.0, 0.0);
+    p.set_camera_fov_degrees(60.0);
+    p.set_sun_direction(0.0, 0.98, 0.2);
+    p.set_wind_velocity([6.0, 0.0, 3.0]);
+    p.set_time_s(1.35);
+    let coord = ChunkCoord { x: 0, y: 0, z: 0 };
+    let mut builder = S64Builder::new();
+    let layer = |builder: &mut S64Builder, x0: u8, y0: u8, z: u8| {
+        build_chunk_s64(builder, |grid| {
+            for y in y0..y0 + 20 {
+                for x in x0..x0 + 20 {
+                    grid[LocalPos::new(x, y, z).to_index()] = 1;
+                }
+            }
+        })
+    };
+    p.upsert_chunk_s64(coord, &layer(&mut builder, 6, 6, 14))
+        .unwrap();
+    p.flush_scene_arena(device, queue);
+    let reference = ReferenceRenderer::new(device);
+    let config = ReferenceConfig::default()
+        .with_resolution(96, 64)
+        .with_spp(2)
+        .with_max_bounces(0);
+    let capture = |p: &mut ComputePresenter| {
+        p.reset_temporal_history();
+        p.set_frame_index(1);
+        let hdr = p.render_and_readback_hdr_shaded(device, queue).2;
+        let ray = reference
+            .render_presenter_scene(device, queue, p, &config)
+            .unwrap();
+        assert!(ray.all_finite());
+        (hdr, ray.pixels)
+    };
+    let (fixed, fixed_ref) = capture(&mut p);
+    assert_leaf_coverage(96, 64, &fixed);
+    p.scene_arena_mut().clear();
+    p.flush_scene_arena(device, queue);
+    let pose = |dy| DynamicBodyTransform {
+        terrain_origin: Some(WorldPos { x: 6, y: 6, z: 14 }),
+        ..DynamicBodyTransform::from_translation([6.0, 6.0 + dy, 14.0])
+    };
+    p.upsert_dynamic_body_s64(
+        1,
+        pose(0.0),
+        DYNAMIC_BODY_DEFAULT_FLAGS,
+        [(coord, layer(&mut builder, 0, 0, 0))],
+    )
+    .unwrap();
+    for (y, offset, dy) in [(16, 0.5, 0.0), (15, 0.125, -1.375)] {
+        // Track the rigid motion with the eye. Wind phase, gaps and texture
+        // must stay attached even across an integer camera origin change.
+        p.set_camera_origin(16, y, 22);
+        p.set_camera_offset(0.5, offset, 0.5);
+        p.set_dynamic_body_transform(1, pose(dy)).unwrap();
+        p.flush_dynamic_bodies(device, queue);
+        let (hdr, ray) = capture(&mut p);
+        let mismatch = fixed
+            .iter()
+            .zip(&hdr)
+            .filter(|(a, b)| (a[3] < 0.5) != (b[3] < 0.5))
+            .count();
+        let mut error = 0.0;
+        let mut energy = 0.0;
+        for (a, b) in fixed.iter().zip(&hdr) {
+            for c in 0..3 {
+                error += (a[c] - b[c]).abs();
+                energy += a[c];
+            }
+        }
+        let different = fixed_ref
+            .iter()
+            .zip(&ray)
+            .filter(|(a, b)| (luminance(**a) - luminance(**b)).abs() > 0.01)
+            .count();
+        assert!(
+            mismatch < fixed.len() / 100,
+            "leaf gaps changed in {mismatch} pixels at {dy} m"
+        );
+        assert!(
+            error < energy * 0.05,
+            "linear RGB error at {dy} m = {}",
+            error / energy
+        );
+        assert!(
+            different < fixed_ref.len() / 50,
+            "reference changed in {different} pixels at {dy} m"
+        );
+    }
+}
+
 /// Verifies that porous foliage materials (`MATERIAL_FLAG_POROUS_FOLIAGE`):
 /// 1. Reveal open sky/background through 3D sub-voxel gaps (not solid opaque bricks),
 /// 2. Cast genuine dappled/attenuated shadows on the ground (darker than open sun,
@@ -949,16 +1084,7 @@ fn porous_foliage_transparency_dappled_shadows_and_wind_sway() {
     let gpu = shared_test_gpu();
     let mut builder = S64Builder::new();
 
-    let mut leaves = translucent_material(
-        [0.16, 0.42, 0.12],
-        0.78,
-        1.42,
-        0.72,
-        [0.42, 0.14, 0.55],
-        0.65,
-        [0.34, 0.74, 0.16],
-    );
-    leaves.subsurface_color_pad[3] = MATERIAL_FLAG_POROUS_FOLIAGE;
+    let leaves = porous_leaves();
     let stone = opaque_material([0.52, 0.52, 0.54], 0.92, 0.0, 0.0, 1.54);
     let palette = vec![MaterialGpu::empty(), leaves, stone];
 
@@ -966,19 +1092,21 @@ fn porous_foliage_transparency_dappled_shadows_and_wind_sway() {
     //    - x in 0..14: solid opaque stone roof (left ROI projects to x in [8.85, 12.50])
     //    - x in 14..18: porous foliage canopy (center ROI projects to x in [14.98, 17.02])
     //    - x in 18..32: open sunlit sky (right ROI projects to x in [19.50, 23.15])
-    let shadow_chunk = build_chunk_s64(&mut builder, |voxels| {
-        for z in 0..32u8 {
-            for x in 0..32u8 {
-                voxels[LocalPos::new(x, 4, z).to_index()] = 2;
+    let floor_with_roof = |builder: &mut S64Builder, leaf| {
+        build_chunk_s64(builder, |voxels| {
+            for z in 0..32u8 {
+                for x in 0..32u8 {
+                    voxels[LocalPos::new(x, 4, z).to_index()] = 2;
+                }
+                for x in 0..14u8 {
+                    voxels[LocalPos::new(x, 11, z).to_index()] = 2;
+                }
+                for x in 14..18u8 {
+                    voxels[LocalPos::new(x, 11, z).to_index()] = leaf;
+                }
             }
-            for x in 0..14u8 {
-                voxels[LocalPos::new(x, 11, z).to_index()] = 2;
-            }
-            for x in 14..18u8 {
-                voxels[LocalPos::new(x, 11, z).to_index()] = 1;
-            }
-        }
-    });
+        })
+    };
 
     let (vp_w, vp_h) = if gpu.is_cpu_adapter {
         (64, 36)
@@ -990,7 +1118,10 @@ fn porous_foliage_transparency_dappled_shadows_and_wind_sway() {
     presenter.set_temporal_upscaling_enabled(false);
     presenter.upload_material_palette(&gpu.device, &gpu.queue, &palette);
     presenter
-        .upsert_chunk_s64(ChunkCoord { x: 0, y: 0, z: 0 }, &shadow_chunk)
+        .upsert_chunk_s64(
+            ChunkCoord { x: 0, y: 0, z: 0 },
+            &floor_with_roof(&mut builder, 1),
+        )
         .expect("insert canopy shadow chunk");
     presenter.flush_scene_arena(&gpu.device, &gpu.queue);
     presenter.set_camera_origin(16, 9, 25);
@@ -1066,6 +1197,52 @@ fn porous_foliage_transparency_dappled_shadows_and_wind_sway() {
         still_diff / (hdr_still_a.len() as f32)
     );
 
+    // Release the same canopy. Its shadow must still be porous, even
+    // though the rays now walk the body's S64 rather than the floor's.
+    let floor = floor_with_roof(&mut builder, 0);
+    let canopy = build_chunk_s64(&mut builder, |grid| {
+        for z in 0..32 {
+            for x in 0..4 {
+                grid[LocalPos::new(x, 0, z).to_index()] = 1;
+            }
+        }
+    });
+    let source = WorldPos { x: 14, y: 11, z: 0 };
+    let coord = ChunkCoord { x: 0, y: 0, z: 0 };
+    presenter.upsert_chunk_s64(coord, &floor).unwrap();
+    presenter.flush_scene_arena(&gpu.device, &gpu.queue);
+    presenter
+        .upsert_dynamic_body_s64(
+            1,
+            DynamicBodyTransform {
+                terrain_origin: Some(source),
+                ..DynamicBodyTransform::from_translation([14.0, 11.0, 0.0])
+            },
+            DYNAMIC_BODY_DEFAULT_FLAGS,
+            [(coord, canopy)],
+        )
+        .unwrap();
+    presenter.flush_dynamic_bodies(&gpu.device, &gpu.queue);
+    presenter.set_time_s(0.0);
+    presenter.reset_temporal_history();
+    let (_, _, moving) = presenter.render_and_readback_hdr_shaded(&gpu.device, &gpu.queue);
+    let detached = mean_rgb_region(
+        &moving,
+        w,
+        (w * 7) / 16,
+        (w * 9) / 16,
+        (h * 5) / 8,
+        (h * 7) / 8,
+    );
+    for (value, fixed) in detached.into_iter().zip(canopy_shade) {
+        assert!(
+            (value - fixed).abs() < 0.1 * fixed,
+            "shadow changed on detachment, {detached:?} vs {canopy_shade:?}"
+        );
+    }
+    assert!(presenter.remove_dynamic_body(1));
+    presenter.flush_dynamic_bodies(&gpu.device, &gpu.queue);
+
     // 3. Direct see-through porosity test: a 1-voxel-thick leaf wall reveals both
     //    green leaf clusters and open sky pixels (zero alpha in shaded HDR buffer).
     let wall_chunk = build_chunk_s64(&mut builder, |voxels| {
@@ -1086,24 +1263,7 @@ fn porous_foliage_transparency_dappled_shadows_and_wind_sway() {
     presenter.set_time_s(0.0);
 
     let (ww, wh, wall_hdr) = presenter.render_and_readback_hdr_shaded(&gpu.device, &gpu.queue);
-    let mut sky_pixels = 0u32;
-    let mut leaf_pixels = 0u32;
-    for y in (wh / 4)..((wh * 3) / 4) {
-        for x in (ww / 4)..((ww * 3) / 4) {
-            let px = wall_hdr[(y * ww + x) as usize];
-            if px[3] < 0.5 {
-                sky_pixels += 1;
-            } else {
-                leaf_pixels += 1;
-            }
-        }
-    }
-    let total = (sky_pixels + leaf_pixels).max(1) as f32;
-    let sky_frac = (sky_pixels as f32) / total;
-    assert!(
-        sky_frac > 0.05 && sky_frac < 0.70,
-        "1-voxel porous leaf wall must reveal open sky gaps while keeping lush leaf coverage (sky_frac={sky_frac:.3}, sky={sky_pixels}, leaf={leaf_pixels})"
-    );
+    assert_leaf_coverage(ww, wh, &wall_hdr);
 
     // Compare identical ray seeds with and without motion. Both renders must
     // sample the presenter's wind field, including its simulation time.

@@ -177,6 +177,8 @@ The shade pass uses **ReSTIR DI** for direct lighting in scenes with many emissi
 
 Sample the exposed square of the emitter and integrate RGB extinction along the segment to the receiver. Water contributes only its occupied length. Glass, ice and foliage filter the light by wavelength. Apply transmission once to the selected direct or secondary light sample, including shadows from moving bodies.
 
+Detached terrain keeps its source grid for procedural materials and wind. Resolve leaf gaps, spectral extinction, bark orientation and inward scattering thickness in the moving shape. Combine rigid displacement with wind for reprojection. Interaction rays still target whole cells.
+
 ### Shadows — `shadow.wgsl`
 
 Per G-buffer pixel: cast ray toward the ReSTIR-chosen light direction using S64-accelerated march → shadow mask texture. STBN-jittered sun sample direction provides soft shadows for the disc-area sun.

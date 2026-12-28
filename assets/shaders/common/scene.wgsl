@@ -505,73 +505,65 @@ struct AabbHit {
     entry_normal: vec3<i32>,
 }
 
-fn intersect_aabb(
-    ro: vec3<f32>,
-    rd: vec3<f32>,
-    bmin: vec3<f32>,
-    bmax: vec3<f32>,
-    t_max: f32,
-) -> AabbHit {
-    var t_min = -1e30;
-    var t_hi = t_max;
-    var normal = vec3<i32>(0, 0, 0);
-
-    if (abs(rd.x) < 1e-8) {
-        if (ro.x < bmin.x || ro.x > bmax.x) {
-            return AabbHit(false, 0.0, 0.0, vec3<i32>(0, 0, 0));
-        }
-    } else {
-        let inv_x = 1.0 / rd.x;
-        let a = (bmin.x - ro.x) * inv_x;
-        let b = (bmax.x - ro.x) * inv_x;
-        let t0 = min(a, b);
-        let t1 = max(a, b);
-        if (t0 > t_min) {
-            t_min = t0;
-            normal = vec3<i32>(select(1, -1, rd.x > 0.0), 0, 0);
-        }
-        t_hi = min(t_hi, t1);
-    }
-
-    if (abs(rd.y) < 1e-8) {
-        if (ro.y < bmin.y || ro.y > bmax.y) {
-            return AabbHit(false, 0.0, 0.0, vec3<i32>(0, 0, 0));
-        }
-    } else {
-        let inv_y = 1.0 / rd.y;
-        let a = (bmin.y - ro.y) * inv_y;
-        let b = (bmax.y - ro.y) * inv_y;
-        let t0 = min(a, b);
-        let t1 = max(a, b);
-        if (t0 > t_min) {
-            t_min = t0;
-            normal = vec3<i32>(0, select(1, -1, rd.y > 0.0), 0);
-        }
-        t_hi = min(t_hi, t1);
-    }
-
-    if (abs(rd.z) < 1e-8) {
-        if (ro.z < bmin.z || ro.z > bmax.z) {
-            return AabbHit(false, 0.0, 0.0, vec3<i32>(0, 0, 0));
-        }
-    } else {
-        let inv_z = 1.0 / rd.z;
-        let a = (bmin.z - ro.z) * inv_z;
-        let b = (bmax.z - ro.z) * inv_z;
-        let t0 = min(a, b);
-        let t1 = max(a, b);
-        if (t0 > t_min) {
-            t_min = t0;
-            normal = vec3<i32>(0, 0, select(1, -1, rd.z > 0.0));
-        }
-        t_hi = min(t_hi, t1);
-    }
-
-    if (t_hi < max(t_min, 0.0)) {
-        return AabbHit(false, 0.0, 0.0, vec3<i32>(0, 0, 0));
-    }
-    return AabbHit(true, max(t_min, 0.0), t_hi, normal);
+// Reuse one reciprocal per ray axis for the whole BVH and the voxel walk.
+// Rays may cross a very long box even when their tilt is negligible inside
+// a single cell, so keep the two parallelism thresholds distinct.
+struct RaySlopes {
+    slabs: vec3<f32>,
+    cells: vec3<f32>,
 }
+
+fn ray_slopes(dir: vec3<f32>) -> RaySlopes {
+    let crosses = abs(dir) >= vec3<f32>(1e-8);
+    let inv = vec3<f32>(1.0) / select(vec3<f32>(1.0), dir, crosses);
+    return RaySlopes(
+        select(vec3<f32>(0.0), inv, crosses),
+        select(vec3<f32>(0.0), inv, abs(dir) > vec3<f32>(1e-6)),
+    );
+}
+
+// Resolve simultaneous crossings in X, Y, Z order on entry and exit.
+fn crossing_normal(t: f32, times: vec3<f32>, positive: vec3<bool>) -> vec3<i32> {
+    let x = t == times.x;
+    let y = !x && t == times.y;
+    let mask = vec3<bool>(x, y, !x && !y);
+    let sign_n = select(vec3<i32>(1), vec3<i32>(-1), positive);
+    return select(vec3<i32>(0), sign_n, mask);
+}
+
+fn intersect_aabb(
+    inv: vec3<f32>,
+    lo: vec3<f32>,
+    hi: vec3<f32>,
+    limit: f32,
+) -> AabbHit {
+    let parallel = inv == vec3<f32>(0.0);
+    let a = lo * inv;
+    let b = hi * inv;
+    // A parallel ray on either slab plane is inside. Do not form 0 * infinity.
+    let outside = (lo > vec3<f32>(0.0)) | (hi < vec3<f32>(0.0));
+    let near = select(min(a, b), vec3<f32>(-1e30), parallel);
+    let far = select(max(a, b), vec3<f32>(1e30), parallel);
+    let first = max(near.x, max(near.y, near.z));
+    let enter = max(first, 0.0);
+    let leave = min(limit, min(far.x, min(far.y, far.z)));
+    let hit = !any(parallel & outside) && leave >= enter;
+    let normal = crossing_normal(first, near, inv > vec3<f32>(0.0));
+    return AabbHit(hit, enter, leave, normal);
+}
+
+// A severed crown retains the material frame of its original grid.
+fn terrain_source(body: DynamicBodyGpu) -> vec3<i32> {
+    let delta = vec3<f32>(body.prev_pos_rel_pad.w, body.world_aabb_min.w, body.world_aabb_max.w);
+    return scene_camera_voxel() + vec3<i32>(delta);
+}
+
+const BODY_SURFACE: u32 = 0u;
+const BODY_PICK: u32 = 1u;
+const BODY_DIFFUSE: u32 = 2u;
+const BODY_RECHECK: u32 = 3u;
+const BODY_SHADOW: u32 = 4u;
+const BODY_SHADOW_DETAIL: u32 = 5u;
 
 /// Transform a camera-relative ray into `body`'s local S64 space and march its
 /// hierarchical voxel tree up to `best_t`.
@@ -581,6 +573,8 @@ fn trace_single_dynamic_body(
     ray_origin_rel: vec3<f32>,
     dir: vec3<f32>,
     best_t: f32,
+    mode: u32,
+    optical_depth: ptr<function, vec3<f32>>,
 ) -> RayHit {
     let scale = select(1.0, body.local_aabb_min.w, body.local_aabb_min.w > 1e-4);
     let inv_scale = 1.0 / scale;
@@ -590,7 +584,8 @@ fn trace_single_dynamic_body(
     let best_t_local = best_t * inv_scale;
     let lmin = body.local_aabb_min.xyz;
     let lmax = body.local_aabb_max.xyz;
-    let aabb = intersect_aabb(local_origin, local_dir, lmin, lmax, best_t_local);
+    let slopes = ray_slopes(local_dir);
+    let aabb = intersect_aabb(slopes.slabs, lmin - local_origin, lmax - local_origin, best_t_local);
     if (!aabb.hit) {
         return scene_ray_miss();
     }
@@ -603,12 +598,11 @@ fn trace_single_dynamic_body(
 
     let lmin_i = vec3<i32>(floor(lmin));
     let lmax_i = vec3<i32>(ceil(lmax)) - vec3<i32>(1, 1, 1);
-    let step_sign = vec3<i32>(
-        axis_sign(local_dir.x),
-        axis_sign(local_dir.y),
-        axis_sign(local_dir.z),
-    );
+    let origin_cell = vec3<i32>(floor(local_origin));
+    let origin_frac = local_origin - vec3<f32>(origin_cell);
+    let inv_dir = slopes.cells;
     var normal = aabb.entry_normal;
+    var detail_count = 0u;
 
     for (var i = 0u; i < DYN_MAX_STEPS; i += 1u) {
         let eps = min(1e-4, 0.5 * max(t_limit - t, 0.0));
@@ -621,60 +615,55 @@ fn trace_single_dynamic_body(
         }
 
         let sample = sample_dynamic_body_voxel(body, voxel);
+        let cell = voxel & vec3<i32>(~(sample.skip - 1));
+        let crossing = cell_exit(cell, sample.skip, origin_cell, origin_frac, local_dir, inv_dir);
         if (sample.material != 0u) {
-            var hit_local_normal = normal;
-            if (hit_local_normal.x == 0 && hit_local_normal.y == 0 && hit_local_normal.z == 0) {
-                let ad = abs(local_dir);
-                if (ad.x >= ad.y && ad.x >= ad.z) {
-                    hit_local_normal = vec3<i32>(-step_sign.x, 0, 0);
-                } else if (ad.y >= ad.z) {
-                    hit_local_normal = vec3<i32>(0, -step_sign.y, 0);
+            let leaf = body.payload_meta.w != 0u && material_is_porous_foliage(sample.material);
+            if (leaf && mode >= BODY_SHADOW) {
+                if (mode == BODY_SHADOW_DETAIL && detail_count < 2u
+                        && t * scale < FOLIAGE_SHADOW_DETAIL_MAX_DIST) {
+                    detail_count += 1u;
+                    let source = terrain_source(body);
+                    *optical_depth += scale * foliage_optical_depth(
+                        source + voxel, source + origin_cell, origin_frac, local_dir, inv_dir,
+                        t, t_limit, sample.material,
+                    );
                 } else {
-                    hit_local_normal = vec3<i32>(0, 0, -step_sign.z);
+                    let length_m = max(min(crossing.distance, t_limit) - t, 0.0) * scale;
+                    *optical_depth += length_m * shadow_extinction(
+                        sample.material, material_opacity_of(sample.material), 1.0,
+                    );
+                }
+            } else {
+                var hit_normal = normal;
+                var hit_t = t;
+                // ReSTIR has already sampled porosity on the outgoing ray.
+                // Its reuse test only vetoes opaque blockers.
+                var solid = mode != BODY_RECHECK || material_opacity_of(sample.material) >= 0.99;
+                if (leaf && mode == BODY_DIFFUSE && t * scale < FOLIAGE_DETAIL_MAX_DIST) {
+                    solid = t > 0.0 && diffuse_leaf_hit(terrain_source(body) + voxel,
+                        origin_frac, local_dir, t, sample.material);
+                } else if (leaf && mode == BODY_SURFACE && t * scale < FOLIAGE_DETAIL_MAX_DIST) {
+                    let source = terrain_source(body);
+                    let micro = trace_foliage_voxel_hit(
+                        source + voxel, source + origin_cell, origin_frac, local_dir, inv_dir,
+                        t, normal, t_limit, sample.material,
+                    );
+                    solid = micro.hit;
+                    hit_normal = micro.local_normal;
+                    hit_t = micro.distance;
+                }
+                if (solid) {
+                    if (all(hit_normal == vec3<i32>(0))) {
+                        hit_normal = default_face_normal(local_dir, vec3<i32>(sign(local_dir)));
+                    }
+                    let world_normal = normalize(quat_rotate(body.rotation, vec3<f32>(hit_normal)));
+                    return RayHit(true, voxel, hit_normal, world_normal, hit_t * scale, sample.material, body_index);
                 }
             }
-            let world_normal = normalize(quat_rotate(body.rotation, vec3<f32>(hit_local_normal)));
-            return RayHit(
-                true,
-                voxel,
-                hit_local_normal,
-                world_normal,
-                t * scale,
-                sample.material,
-                body_index,
-            );
         }
-
-        let align_mask = ~(sample.skip - 1);
-        let cell = vec3<i32>(voxel.x & align_mask, voxel.y & align_mask, voxel.z & align_mask);
-
-        var t_axis = vec3<f32>(1e30, 1e30, 1e30);
-        if (abs(local_dir.x) > 1e-6) {
-            let bound = select(f32(cell.x), f32(cell.x + sample.skip), local_dir.x > 0.0);
-            t_axis.x = (bound - local_origin.x) / local_dir.x;
-        }
-        if (abs(local_dir.y) > 1e-6) {
-            let bound = select(f32(cell.y), f32(cell.y + sample.skip), local_dir.y > 0.0);
-            t_axis.y = (bound - local_origin.y) / local_dir.y;
-        }
-        if (abs(local_dir.z) > 1e-6) {
-            let bound = select(f32(cell.z), f32(cell.z + sample.skip), local_dir.z > 0.0);
-            t_axis.z = (bound - local_origin.z) / local_dir.z;
-        }
-
-        var t_next = 0.0;
-        if (t_axis.x <= t_axis.y && t_axis.x <= t_axis.z) {
-            normal = vec3<i32>(-step_sign.x, 0, 0);
-            t_next = t_axis.x;
-        } else if (t_axis.y <= t_axis.z) {
-            normal = vec3<i32>(0, -step_sign.y, 0);
-            t_next = t_axis.y;
-        } else {
-            normal = vec3<i32>(0, 0, -step_sign.z);
-            t_next = t_axis.z;
-        }
-
-        t = max(t_next, t + 1e-4);
+        normal = crossing.normal;
+        t = max(crossing.distance, t + 1e-4);
         if (t >= t_limit) {
             break;
         }
@@ -684,14 +673,16 @@ fn trace_single_dynamic_body(
 }
 
 /// Traverse the flat BVH of active dynamic bodies in pre-order, returning the
-/// closest hit strictly within `max_distance` (or the first hit if `any_hit`).
-fn trace_dynamic_bodies(
+/// closest surface or the first opaque blocker along a shadow ray.
+fn trace_dynamic_bvh(
     origin: vec3<f32>,
     dir: vec3<f32>,
     max_distance: f32,
-    required_flags: u32,
-    any_hit: bool,
+    mode: u32,
+    optical_depth: ptr<function, vec3<f32>>,
 ) -> RayHit {
+    let shadow = mode >= BODY_RECHECK;
+    let required_flags = DYNAMIC_BODY_FLAG_ACTIVE | select(0u, DYNAMIC_BODY_FLAG_CAST_SHADOWS, shadow);
     if ((params.scene_flags & SCENE_DYNAMIC_BODIES) == 0u) {
         return scene_ray_miss();
     }
@@ -700,16 +691,16 @@ fn trace_dynamic_bodies(
     var best_t = max_distance;
     // Every missing node points past its entire subtree. The root carries
     // the active length even when the backing buffer still holds more nodes.
+    let inv = ray_slopes(dir).slabs;
     let end = dynamic_bvh_nodes[0].node_info.w;
     var index = 0u;
     while (index < end) {
         let node = dynamic_bvh_nodes[index];
         index = node.node_info.w;
         let box_hit = intersect_aabb(
-            ray_origin_rel,
-            dir,
-            node.aabb_min.xyz,
-            node.aabb_max.xyz,
+            inv,
+            node.aabb_min.xyz - ray_origin_rel,
+            node.aabb_max.xyz - ray_origin_rel,
             best_t,
         );
         if (!box_hit.hit) {
@@ -725,11 +716,11 @@ fn trace_dynamic_bodies(
                 if ((body.grid_dims_flags.w & required_flags) != required_flags) {
                     continue;
                 }
-                let hit = trace_single_dynamic_body(body_idx, body, ray_origin_rel, dir, best_t);
+                let hit = trace_single_dynamic_body(body_idx, body, ray_origin_rel, dir, best_t, mode, optical_depth);
                 if (hit.hit) {
                     best = hit;
                     best_t = hit.distance;
-                    if (any_hit) {
+                    if (shadow) {
                         return best;
                     }
                 }
@@ -739,6 +730,23 @@ fn trace_dynamic_bodies(
         }
     }
     return best;
+}
+
+fn trace_dynamic_bodies(origin: vec3<f32>, dir: vec3<f32>, limit: f32, mode: u32) -> RayHit {
+    var depth = vec3<f32>(0.0);
+    return trace_dynamic_bvh(origin, dir, limit, mode, &depth);
+}
+
+fn dynamic_transmittance(origin: vec3<f32>, dir: vec3<f32>, limit: f32, detailed: bool) -> vec3<f32> {
+    if ((params.scene_flags & SCENE_DYNAMIC_BODIES) == 0u) {
+        return vec3<f32>(1.0);
+    }
+    var depth = vec3<f32>(0.0);
+    let mode = select(BODY_SHADOW, BODY_SHADOW_DETAIL, detailed);
+    if (trace_dynamic_bvh(origin, dir, limit, mode, &depth).hit) {
+        return vec3<f32>(0.0);
+    }
+    return exp(-depth);
 }
 
 /// Sub-voxel resolution along each axis for porous foliage clusters (`8^3`, 12.5 cm micro-voxels).
@@ -1217,11 +1225,7 @@ fn cell_exit(cell: vec3<i32>, size: i32, base: vec3<i32>, frac: vec3<f32>,
     let planes = (vec3<f32>(bound - base) - frac) * inv_dir;
     let times = select(vec3<f32>(1e30), planes, abs(dir) > vec3<f32>(1e-6));
     let t = min(times.x, min(times.y, times.z));
-    let x = t == times.x;
-    let y = !x && t == times.y;
-    let mask = vec3<bool>(x, y, !x && !y);
-    let sign_n = select(vec3<i32>(1), vec3<i32>(-1), positive);
-    return CellExit(t, select(vec3<i32>(0), sign_n, mask));
+    return CellExit(t, crossing_normal(t, times, positive));
 }
 
 fn adjacent_voxel(cell: vec3<i32>, size: i32, rel: vec3<f32>, base: vec3<i32>,
@@ -1340,7 +1344,7 @@ fn trace_medium_static(origin: vec3<f32>, dir: vec3<f32>, max_dist: f32, medium:
 
 fn trace_medium(origin: vec3<f32>, dir: vec3<f32>, max_dist: f32, medium: u32) -> RayHit {
     let terrain = trace_medium_static(origin, dir, max_dist, medium);
-    let body = trace_dynamic_bodies(origin, dir, terrain.distance, DYNAMIC_BODY_FLAG_ACTIVE, false);
+    let body = trace_dynamic_bodies(origin, dir, terrain.distance, BODY_SURFACE);
     if (body.hit) {
         return body;
     }
@@ -1363,17 +1367,14 @@ fn trace_static_scene(origin: vec3<f32>, dir: vec3<f32>, max_distance: f32) -> R
     let aabb_max_i = scene_aabb_max_i();
     let bmin_rel = vec3<f32>(aabb_min_i - origin_cell) - origin_frac;
     let bmax_rel = vec3<f32>(aabb_max_i - origin_cell) - origin_frac;
-    let scene_box = intersect_aabb(vec3<f32>(0.0), dir, bmin_rel, bmax_rel, max_distance);
+    let slopes = ray_slopes(dir);
+    let scene_box = intersect_aabb(slopes.slabs, bmin_rel, bmax_rel, max_distance);
     if (!scene_box.hit) {
         return scene_ray_miss();
     }
     let t_limit = min(max_distance, scene_box.t_exit + 0.05);
     let step_sign = vec3<i32>(axis_sign(dir.x), axis_sign(dir.y), axis_sign(dir.z));
-    let inv_dir = vec3<f32>(
-        select(0.0, 1.0 / dir.x, abs(dir.x) > 1e-6),
-        select(0.0, 1.0 / dir.y, abs(dir.y) > 1e-6),
-        select(0.0, 1.0 / dir.z, abs(dir.z) > 1e-6),
-    );
+    let inv_dir = slopes.cells;
     var t = scene_box.t_enter;
     var normal = scene_box.entry_normal;
     var voxel = origin_cell;
@@ -1462,16 +1463,13 @@ fn trace_static_scene_gi_opaque(origin: vec3<f32>, dir: vec3<f32>, max_distance:
     let aabb_max_i = scene_aabb_max_i();
     let bmin_rel = vec3<f32>(aabb_min_i - origin_cell) - origin_frac;
     let bmax_rel = vec3<f32>(aabb_max_i - origin_cell) - origin_frac;
-    let scene_box = intersect_aabb(vec3<f32>(0.0), dir, bmin_rel, bmax_rel, max_distance);
+    let slopes = ray_slopes(dir);
+    let scene_box = intersect_aabb(slopes.slabs, bmin_rel, bmax_rel, max_distance);
     if (!scene_box.hit) {
         return false;
     }
     let t_limit = min(max_distance, scene_box.t_exit + 0.05);
-    let inv_dir = vec3<f32>(
-        select(0.0, 1.0 / dir.x, abs(dir.x) > 1e-6),
-        select(0.0, 1.0 / dir.y, abs(dir.y) > 1e-6),
-        select(0.0, 1.0 / dir.z, abs(dir.z) > 1e-6),
-    );
+    let inv_dir = slopes.cells;
     var t = scene_box.t_enter;
     var voxel = origin_cell;
     if (t > 0.0) {
@@ -1506,6 +1504,13 @@ fn trace_static_scene_gi_opaque(origin: vec3<f32>, dir: vec3<f32>, max_distance:
     return false;
 }
 
+// Use the same wind-displaced subcell for a diffuse bounce on either grid.
+fn diffuse_leaf_hit(voxel: vec3<i32>, frac: vec3<f32>, dir: vec3<f32>, t: f32, material: u32) -> bool {
+    let wrapped = vec3<f32>(surface_voxel(voxel) & vec3<i32>(511));
+    let p = wrapped + fract(frac + dir * (t + 0.45)) - foliage_wind_offset_at(voxel, params.time_s);
+    return foliage_micro_solid_at(p, foliage_threshold_for_opacity(material_opacity_of(material)));
+}
+
 /// Static GI march. Resolve near foliage with a wind-displaced occupancy
 /// sample and switch to four-metre cells beyond 16 m.
 fn trace_static_scene_gi(origin: vec3<f32>, dir: vec3<f32>, max_distance: f32) -> RayHit {
@@ -1519,17 +1524,14 @@ fn trace_static_scene_gi(origin: vec3<f32>, dir: vec3<f32>, max_distance: f32) -
     let aabb_max_i = scene_aabb_max_i();
     let bmin_rel = vec3<f32>(aabb_min_i - origin_cell) - origin_frac;
     let bmax_rel = vec3<f32>(aabb_max_i - origin_cell) - origin_frac;
-    let scene_box = intersect_aabb(vec3<f32>(0.0), dir, bmin_rel, bmax_rel, max_distance);
+    let slopes = ray_slopes(dir);
+    let scene_box = intersect_aabb(slopes.slabs, bmin_rel, bmax_rel, max_distance);
     if (!scene_box.hit) {
         return scene_ray_miss();
     }
     let t_limit = min(max_distance, scene_box.t_exit + 0.05);
     let step_sign = vec3<i32>(axis_sign(dir.x), axis_sign(dir.y), axis_sign(dir.z));
-    let inv_dir = vec3<f32>(
-        select(0.0, 1.0 / dir.x, abs(dir.x) > 1e-6),
-        select(0.0, 1.0 / dir.y, abs(dir.y) > 1e-6),
-        select(0.0, 1.0 / dir.z, abs(dir.z) > 1e-6),
-    );
+    let inv_dir = slopes.cells;
     var t = scene_box.t_enter;
     var normal = scene_box.entry_normal;
     var voxel = origin_cell;
@@ -1551,23 +1553,10 @@ fn trace_static_scene_gi(origin: vec3<f32>, dir: vec3<f32>, max_distance: f32) -
                 return hit;
             }
         } else if (sample.material != 0u) {
-            if (t < FOLIAGE_DETAIL_MAX_DIST && material_is_porous_foliage(sample.material)) {
-                if (i > 0u) {
-                    let v_wrap = vec3<f32>(surface_voxel(voxel) & vec3<i32>(511));
-                    let p_mid = v_wrap + fract(origin_frac + dir * (t + 0.45))
-                        - foliage_wind_offset_at(voxel, params.time_s);
-                    let threshold = foliage_threshold_for_opacity(material_opacity_of(sample.material));
-                    if (foliage_micro_solid_at(p_mid, threshold)) {
-                        var hit_n = normal;
-                        if (hit_n.x == 0 && hit_n.y == 0 && hit_n.z == 0) {
-                            hit_n = default_face_normal(dir, step_sign);
-                        }
-                        return RayHit(true, voxel, hit_n, vec3<f32>(hit_n), t, sample.material, SCENE_NO_BODY);
-                    }
-                }
-            } else {
+            let leaf = t < FOLIAGE_DETAIL_MAX_DIST && material_is_porous_foliage(sample.material);
+            if (!leaf || (i > 0u && diffuse_leaf_hit(voxel, origin_frac, dir, t, sample.material))) {
                 var hit_n = normal;
-                if (hit_n.x == 0 && hit_n.y == 0 && hit_n.z == 0) {
+                if (all(hit_n == vec3<i32>(0))) {
                     hit_n = default_face_normal(dir, step_sign);
                 }
                 return RayHit(true, voxel, hit_n, vec3<f32>(hit_n), t, sample.material, SCENE_NO_BODY);
@@ -1602,17 +1591,14 @@ fn trace_static_scene_vis(origin: vec3<f32>, dir: vec3<f32>, max_distance: f32, 
     let aabb_max_i = scene_aabb_max_i();
     let bmin_rel = vec3<f32>(aabb_min_i - origin_cell) - origin_frac;
     let bmax_rel = vec3<f32>(aabb_max_i - origin_cell) - origin_frac;
-    let scene_box = intersect_aabb(vec3<f32>(0.0), dir, bmin_rel, bmax_rel, max_distance);
+    let slopes = ray_slopes(dir);
+    let scene_box = intersect_aabb(slopes.slabs, bmin_rel, bmax_rel, max_distance);
     if (!scene_box.hit) {
         return scene_ray_miss();
     }
     let t_limit = min(max_distance, scene_box.t_exit + 0.05);
     let step_sign = vec3<i32>(axis_sign(dir.x), axis_sign(dir.y), axis_sign(dir.z));
-    let inv_dir = vec3<f32>(
-        select(0.0, 1.0 / dir.x, abs(dir.x) > 1e-6),
-        select(0.0, 1.0 / dir.y, abs(dir.y) > 1e-6),
-        select(0.0, 1.0 / dir.z, abs(dir.z) > 1e-6),
-    );
+    let inv_dir = slopes.cells;
     var t = scene_box.t_enter;
     var normal = scene_box.entry_normal;
     var voxel = origin_cell;
@@ -1659,13 +1645,7 @@ fn trace_static_scene_vis(origin: vec3<f32>, dir: vec3<f32>, max_distance: f32, 
 fn trace_scene_gi(origin: vec3<f32>, dir: vec3<f32>, max_distance: f32) -> RayHit {
     let static_hit = trace_static_scene_gi(origin, dir, max_distance);
     let dyn_limit = select(max_distance, static_hit.distance, static_hit.hit);
-    let dyn_hit = trace_dynamic_bodies(
-        origin,
-        dir,
-        dyn_limit,
-        DYNAMIC_BODY_FLAG_ACTIVE,
-        false,
-    );
+    let dyn_hit = trace_dynamic_bodies(origin, dir, dyn_limit, BODY_DIFFUSE);
     if (dyn_hit.hit) {
         return dyn_hit;
     }
@@ -1677,13 +1657,7 @@ fn trace_scene_gi(origin: vec3<f32>, dir: vec3<f32>, max_distance: f32) -> RayHi
 fn trace_scene(origin: vec3<f32>, dir: vec3<f32>, max_distance: f32) -> RayHit {
     let static_hit = trace_static_scene(origin, dir, max_distance);
     let dyn_limit = select(max_distance, static_hit.distance, static_hit.hit);
-    let dyn_hit = trace_dynamic_bodies(
-        origin,
-        dir,
-        dyn_limit,
-        DYNAMIC_BODY_FLAG_ACTIVE,
-        false,
-    );
+    let dyn_hit = trace_dynamic_bodies(origin, dir, dyn_limit, BODY_SURFACE);
     if (dyn_hit.hit) {
         return dyn_hit;
     }
@@ -1695,13 +1669,7 @@ fn trace_scene(origin: vec3<f32>, dir: vec3<f32>, max_distance: f32) -> RayHit {
 fn trace_scene_solid(origin: vec3<f32>, dir: vec3<f32>, max_distance: f32, through_water: bool) -> RayHit {
     let static_hit = trace_static_scene_vis(origin, dir, max_distance, through_water);
     let dyn_limit = select(max_distance, static_hit.distance, static_hit.hit);
-    let dyn_hit = trace_dynamic_bodies(
-        origin,
-        dir,
-        dyn_limit,
-        DYNAMIC_BODY_FLAG_ACTIVE,
-        false,
-    );
+    let dyn_hit = trace_dynamic_bodies(origin, dir, dyn_limit, BODY_PICK);
     if (dyn_hit.hit) {
         return dyn_hit;
     }
@@ -1731,14 +1699,15 @@ fn trace_shadow_transmittance_impl(
     detailed_foliage: bool,
     coarse_lod: bool,
 ) -> vec3<f32> {
+    var moving = vec3<f32>(1.0);
     if (!coarse_lod) {
-        let flags = DYNAMIC_BODY_FLAG_ACTIVE | DYNAMIC_BODY_FLAG_CAST_SHADOWS;
-        if (trace_dynamic_bodies(origin, dir, max_distance, flags, true).hit) {
+        moving = dynamic_transmittance(origin, dir, max_distance, detailed_foliage);
+        if (!any(moving > vec3<f32>(0.0))) {
             return vec3<f32>(0.0);
         }
     }
     if (scene_is_empty()) {
-        return vec3<f32>(1.0);
+        return moving;
     }
 
     let origin_cell = vec3<i32>(floor(origin));
@@ -1747,16 +1716,13 @@ fn trace_shadow_transmittance_impl(
     let aabb_max_i = scene_aabb_max_i();
     let bmin_rel = vec3<f32>(aabb_min_i - origin_cell) - origin_frac;
     let bmax_rel = vec3<f32>(aabb_max_i - origin_cell) - origin_frac;
-    let scene_box = intersect_aabb(vec3<f32>(0.0), dir, bmin_rel, bmax_rel, max_distance);
+    let slopes = ray_slopes(dir);
+    let scene_box = intersect_aabb(slopes.slabs, bmin_rel, bmax_rel, max_distance);
     if (!scene_box.hit) {
-        return vec3<f32>(1.0);
+        return moving;
     }
     let t_limit = min(max_distance, scene_box.t_exit + 0.05);
-    let inv_dir = vec3<f32>(
-        select(0.0, 1.0 / dir.x, abs(dir.x) > 1e-6),
-        select(0.0, 1.0 / dir.y, abs(dir.y) > 1e-6),
-        select(0.0, 1.0 / dir.z, abs(dir.z) > 1e-6),
-    );
+    let inv_dir = slopes.cells;
     var t = scene_box.t_enter;
     var voxel = origin_cell;
     if (t > 0.0) {
@@ -1834,7 +1800,7 @@ fn trace_shadow_transmittance_impl(
         voxel = adjacent_voxel(cell, span, origin_frac + dir * t, origin_cell, crossing.normal);
     }
 
-    return exp(-optical_depth);
+    return moving * exp(-optical_depth);
 }
 
 /// Physical RGB shadow transmittance with near-field porous 3D foliage dappling.
@@ -1850,6 +1816,15 @@ fn trace_shadow_transmittance_coarse(
     max_distance: f32,
 ) -> vec3<f32> {
     return trace_static_optics(origin, dir, max_distance, 24u, 12.0, -log(0.005));
+}
+
+// Secondary illumination of a moving surface includes the rest of the body.
+fn bounce_visibility(body_index: u32, origin: vec3<f32>, dir: vec3<f32>, limit: f32) -> vec3<f32> {
+    let tr = trace_shadow_transmittance_coarse(origin, dir, limit);
+    if (body_index != SCENE_NO_BODY && any(tr > vec3<f32>(0.0))) {
+        return tr * dynamic_transmittance(origin, dir, limit, false);
+    }
+    return tr;
 }
 
 // Volumetric shafts use the same extinction law over a shorter detailed path.
@@ -1887,16 +1862,13 @@ fn trace_static_optics(
     let aabb_max_i = scene_aabb_max_i();
     let bmin_rel = vec3<f32>(aabb_min_i - origin_cell) - origin_frac;
     let bmax_rel = vec3<f32>(aabb_max_i - origin_cell) - origin_frac;
-    let scene_box = intersect_aabb(vec3<f32>(0.0), dir, bmin_rel, bmax_rel, max_distance);
+    let slopes = ray_slopes(dir);
+    let scene_box = intersect_aabb(slopes.slabs, bmin_rel, bmax_rel, max_distance);
     if (!scene_box.hit) {
         return vec3<f32>(1.0);
     }
     let t_limit = min(max_distance, scene_box.t_exit + 0.05);
-    let inv_dir = vec3<f32>(
-        select(0.0, 1.0 / dir.x, abs(dir.x) > 1e-6),
-        select(0.0, 1.0 / dir.y, abs(dir.y) > 1e-6),
-        select(0.0, 1.0 / dir.z, abs(dir.z) > 1e-6),
-    );
+    let inv_dir = slopes.cells;
     var t = scene_box.t_enter;
     var voxel = origin_cell;
     if (t > 0.0) {

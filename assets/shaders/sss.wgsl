@@ -56,6 +56,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let surface_world = camera_origin() + pos_depth.xyz;
 
     let known_sun_vis = textureLoad(shadow_in, coord, 0).rgb;
-    let sss = evaluate_sss_with_sun_vis(surface_world, geom_n, v, material, true, known_sun_vis);
+    let body_index = unpack_gbuffer_body_slot(normal_material.w) - 1u;
+    let sss = evaluate_sss_with_sun_vis(surface_world, geom_n, v, material, body_index, true, known_sun_vis);
     textureStore(sss_out, out_coord, vec4<f32>(sss, 1.0));
 }

@@ -11,7 +11,7 @@
 //! payload slice.
 
 use bytemuck::{Pod, Zeroable, cast_slice};
-use cosmos_core::coord::{CHUNK_SIZE, CHUNK_VOLUME, ChunkCoord, LocalPos};
+use cosmos_core::coord::{CHUNK_SIZE, CHUNK_VOLUME, ChunkCoord, LocalPos, WorldPos};
 use cosmos_core::voxel::MaterialId;
 use rustc_hash::FxHashMap;
 use thiserror::Error;
@@ -112,15 +112,14 @@ pub struct DynamicBodyTransform {
     /// Uniform edge length of each local body voxel in SI metres (`1.0` for standard bodies;
     /// e.g. `0.10..=0.14` for high-detail multi-voxel creature models).
     pub voxel_scale: f32,
+    /// Source grid for detached terrain. Keeps foliage, grain and wind phase
+    /// anchored to the same voxels as the surrounding, undisturbed world.
+    pub terrain_origin: Option<WorldPos>,
 }
 
 impl Default for DynamicBodyTransform {
     fn default() -> Self {
-        Self {
-            position_m: [0.0, 0.0, 0.0],
-            rotation: [0.0, 0.0, 0.0, 1.0],
-            voxel_scale: 1.0,
-        }
+        Self::from_translation([0.0; 3])
     }
 }
 
@@ -129,9 +128,8 @@ impl DynamicBodyTransform {
     #[must_use]
     pub fn new(position_m: [f64; 3], rotation: [f32; 4]) -> Self {
         Self {
-            position_m,
             rotation: quat_normalize(rotation),
-            voxel_scale: 1.0,
+            ..Self::from_translation(position_m)
         }
     }
 
@@ -157,6 +155,7 @@ impl DynamicBodyTransform {
             position_m,
             rotation: [0.0, 0.0, 0.0, 1.0],
             voxel_scale: 1.0,
+            terrain_origin: None,
         }
     }
 
@@ -164,9 +163,8 @@ impl DynamicBodyTransform {
     #[must_use]
     pub fn from_position_axis_angle(position_m: [f64; 3], axis: [f32; 3], angle_rad: f32) -> Self {
         Self {
-            position_m,
             rotation: quat_from_axis_angle(axis, angle_rad),
-            voxel_scale: 1.0,
+            ..Self::from_translation(position_m)
         }
     }
 
@@ -178,9 +176,9 @@ impl DynamicBodyTransform {
             1.0
         };
         Self {
-            position_m: self.position_m,
             rotation: quat_normalize(self.rotation),
             voxel_scale: scale,
+            ..self
         }
     }
 }
@@ -247,15 +245,15 @@ pub struct DynamicBodyGpu {
     pub rotation: [f32; 4],
     /// Conjugate unit quaternion `[-x, -y, -z, w]` rotating world -> body-local.
     pub inv_rotation: [f32; 4],
-    /// `xyz` = previous-frame body origin relative to current camera (m), `w` = 0.0.
+    /// `xyz` = previous-frame body origin relative to current camera (m), `w` = terrain source X relative to the camera voxel.
     pub prev_pos_rel_pad: [f32; 4],
     /// Previous-frame unit quaternion `[x, y, z, w]` for body-relative motion vectors.
     pub prev_rotation: [f32; 4],
-    /// Tight world-space AABB min in camera-relative coords (`xyz`), `w` = 0.0.
+    /// Tight camera-relative AABB min (`xyz`), `w` = terrain source Y relative to the camera voxel.
     pub world_aabb_min: [f32; 4],
-    /// Tight world-space AABB max in camera-relative coords (`xyz`), `w` = 0.0.
+    /// Tight camera-relative AABB max (`xyz`), `w` = terrain source Z relative to the camera voxel.
     pub world_aabb_max: [f32; 4],
-    /// Tight body-local voxel AABB min (`xyz`, integer metres as `f32`), `w` = 0.0.
+    /// Tight body-local voxel AABB min (`xyz`), `w` = metres per local voxel.
     pub local_aabb_min: [f32; 4],
     /// Tight body-local voxel AABB max (`xyz`, integer metres as `f32`), `w` = 0.0.
     pub local_aabb_max: [f32; 4],
@@ -264,7 +262,7 @@ pub struct DynamicBodyGpu {
     /// `xyz` = local chunk grid dimensions (`dx, dy, dz >= 1`). Low byte of `w` holds
     /// flags, upper bytes hold optional signed-normalized RGB coat variation.
     pub grid_dims_flags: [u32; 4],
-    /// `x` = `u64` word offset in `dynamic_s64_words`, `y` = GPU slot index, `z` = high 32 bits of body ID, `w` = reserved.
+    /// `x` = `u64` word offset in `dynamic_s64_words`, `y` = GPU slot index, `z` = high 32 bits of body ID, `w` = detached terrain.
     pub payload_meta: [u32; 4],
 }
 
@@ -1057,7 +1055,7 @@ impl DynamicBodyScene {
 
         let mut unsorted: Vec<DynamicBodyGpu> = Vec::with_capacity(active.len());
         for body in active {
-            unsorted.push(build_body_gpu(body, cam_m));
+            unsorted.push(build_body_gpu(body, cam_m, camera_origin_m));
         }
 
         let (ordered_bodies, bvh_nodes) = build_bvh(unsorted);
@@ -1082,7 +1080,20 @@ impl DynamicBodyScene {
     clippy::cast_possible_truncation,
     reason = "camera-relative offsets are intentionally narrowed to f32 for GPU shaders and body ID low 32 bits are stored for diagnostics"
 )]
-fn build_body_gpu(body: &BodyRecord, cam_m: [f64; 3]) -> DynamicBodyGpu {
+fn build_body_gpu(body: &BodyRecord, cam_m: [f64; 3], camera_voxel: [i64; 3]) -> DynamicBodyGpu {
+    // Subtract on the shared integer grid before narrowing the three offsets
+    // into the unused lanes of the GPU descriptor.
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "visible terrain offsets fit the exact integer range of f32"
+    )]
+    let source = body.transform.terrain_origin.map_or([0.0; 3], |p| {
+        [
+            (p.x - camera_voxel[0]) as f32,
+            (p.y - camera_voxel[1]) as f32,
+            (p.z - camera_voxel[2]) as f32,
+        ]
+    });
     let pos_rel = [
         (body.transform.position_m[0] - cam_m[0]) as f32,
         (body.transform.position_m[1] - cam_m[1]) as f32,
@@ -1118,10 +1129,10 @@ fn build_body_gpu(body: &BodyRecord, cam_m: [f64; 3]) -> DynamicBodyGpu {
         pos_rel_radius: [pos_rel[0], pos_rel[1], pos_rel[2], radius],
         rotation: rot,
         inv_rotation: inv_rot,
-        prev_pos_rel_pad: [prev_pos_rel[0], prev_pos_rel[1], prev_pos_rel[2], 0.0],
+        prev_pos_rel_pad: [prev_pos_rel[0], prev_pos_rel[1], prev_pos_rel[2], source[0]],
         prev_rotation: prev_rot,
-        world_aabb_min: [wmin[0], wmin[1], wmin[2], 0.0],
-        world_aabb_max: [wmax[0], wmax[1], wmax[2], 0.0],
+        world_aabb_min: [wmin[0], wmin[1], wmin[2], source[1]],
+        world_aabb_max: [wmax[0], wmax[1], wmax[2], source[2]],
         local_aabb_min: [
             body.local_aabb_min[0],
             body.local_aabb_min[1],
@@ -1146,7 +1157,12 @@ fn build_body_gpu(body: &BodyRecord, cam_m: [f64; 3]) -> DynamicBodyGpu {
             body.grid_dims[2],
             body.flags,
         ],
-        payload_meta: [body.payload_offset_u64, 0, (body.id >> 32) as u32, 0],
+        payload_meta: [
+            body.payload_offset_u64,
+            0,
+            (body.id >> 32) as u32,
+            u32::from(body.transform.terrain_origin.is_some()),
+        ],
     }
 }
 

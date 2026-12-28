@@ -275,6 +275,11 @@ impl DynamicResolutionController {
     ///
     /// Panics if `frame_ms` is negative or non-finite.
     pub fn update_from_frame_time(&mut self, frame_ms: f32) {
+        self.update_cost(frame_ms, 0.0);
+    }
+
+    fn update_cost(&mut self, measured_ms: f32, reserve_ms: f32) {
+        let frame_ms = measured_ms + reserve_ms;
         assert!(
             frame_ms >= 0.0 && frame_ms.is_finite(),
             "frame time must be finite, got {frame_ms}"
@@ -284,19 +289,24 @@ impl DynamicResolutionController {
         let error = self.ema_frame_ms - self.target_frame_ms;
         let scale = self.current.get();
         if error > Self::SLOWER_THAN_TARGET_MS {
+            if scale <= self.floor {
+                self.sampling_budget_scale =
+                    (self.sampling_budget_scale - Self::SAMPLING_STEP).max(0.5);
+                return;
+            }
             let overload_ratio = (error / self.target_frame_ms).clamp(0.0, 2.0);
             let down_step = overload_ratio.mul_add(0.04, Self::ADJUST_STEP).min(0.08);
-            let next = (scale - down_step).max(self.floor);
-            if scale > RenderScale::MIN && next <= RenderScale::MIN {
-                // Measure at the ordinary floor before using extended DRS.
-                self.current = RenderScale(RenderScale::MIN);
-                self.ema_frame_ms = self.target_frame_ms;
+            // A fresh measurement at either floor must stand on its own.
+            // Larger frames must not trigger a cut in sampling at the new size.
+            let boundary = if scale > RenderScale::MIN {
+                RenderScale::MIN
             } else {
-                self.current = RenderScale(next);
-                if scale <= self.floor {
-                    self.sampling_budget_scale =
-                        (self.sampling_budget_scale - Self::SAMPLING_STEP).max(0.5);
-                }
+                self.floor
+            };
+            let requested = scale - down_step;
+            self.current = RenderScale(requested.max(boundary));
+            if requested <= boundary {
+                self.ema_frame_ms = self.target_frame_ms;
             }
             return;
         }
@@ -304,8 +314,9 @@ impl DynamicResolutionController {
         // Cheap frames can leave the average low as a more expensive view
         // comes into sight. Keep the recovery margin after the *next* step,
         // charging for its sample count or pixel area, never both at once.
-        let cost = self.ema_frame_ms.max(frame_ms);
-        let budget = self.target_frame_ms - Self::FASTER_THAN_TARGET_MS;
+        // Time outside the scene query does not scale with the sample count.
+        let cost = (self.ema_frame_ms - reserve_ms).max(measured_ms);
+        let budget = self.target_frame_ms - reserve_ms - Self::FASTER_THAN_TARGET_MS;
         if self.sampling_budget_scale < 1.0 {
             let next = (self.sampling_budget_scale + Self::SAMPLING_STEP).min(1.0);
             if cost * next < budget * self.sampling_budget_scale {
@@ -345,7 +356,7 @@ impl DynamicResolutionController {
             } else {
                 0.0
             };
-        self.update_from_frame_time(measured_ms + reserve);
+        self.update_cost(measured_ms, reserve);
         self.frame_control(frame_index, (self.current.get() - prev_scale).abs() > 0.25)
     }
 
@@ -474,6 +485,49 @@ mod tests {
         assert_eq!(control.render_scale().get(), RenderScale::ADAPTIVE_MIN);
         run(&mut control, 5.0, 180);
         assert_eq!(control.render_scale(), RenderScale::full());
+    }
+
+    #[test]
+    fn the_first_on_budget_frame_at_the_extended_floor_keeps_full_sampling() {
+        let mut control = DynamicResolutionController::with_initial_scale(
+            16.0,
+            RenderScale::full(),
+            RenderScale::new(0.5),
+        );
+        control.set_reconstruction_limit(RenderScale::ADAPTIVE_MIN);
+        for i in 0..20 {
+            control.update_from_gpu_or_cpu_ms(Some(28.0), 0.0, i);
+            if control.render_scale().get() == RenderScale::ADAPTIVE_MIN {
+                break;
+            }
+        }
+        assert_eq!(control.render_scale().get(), RenderScale::ADAPTIVE_MIN);
+        // A scene that meets its 12 ms share of the frame at this size.
+        for i in 20..40 {
+            let frame = control.update_from_gpu_or_cpu_ms(Some(12.0), 0.0, i);
+            assert_eq!(frame.sampling_budget_scale, 1.0);
+            assert_eq!(frame.render_scale.get(), RenderScale::ADAPTIVE_MIN);
+        }
+        run(&mut control, 24.0, 40);
+        assert_eq!(control.sampling_budget_scale(), 0.5);
+    }
+
+    #[test]
+    fn resolution_recovery_charges_fixed_work_once() {
+        let half = RenderScale::new(0.5);
+        let mut control =
+            DynamicResolutionController::with_initial_scale(16.0, RenderScale::full(), half);
+        control.set_reconstruction_limit(RenderScale::ADAPTIVE_MIN);
+        // At 10.25 ms, adding 1% to each axis costs 0.21 ms. The fixed 4 ms
+        // still leaves the required 1.5 ms margin. At 10.4 ms it would not.
+        for i in 0..80 {
+            control.update_from_gpu_or_cpu_ms(Some(10.4), 0.0, i);
+        }
+        assert_eq!(control.render_scale(), half);
+        for i in 80..100 {
+            control.update_from_gpu_or_cpu_ms(Some(10.25), 0.0, i);
+        }
+        assert!(control.render_scale().get() > half.get());
     }
 
     #[test]

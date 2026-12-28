@@ -24,6 +24,8 @@
     reason = "test-only GPU verification math mirrors WGSL f32 formulas and holds shared GPU lock for test duration"
 )]
 
+mod common;
+
 use std::future::Future;
 use std::pin::pin;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
@@ -405,7 +407,7 @@ fn solar_disc_keeps_its_spectrum_through_air_and_hdr_storage() {
             h / 2 + 1,
         );
         assert!(
-            expected[0] > 65504.0 && live[0] > 65000.0,
+            expected[0] > 65504.0 && (live[0] / expected[0] - 1.0).abs() < 0.01,
             "live={live:?} reference={expected:?}"
         );
         for channel in 1..3 {
@@ -425,6 +427,91 @@ fn solar_disc_keeps_its_spectrum_through_air_and_hdr_storage() {
     assert!(
         grazing < clear * 0.65,
         "blue fraction in space={clear} vs horizon={grazing}"
+    );
+    check_solar_sampling(&gpu, &mut scene);
+}
+
+/// A disc one render pixel wide must feed the whole filter regardless
+/// of which of the four source texels contains its centre.
+fn check_solar_sampling(gpu: &TestGpu, scene: &mut ComputePresenter) {
+    let (device, queue) = (&gpu.device, &gpu.queue);
+    scene.set_atmosphere(PlanetAtmosphereConfig::airless());
+    scene.set_render_scale(device, cosmos_render::RenderScale::new(0.5));
+    scene.reset_exposure(queue, 0.25);
+    scene.set_delta_time_s(0.0);
+    let (_, height) = scene.render_dimensions();
+    let half_pixel = 30_f32.to_radians().tan() / height as f32;
+    let mut least = f32::INFINITY;
+    let mut most = 0.0_f32;
+    for sx in [-half_pixel, half_pixel] {
+        for sy in [-half_pixel, half_pixel] {
+            scene.set_sun_direction(sx, sy, -1.0);
+            let (width, height, halo) = scene.render_and_readback_bloom(device, queue);
+            let mut flux = 0.0;
+            let mut moment = [0.0_f32; 2];
+            for (index, &[red, green, blue, _]) in halo.iter().enumerate() {
+                let luminance = cosmos_render::reference::luminance([red, green, blue]);
+                let x = (index as u32 % width) as f32 + 0.5 - width as f32 * 0.5;
+                let y = (index as u32 / width) as f32 + 0.5 - height as f32 * 0.5;
+                flux += luminance;
+                moment[0] += luminance * x;
+                moment[1] += luminance * y;
+            }
+            assert!(
+                flux.is_finite() && flux > 1.0,
+                "sun went dark at {sx}, {sy}"
+            );
+            let [x, y] = moment.map(|v| v / flux);
+            // A half-pixel displacement in the scene is a quarter pixel
+            // in the halo. The viewport can crop the tails at its edges.
+            let dx = x - 0.25 * sx.signum();
+            let dy = y + 0.25 * sy.signum();
+            assert!(dx.hypot(dy) < 0.5, "halo offset {dx}, {dy}");
+            least = least.min(flux);
+            most = most.max(flux);
+        }
+    }
+    assert!(least > 0.95 * most, "solar bloom flux {least}..{most}");
+
+    // At wide FOV a pixel high in the lens subtends less solid angle
+    // than one at the centre. Both views must recover the same irradiance.
+    let fov = cosmos_render::DEFAULT_CAMERA_FOV_DEGREES;
+    scene.set_camera_fov_degrees(fov);
+    let expected = PlanetAtmosphereConfig::airless().solar_irradiance[0];
+    for elevation in [0.0_f32, 0.7] {
+        scene.set_sun_direction(0.0, elevation.sin(), -elevation.cos());
+        let (width, height, pixels) = scene.render_and_readback_hdr_buffer(device, queue);
+        let pitch = 2.0 * (0.5 * fov.to_radians()).tan() / height as f32;
+        let mut energy = 0.0;
+        for (index, pixel) in pixels.iter().enumerate() {
+            let x = (index as u32 % width) as f32 + 0.5 - width as f32 * 0.5;
+            let y = (index as u32 / width) as f32 + 0.5 - height as f32 * 0.5;
+            let cosine = (1.0 + pitch * pitch * (x * x + y * y)).sqrt().recip();
+            energy += pixel[0] * pitch * pitch * cosine.powi(3);
+        }
+        assert!(
+            (energy / expected - 1.0).abs() < 0.02,
+            "elevation={elevation} energy={energy}, expected {expected}"
+        );
+    }
+    scene.set_camera_fov_degrees(60.0);
+
+    // A dark body subtending two degrees fully occults the half-degree sun.
+    let moon = PlanetImpostorDesc {
+        center_m: [0, 20, -10_000],
+        radius_m: 175.0,
+        albedo: [0.12; 3],
+        atmosphere_height_m: 0.0,
+        atmosphere_tint: [0.0; 3],
+        atmosphere_intensity: 0.0,
+    };
+    let disc = PlanetImpostorGpu::from_desc(&moon, [0, 20, 0], [0.0; 3]);
+    scene.upload_planet_impostors(device, queue, &[disc]);
+    scene.set_sun_direction(0.0, 0.0, -1.0);
+    let (_, _, dark) = scene.render_and_readback_bloom(device, queue);
+    assert!(
+        dark.iter().all(|px| px[0] < 0.001),
+        "eclipsed sun still blooms"
     );
 }
 
@@ -1313,6 +1400,57 @@ fn glass_and_ice_transmit_a_displaced_image_but_remain_solid_to_the_probe() {
 }
 
 #[test]
+fn transparent_terrain_tracks_streamed_chunks_and_palette_changes() {
+    use cosmos_render::S64Lod;
+
+    let gpu = shared_test_gpu();
+    let (d, q) = (&gpu.device, &gpu.queue);
+    let (registry, palette, _) = crystal_palette();
+    let glass = registry.id_of("glass").unwrap();
+    let panel = registry.id_of("solar_panel").unwrap();
+    let mut p = crystal_presenter(&gpu, &palette, 16, 16);
+    let mut cells = [0; CHUNK_VOLUME];
+    let pane = LocalPos::new(16, 16, 14).to_index();
+    cells[pane] = glass;
+    let mut builder = S64Builder::new();
+    let clear = builder.build_for_chunk_material(&cells);
+    cells[pane] = panel;
+    let opaque = builder.build_for_chunk_material(&cells);
+    let near = ChunkCoord { x: 0, y: 0, z: 0 };
+    let far = ChunkCoord { x: 1, ..near };
+    let check = |presenter: &mut ComputePresenter, hit, crystals| {
+        presenter.flush_scene_arena(d, q);
+        let probe = read_probe(presenter, &gpu);
+        assert_eq!(probe.material, u32::from(hit));
+        if d.features().contains(wgpu::Features::TIMESTAMP_QUERY) {
+            let passes = presenter.profile_pass_timings(d, q, 1);
+            assert!(passes.iter().any(|(name, _)| name == "raymarch"));
+            assert_eq!(passes.iter().any(|(name, _)| name == "crystal"), crystals);
+        }
+    };
+
+    p.upsert_chunk_s64(near, &opaque).unwrap();
+    check(&mut p, panel, false);
+    for lod in [S64Lod::L2, S64Lod::L1, S64Lod::L0] {
+        p.upsert_chunk_s64(near, &clear.to_lod(lod)).unwrap();
+        check(&mut p, glass, true);
+        p.upsert_chunk_s64(near, &opaque).unwrap();
+        check(&mut p, panel, false);
+    }
+    // Reclassify an off-axis pane without changing its voxel id.
+    p.upsert_chunk_s64(far, &clear).unwrap();
+    check(&mut p, panel, true);
+    let mut changed = palette.clone();
+    changed[usize::from(glass)] = palette[usize::from(panel)];
+    p.upload_material_palette(d, q, &changed);
+    check(&mut p, panel, false);
+    p.upload_material_palette(d, q, &palette);
+    check(&mut p, panel, true);
+    assert!(p.remove_chunk_s64(far));
+    check(&mut p, panel, false);
+}
+
+#[test]
 fn covered_glacier_receives_side_light_only_through_an_opening() {
     let gpu = shared_test_gpu();
     let (d, q) = (&gpu.device, &gpu.queue);
@@ -1517,20 +1655,7 @@ fn temporal_crystal_paths_keep_the_ice_glass_seam_in_air_and_water() {
         ] {
             presenter.set_quality(tier);
             if stressed {
-                // Keep the same odd internal dimensions while driving
-                // both scale and the secondary sampling budget to the floor.
-                presenter.resize(device, 74, 74);
-                presenter.set_temporal_upscaling_enabled(false);
-                let mut drs = cosmos_render::DynamicResolutionController::new(
-                    1000.0 / 60.0,
-                    RenderScale::new(0.5),
-                );
-                for _ in 0..16 {
-                    drs.update_from_frame_time(50.0);
-                }
-                let control = presenter.update_drs(device, queue, &mut drs, 50.0);
-                assert_eq!(control.sampling_budget_scale, 0.5);
-                presenter.set_temporal_upscaling_enabled(true);
+                common::reduce_sampling(&mut presenter, device, queue, 37, 37, 10);
             }
             presenter.reset_temporal_history();
             for phase in 1..=if stressed { 6 } else { 4 } {
@@ -2150,8 +2275,7 @@ fn temporal_water_resolves_partial_tiles_without_crossing_the_bed_step() {
 
     let gpu = shared_test_gpu();
     let mut presenter = stepped_water_tank(&gpu);
-    // Both dimensions odd, leaving a single pixel at the last quad's corner.
-    presenter.set_render_scale(&gpu.device, RenderScale::new(0.76));
+    // Both dimensions odd, leaving partial tiles along both edges.
     let read = |p: &mut ComputePresenter| {
         let (w, h, pixels) = p.render_and_readback_hdr_buffer(&gpu.device, &gpu.queue);
         assert_eq!((w, h), (73, 49));
@@ -2174,18 +2298,26 @@ fn temporal_water_resolves_partial_tiles_without_crossing_the_bed_step() {
         (14, 0.5, -1.35),
         (14, 0.5, 0.82),
     ] {
+        presenter.resize(&gpu.device, 96, 64);
+        presenter.set_render_scale(&gpu.device, RenderScale::new(0.76));
         presenter.set_camera_origin(16, height, -10);
         presenter.set_camera_offset(0.0, offset, 0.5);
         presenter.set_camera_angles(0.0, pitch);
         presenter.set_temporal_upscaling_enabled(false);
         let fully_traced = read(&mut presenter);
         presenter.set_temporal_upscaling_enabled(true);
-        for quality in [QualityTier::STANDARD, QualityTier::HIGH] {
+        for (quality, stressed) in [
+            (QualityTier::STANDARD, false),
+            (QualityTier::HIGH, false),
+            (QualityTier::HIGH, true),
+        ] {
             presenter.set_quality(quality);
+            if stressed {
+                common::reduce_sampling(&mut presenter, &gpu.device, &gpu.queue, 73, 49, 10);
+            }
             presenter.reset_temporal_history();
-            // Start with a jittered frame and no temporal data to
-            // exercise the spatial path on a surface crossing.
-            for frame in 1..=4 {
+            // Cover every leader, starting with no temporal data on a surface crossing.
+            for frame in 1..=if stressed { 6 } else { 4 } {
                 presenter.set_frame_index(frame);
                 let sampled = read(&mut presenter);
                 for (actual, full) in sampled.into_iter().zip(fully_traced) {

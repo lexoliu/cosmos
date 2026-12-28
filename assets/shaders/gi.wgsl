@@ -5,7 +5,8 @@
 // resampling:
 //   - `mode == 0u` (Bounce Trace + Direct/Shadow/Emission Eval + Temporal Reuse):
 //     Fires one cosine-weighted ray per half-res pixel on the first frame.
-//     With valid history it alternates traced and reprojected pixels.
+//     With history, rotate through two, four or eight phases as the
+//     sampling budget changes. Reproject all remaining pixels.
 //     On a surface hit, evaluates direct sunlight with an S64 shadow ray, direct
 //     emissive voxel lighting via power-weighted alias sampling + S64 visibility,
 //     unindexed surface emission and a cosine-weighted continuation toward
@@ -13,7 +14,7 @@
 //     analytical sky hemisphere. Combines with the reprojected previous-frame GI
 //     reservoir via `rg16float` motion vectors with disocclusion checks & M-clamp.
 //   - `mode == 1u` (Spatial GI Reservoir Resampling + Visibility + Resolve):
-//     Resamples `restir.spatial_taps` (3 Standard / 5 High) half-res neighbours
+//     Resamples `restir.spatial_taps` half-res neighbours
 //     with ReSTIR GI solid-angle Jacobian determinants and O(K) Pairwise MIS,
 //     verifies S64 visibility on spatially shifted samples to prevent wall leaks,
 //     and writes indirect irradiance to `gi_out`.
@@ -615,9 +616,8 @@ fn run_gi_initial_temporal(
     gi_reservoirs_out[out_idx] = curr;
 }
 
-/// Lightweight zero-ray temporal reprojection for the odd checkerboard half-pixels
-/// (no S64 ray-tracing compiled into this pipeline; disoccluded pixels immediately
-/// pull from their freshly traced cardinal neighbour in `main_spatial`).
+/// Reproject without tracing. A disoccluded point borrows a fresh
+/// candidate in the spatial pass, with the usual visibility tests.
 fn run_gi_reproject_only(
     coord: vec2<i32>,
     half_size: vec2<i32>,
@@ -657,6 +657,42 @@ fn run_gi_reproject_only(
     }
 }
 
+// Preserve checkerboard parity as the budget changes. At the lowest
+// rate, offset alternate traced rows by two columns. A 4×4 tile gets
+// two diagonally opposed fresh samples on every frame.
+fn interleaved_rows() -> bool {
+    return (params.scene_flags & SCENE_INTERLEAVED_ROWS) != 0u;
+}
+
+fn staggered_gi() -> bool {
+    return (params.scene_flags & SCENE_MIN_LIGHT_SAMPLES) != 0u;
+}
+
+fn gi_row() -> u32 {
+    return (params.frame_index >> 1u) & 1u;
+}
+
+fn gi_column(y: u32) -> u32 {
+    let parity = (y ^ params.frame_index) & 1u;
+    let stagger = (y ^ (params.frame_index >> 1u)) & 2u;
+    return parity | select(0u, stagger, staggered_gi());
+}
+
+// Find the nearest fresh column on the adjacent traced row. At a partial
+// tile, clamp the group index before adding the phase, never the pixel.
+fn fresh_gi_offset(coord: vec2<i32>, limit: vec2<i32>) -> vec2<i32> {
+    if (!interleaved_rows()) {
+        return vec2<i32>(select(1, -1, coord.x == limit.x), 0);
+    }
+    let row = i32(gi_row());
+    let y = min(coord.y & -2, (limit.y - row) & -2) + row;
+    let column = i32(gi_column(u32(y)));
+    let step = select(2, 4, staggered_gi());
+    let group = (coord.x - column + step / 2) & -step;
+    let x = clamp(group, 0, (limit.x - column) & -step) + column;
+    return vec2<i32>(x, y) - coord;
+}
+
 fn run_gi_spatial_and_resolve(
     gid: vec2<u32>,
     coord: vec2<i32>,
@@ -688,9 +724,7 @@ fn run_gi_spatial_and_resolve(
     for (var k = 0u; k < taps; k += 1u) {
         var offset: vec2<i32>;
         if (k == 0u && r_c.sample_normal_m.w <= 0.0) {
-            // Immediately pull from an adjacent active checkerboard pixel on
-            // disocclusion so moving edges never leave empty GI holes.
-            offset = vec2<i32>(select(1, -1, coord.x == half_limit.x), 0);
+            offset = fresh_gi_offset(coord, half_limit);
         } else {
             let angle = (f32(k) + rnd_sp.x) * (6.28318530718 / f32(taps));
             let radius = sqrt(fract(rnd_sp.y + f32(k) * STBN_GOLDEN_RATIO)) * GI_SPATIAL_RADIUS_HALF_PX;
@@ -826,30 +860,39 @@ fn main_temporal(
     }
     workgroupBarrier();
 
-    // The host packs alternate columns only when the other half can
-    // reproject. A history reset visits the full grid with this same kernel.
+    // Pack only the fresh rays. A history reset visits the entire grid.
     let half_u = half_render_size(params.width, params.height);
-    let checker_x = gid.x * 2u + ((gid.y ^ params.frame_index) & 1u);
-    let x = select(gid.x, checker_x, (params.scene_flags & SCENE_LIGHTING_HISTORY) != 0u);
-    if (x >= half_u.x || gid.y >= half_u.y) {
+    let history = (params.scene_flags & SCENE_LIGHTING_HISTORY) != 0u;
+    let y = select(gid.y, gid.y * 2u + gi_row(), interleaved_rows());
+    let stride = select(2u, 4u, staggered_gi());
+    let x = select(gid.x, gid.x * stride + gi_column(y), history);
+    if (x >= half_u.x || y >= half_u.y) {
         return;
     }
-    let half_size = vec2<i32>(i32(half_u.x), i32(half_u.y));
-    let full_limit = vec2<i32>(max(i32(params.width) - 1, 0), max(i32(params.height) - 1, 0));
-    run_gi_initial_temporal(vec2<i32>(i32(x), i32(gid.y)), half_size, full_limit);
+    let half_size = vec2<i32>(half_u);
+    let full_limit = vec2<i32>(i32(params.width), i32(params.height)) - 1;
+    run_gi_initial_temporal(vec2<i32>(i32(x), i32(y)), half_size, full_limit);
 }
 
-/// Zero-ray temporal reprojection for the odd checkerboard half-pixels (dispatched at half width).
+/// Each lane owns one pair of columns. Reproject both if neither was traced.
 @compute @workgroup_size(8, 8, 1)
 fn main_temporal_reproject(@builtin(global_invocation_id) gid: vec3<u32>) {
     let half_u = half_render_size(params.width, params.height);
-    let x = gid.x * 2u + ((gid.y ^ params.frame_index ^ 1u) & 1u);
-    if (x >= half_u.x || gid.y >= half_u.y) {
+    let column = gi_column(gid.y);
+    let x = gid.x * 2u + ((column & 1u) ^ 1u);
+    if (gid.y >= half_u.y) {
         return;
     }
-    let half_size = vec2<i32>(i32(half_u.x), i32(half_u.y));
-    let full_limit = vec2<i32>(max(i32(params.width) - 1, 0), max(i32(params.height) - 1, 0));
-    run_gi_reproject_only(vec2<i32>(i32(x), i32(gid.y)), half_size, full_limit);
+    let half_size = vec2<i32>(half_u);
+    let full_limit = vec2<i32>(i32(params.width), i32(params.height)) - 1;
+    if (x < half_u.x) {
+        run_gi_reproject_only(vec2<i32>(i32(x), i32(gid.y)), half_size, full_limit);
+    }
+    let skipped_row = interleaved_rows() && (gid.y & 1u) != gi_row();
+    let skipped_pair = staggered_gi() && (x & 2u) != (column & 2u);
+    if ((skipped_row || skipped_pair) && (x ^ 1u) < half_u.x) {
+        run_gi_reproject_only(vec2<i32>(i32(x ^ 1u), i32(gid.y)), half_size, full_limit);
+    }
 }
 
 @compute @workgroup_size(8, 8, 1)

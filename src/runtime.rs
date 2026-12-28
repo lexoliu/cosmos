@@ -12,7 +12,7 @@ use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::{Key, KeyCode, NamedKey, PhysicalKey};
 use winit::window::{CursorGrabMode, Window, WindowAttributes, WindowId};
 
-use crate::app::{AppScreen, CosmosApp};
+use crate::app::{AppScreen, CosmosApp, LoadingSession};
 use crate::camera::{CameraMove, CameraState};
 use crate::game_mode::GameMode;
 use crate::interaction::AchievementToastViewModel;
@@ -187,6 +187,29 @@ impl DoubleTapDetector {
 /// Default window size, in logical pixels.
 const DEFAULT_WINDOW_WIDTH: f64 = 1280.0;
 const DEFAULT_WINDOW_HEIGHT: f64 = 720.0;
+
+// Seed the controller by physical pixel count. Equal-sized images cost
+// the same on a Retina window and a full-screen external display.
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "the scale is bounded by the render settings"
+)]
+fn initial_render_scale(
+    width: u32,
+    height: u32,
+    ceiling: RenderScale,
+    backend: cosmos_render::UpscalerBackend,
+) -> RenderScale {
+    // The 60 Hz starter coast settles near 960x540 on the profiled M2 Max.
+    // Keep the default window's ray count for portable reconstruction.
+    let budget = if backend == cosmos_render::UpscalerBackend::MetalFx {
+        960.0 * 540.0
+    } else {
+        DEFAULT_WINDOW_WIDTH * DEFAULT_WINDOW_HEIGHT
+    };
+    let pixels = f64::from(width) * f64::from(height);
+    RenderScale::clamp((budget / pixels).sqrt().min(f64::from(ceiling.get())) as f32)
+}
 
 #[allow(clippy::struct_excessive_bools)]
 pub struct ClientRuntime {
@@ -1216,15 +1239,26 @@ impl ClientRuntime {
         }
     }
 
+    fn clear_presenter_scene(&mut self) {
+        if self.uploaded_scene_generation.take().is_some()
+            && let Some(gpu) = &mut self.gpu
+        {
+            gpu.presenter.clear_particles(&gpu.queue);
+            gpu.presenter.scene_arena_mut().clear();
+            let _ = gpu.presenter.flush_scene_arena(&gpu.device, &gpu.queue);
+            self.render_bridge.mark_presenter_unsynced();
+        }
+    }
+
     fn reset_scene_upload(&mut self) {
         self.shutdown_local_engine();
+        self.clear_presenter_scene();
         self.render_bridge = RenderBridge::new();
         self.weather = weather::WeatherVisuals::default();
         self.ship_render_bridge = ShipRenderBridge::new();
         self.camera = None;
         self.save_thumbnail = None;
         self.scene_uploaded = false;
-        self.uploaded_scene_generation = None;
         self.player_body = None;
         self.clear_held_inputs();
         self.chunk_streamer = None;
@@ -1366,18 +1400,24 @@ impl ClientRuntime {
     }
 
     fn sync_ingame_state(&mut self) {
-        if !matches!(self.app.screen, AppScreen::InGame(_)) {
-            if self.scene_uploaded {
+        if let AppScreen::Loading(LoadingSession::Terrain(loading)) = &mut self.app.screen {
+            self.render_bridge.sync_world(loading.world.voxels_mut());
+            return;
+        }
+        let Some(session) = self.app.screen.scene_mut() else {
+            if self.scene_uploaded || self.render_bridge.uploaded_chunk_count() > 0 {
                 self.reset_scene_upload();
             }
             return;
-        }
-        if self.scene_uploaded {
-            return;
-        }
-        if let AppScreen::InGame(session) = &mut self.app.screen {
+        };
+        if !self.scene_uploaded {
             self.render_bridge.sync_session(session);
-            self.camera = Some(CameraState::from_spawn(session.player_position()));
+            if session.is_remote() {
+                publish_remote(session, &mut self.camera);
+            } else {
+                let body = local_body(session, session.player_position());
+                publish_body(session, &mut self.camera, &body);
+            }
             self.scene_uploaded = true;
         }
     }
@@ -1984,25 +2024,21 @@ impl ClientRuntime {
         let target_ms = self
             .frame_interval()
             .map_or(1000.0 / 60.0, |interval| interval.as_secs_f32() * 1000.0);
-        #[expect(clippy::cast_possible_truncation)]
-        let scale_factor = self
-            .window
-            .as_ref()
-            .map_or(1.0_f32, |window| window.scale_factor() as f32);
         let controller = match &mut self.dynamic_resolution {
             Some(controller) => {
                 controller.retarget(target_ms, ceiling);
                 controller
             }
             slot => {
-                // On HiDPI / Retina displays (scale_factor >= 1.5), start internal
-                // ray-tracing near 1x logical density and let TAAU reconstruct native
-                // sharpness while DRS scales back up whenever GPU headroom permits.
-                let initial = if scale_factor >= 1.5 {
-                    RenderScale::clamp((1.0 / scale_factor).min(ceiling.get()))
-                } else {
-                    ceiling
-                };
+                let initial = self.gpu.as_ref().map_or(ceiling, |gpu| {
+                    let surface = &gpu.surface_config;
+                    initial_render_scale(
+                        surface.width,
+                        surface.height,
+                        ceiling,
+                        gpu.presenter.upscaler_backend(),
+                    )
+                });
                 slot.insert(DynamicResolutionController::with_initial_scale(
                     target_ms, ceiling, initial,
                 ))
@@ -2125,16 +2161,16 @@ impl ClientRuntime {
             self.app.screen,
             AppScreen::Loading(_) | AppScreen::RemoteLoading(_)
         ) {
-            if let AppScreen::Loading(loading) = &self.app.screen {
+            if let AppScreen::Loading(LoadingSession::Terrain(loading)) = &self.app.screen {
                 self.weather.prepare_surface(
-                    &loading.active_planet,
+                    loading.active_planet(),
                     &self.app.biomes,
                     &self.app.vegetation,
                     &self.app.materials,
-                    loading.active_planet.spawn_point,
+                    loading.observer(),
                 );
             }
-            let _ = self.app.render_preset();
+            self.app.advance_loading();
             self.sync_ingame_state();
             self.update_window_title();
         }
@@ -2167,13 +2203,18 @@ impl ClientRuntime {
         else {
             return;
         };
-        let probe = self
-            .gpu
-            .as_mut()
-            .expect("gpu checked above")
-            .render_compute_to_surface(&frame, preset);
-        if let AppScreen::InGame(session) = &mut self.app.screen {
+        let gpu = self.gpu.as_mut().expect("gpu checked above");
+        let probe = gpu.render_compute_to_surface(&frame, preset);
+        if let Some(session) = self.app.screen.scene_mut() {
             self.render_bridge.apply_probe(session, probe);
+        }
+        if let AppScreen::Loading(loading) = &mut self.app.screen
+            && let Some(ready) = loading.submitted_view(
+                gpu.presenter.render_extent(),
+                (frame.texture.width(), frame.texture.height()),
+            )
+        {
+            gpu.queue.on_submitted_work_done(ready);
         }
 
         let pause_action = self.render_egui_overlay(&frame.texture, frame_started_at);
@@ -2212,7 +2253,8 @@ impl ClientRuntime {
     fn prepare_compute_scene(&mut self, event_loop: &ActiveEventLoop) -> u32 {
         let preset = match &mut self.app.screen {
             AppScreen::StartMenu(_) => 3,
-            AppScreen::Loading(_) | AppScreen::RemoteLoading(_) => 4,
+            AppScreen::Loading(LoadingSession::View { .. }) => 1,
+            AppScreen::Loading(LoadingSession::Terrain(_)) | AppScreen::RemoteLoading(_) => 4,
             AppScreen::InGame(_)
                 if self.render_bridge.uploaded_chunk_count() > 0
                     && self.render_bridge.uploaded_word_count() > 0 =>
@@ -2227,7 +2269,6 @@ impl ClientRuntime {
             }
         };
 
-        let in_game = matches!(self.app.screen, AppScreen::InGame(_));
         self.update_render_scale();
         let paused = self.is_local_singleplayer_paused();
         let Some(gpu) = &mut self.gpu else {
@@ -2258,7 +2299,7 @@ impl ClientRuntime {
         }
         gpu.presenter
             .set_camera_fov_degrees(self.app.settings.gameplay.camera_fov_degrees);
-        if let AppScreen::InGame(session) = &self.app.screen {
+        if let Some(session) = self.app.screen.scene_mut() {
             self.weather
                 .sync(session, &gpu.device, &gpu.queue, &mut gpu.presenter);
             let (origin, offset) = self.camera.map_or(([0; 3], [0.5, 1.62, 0.5]), |c| {
@@ -2285,7 +2326,7 @@ impl ClientRuntime {
                 .upload_planet_impostors(&gpu.device, &gpu.queue, &[]);
             gpu.presenter.set_target_voxel(None);
         }
-        self.sync_creatures_and_scene_arena(in_game, frame_dt);
+        self.sync_creatures_and_scene_arena(frame_dt);
         preset
     }
 
@@ -2365,11 +2406,11 @@ impl ClientRuntime {
         }
     }
 
-    fn sync_creatures_and_scene_arena(&mut self, in_game: bool, frame_dt: f32) {
+    fn sync_creatures_and_scene_arena(&mut self, frame_dt: f32) {
         let Some(gpu) = &mut self.gpu else {
             return;
         };
-        if let AppScreen::InGame(session) = &mut self.app.screen {
+        if let Some(session) = self.app.screen.scene_mut() {
             for burst in session.take_break_effects() {
                 gpu.presenter.queue_particle_emitter(burst);
             }
@@ -2394,21 +2435,18 @@ impl ClientRuntime {
         // The scene buffer is megabytes; re-sending it every frame was pure
         // bus traffic. The bridge stamps a generation on each change and
         // streams only dirty chunk ranges into the persistent GPU scene arena.
-        let wanted_generation = in_game.then(|| self.render_bridge.generation());
-        if self.uploaded_scene_generation != wanted_generation {
-            if in_game {
-                let _ = self.render_bridge.flush_to_presenter(
-                    &mut gpu.presenter,
-                    &gpu.device,
-                    &gpu.queue,
-                );
-            } else {
-                gpu.presenter.clear_particles(&gpu.queue);
-                gpu.presenter.scene_arena_mut().clear();
-                let _ = gpu.presenter.flush_scene_arena(&gpu.device, &gpu.queue);
-                self.render_bridge.mark_presenter_unsynced();
-            }
-            self.uploaded_scene_generation = wanted_generation;
+        // Build the same arena under the loading screen so entering the
+        // world only has to upload the final batch and the actor masks.
+        if !matches!(
+            self.app.screen,
+            AppScreen::Loading(_) | AppScreen::InGame(_)
+        ) {
+            self.clear_presenter_scene();
+        } else if self.uploaded_scene_generation != Some(self.render_bridge.generation()) {
+            let _ =
+                self.render_bridge
+                    .flush_to_presenter(&mut gpu.presenter, &gpu.device, &gpu.queue);
+            self.uploaded_scene_generation = Some(self.render_bridge.generation());
         }
     }
 
@@ -2781,6 +2819,12 @@ impl ApplicationHandler for ClientRuntime {
             WindowEvent::Resized(size) => {
                 if let Some(gpu) = &mut self.gpu {
                     gpu.resize(size.width, size.height);
+                    if !matches!(self.app.screen, AppScreen::InGame(_)) {
+                        self.dynamic_resolution = None;
+                        if let AppScreen::Loading(loading) = &mut self.app.screen {
+                            loading.reset_view();
+                        }
+                    }
                 }
             }
             WindowEvent::Focused(false) => {
@@ -2937,6 +2981,214 @@ mod tests {
     use crate::settings::InputBindings;
     use std::time::Instant;
     use winit::keyboard::{Key, KeyCode, NamedKey, PhysicalKey};
+
+    #[test]
+    fn initial_trace_budget_tracks_surface_pixels_and_respects_the_ceiling() {
+        use super::{RenderScale, initial_render_scale};
+        use cosmos_render::UpscalerBackend::{ComputeTAAU, MetalFx};
+        let full = RenderScale::full();
+        let half = RenderScale::new(RenderScale::MIN);
+        let three_quarters = RenderScale::new(0.75);
+        assert_eq!(initial_render_scale(1280, 720, full, ComputeTAAU), full);
+        assert_eq!(
+            initial_render_scale(1280, 720, full, MetalFx),
+            three_quarters
+        );
+        assert_eq!(initial_render_scale(1280, 720, half, MetalFx), half);
+        assert_eq!(initial_render_scale(1920, 1080, full, MetalFx), half);
+        for backend in [ComputeTAAU, MetalFx] {
+            assert_eq!(initial_render_scale(2560, 1440, full, backend), half);
+            assert_eq!(initial_render_scale(3840, 2160, full, backend), half);
+        }
+    }
+
+    fn load_terrain(
+        mut app: crate::app::CosmosApp,
+        area: cosmos_planet::SpawnArea,
+        resume: Option<crate::save::ResumeSnapshot>,
+    ) -> super::ClientRuntime {
+        use crate::app::{AppScreen, LoadingSession};
+        use std::time::Duration;
+
+        let start = app.planets.get_by_name("start").unwrap().clone();
+        let observer = resume
+            .as_ref()
+            .map_or(start.spawn_point, |save| Some(save.player.position));
+        app.screen = AppScreen::Loading(LoadingSession::new(
+            &app.planets,
+            &app.biomes,
+            &app.vegetation,
+            &app.pois,
+            &app.creatures,
+            &app.behaviors,
+            start,
+            crate::game_mode::GameMode::Survival,
+            area,
+            resume,
+        ));
+        let mut client = super::ClientRuntime::new(app);
+        let deadline = Instant::now() + Duration::from_secs(15);
+        let mut completed = 0;
+        loop {
+            client.app.advance_loading();
+            client.sync_ingame_state();
+            let AppScreen::Loading(loading) = &mut client.app.screen else {
+                return client;
+            };
+            let n = loading.state().completed_steps();
+            let LoadingSession::Terrain(loading) = loading else {
+                assert!(client.camera.is_some());
+                assert_eq!(n, client.render_bridge.uploaded_chunk_count());
+                // At half resolution it takes four frames to accumulate
+                // one input sample per output pixel.
+                let submit =
+                    |load: &mut LoadingSession| load.submitted_view((1280, 720), (2560, 1440));
+                for _ in 0..3 {
+                    assert!(submit(loading).is_none());
+                }
+                let stale = submit(loading).unwrap();
+                loading.reset_view();
+                stale();
+                for _ in 0..3 {
+                    assert!(submit(loading).is_none());
+                }
+                let ready = submit(loading).unwrap();
+                assert!(submit(loading).is_none());
+                client.app.advance_loading();
+                assert!(matches!(client.app.screen, AppScreen::Loading(_)));
+                client.advance_world_simulation(Instant::now());
+                assert!(client.world_tick_clock.is_none());
+                ready();
+                continue;
+            };
+            assert_eq!(loading.observer(), observer);
+            assert_eq!(n, loading.world.len());
+            assert_eq!(n, client.render_bridge.uploaded_chunk_count());
+            assert!((completed..=completed + rayon::current_num_threads()).contains(&n));
+            assert!(client.camera.is_none());
+            assert!(Instant::now() < deadline, "spawn stalled at {n} chunks");
+            if n == completed {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            completed = n;
+        }
+    }
+
+    #[test]
+    fn streamed_spawn_matches_a_fresh_world_and_masks_creature_markers() {
+        use crate::app::{
+            AppScreen,
+            tests::{test_app, test_session},
+        };
+        use cosmos_render::SceneView;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let app = test_app(tmp.path());
+        let expected = test_session(&app);
+        let mut client = load_terrain(app, cosmos_planet::SpawnArea::new(1, 1), None);
+        let AppScreen::InGame(session) = &client.app.screen else {
+            panic!("new game did not start");
+        };
+        assert_eq!(session.player_position(), expected.player_position());
+        assert_eq!(session.world().len(), expected.world().len());
+        assert_eq!(
+            session.world().len(),
+            client.render_bridge.uploaded_chunk_count()
+        );
+        for (coord, chunk) in expected.world().voxels().iter_chunks() {
+            let loaded = session.world().voxels().get_chunk(*coord).unwrap();
+            assert_eq!(loaded.material[..], chunk.material[..], "{coord:?}");
+        }
+        let scene = SceneView::new(client.render_bridge.payload_words());
+        let actors = session.creature_render_snapshots();
+        assert_ne!(actors, [] as [cosmos::ingame::CreatureRenderSnapshot; 0]);
+        for actor in actors.iter().filter(|actor| actor.cover_albedo.is_none()) {
+            let p = actor.position;
+            let marker = session.world().voxels().get_voxel(p).material;
+            assert_ne!(scene.sample([p.x, p.y, p.z]).material, marker);
+        }
+        let generation = client.render_bridge.generation();
+        client.sync_ingame_state();
+        assert_eq!(client.render_bridge.generation(), generation);
+    }
+
+    #[test]
+    fn resumed_scene_retains_liquid_and_light_across_the_spawn_boundary() {
+        use crate::app::{
+            AppScreen,
+            tests::{test_app, test_session},
+        };
+        use crate::save::{load_singleplayer_snapshot, save_singleplayer_session};
+        use cosmos_core::coord::{ChunkCoord, LocalPos};
+        use cosmos_core::voxel::Voxel;
+        use cosmos_planet::SpawnArea;
+        use cosmos_render::SceneView;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let app = test_app(tmp.path());
+        let mut original = test_session(&app);
+        let (center, _) = original.player_position().to_chunk_and_local();
+        let outside = ChunkCoord {
+            x: center.x + 1,
+            ..center
+        };
+        let local = LocalPos::new(9, 13, 4);
+        let pool = center.to_world_pos(local);
+        let fire = outside.to_world_pos(local);
+        let water = app.materials.id_of("water").unwrap();
+        let campfire = app.materials.id_of("campfire").unwrap();
+        let partial = Voxel::VACUUM.with_fluid(water, 99);
+        original.world_mut().set_voxel_lazy(pool, partial);
+        original
+            .world_mut()
+            .set_voxel_lazy(fire, Voxel::solid(campfire));
+        original.teleport_player_to(outside.to_world_pos(LocalPos::new(12, 20, 9)));
+        original.set_world_tick(420);
+        save_singleplayer_session(tmp.path(), &original, std::time::Duration::ZERO).unwrap();
+        let mut snapshot = load_singleplayer_snapshot(tmp.path()).unwrap().unwrap();
+        let count = snapshot.chunks.len();
+        let client = load_terrain(app, SpawnArea::new(0, 0), Some(snapshot.clone()));
+        let AppScreen::InGame(session) = &client.app.screen else {
+            panic!("save did not load");
+        };
+        assert_eq!(session.world_tick(), original.world_tick());
+        assert_eq!(session.player_position(), original.player_position());
+        assert_eq!(session.world().len(), count);
+        assert_eq!(client.render_bridge.uploaded_chunk_count(), count);
+        let voxels = session.world().voxels();
+        assert_eq!(voxels.get_voxel(pool), partial);
+        assert!(voxels.is_storage_dirty(center));
+        assert!(voxels.is_storage_dirty(outside));
+        let scene = SceneView::new(client.render_bridge.payload_words());
+        assert_eq!(scene.sample([fire.x, fire.y, fire.z]).material, campfire);
+        let id = scene.sample([pool.x, pool.y, pool.z]).material;
+        let layer = client.render_bridge.material_palette()[usize::from(id)].subsurface_color_pad;
+        let fill = cosmos_core::voxel::decode_liquid_fraction(partial.fluid_level);
+        assert_eq!(layer[0], f32::from(water));
+        assert!((fill + f64::from(layer[3])).abs() < f64::from(f32::EPSILON));
+
+        // A bad record outside spawn must abort the load, even after other
+        // chunks have already been prepared for the presenter.
+        snapshot
+            .chunks
+            .iter_mut()
+            .find(|r| r.coord == outside)
+            .unwrap()
+            .compressed_chunk
+            .clear();
+        let failed = load_terrain(test_app(tmp.path()), SpawnArea::new(0, 0), Some(snapshot));
+        assert!(matches!(failed.app.screen, AppScreen::StartMenu(_)));
+        assert_eq!(failed.render_bridge.uploaded_chunk_count(), 0);
+        assert!(failed.camera.is_none());
+        assert_eq!(
+            load_singleplayer_snapshot(tmp.path())
+                .unwrap()
+                .unwrap()
+                .chunks
+                .len(),
+            count
+        );
+    }
 
     #[test]
     fn an_overdue_frame_does_not_leave_a_backlog_on_the_following_walk_frames() {

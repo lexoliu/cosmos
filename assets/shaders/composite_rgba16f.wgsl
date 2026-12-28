@@ -32,7 +32,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         return;
     }
     let coord = vec2<i32>(i32(gid.x), i32(gid.y));
-    let hdr = textureLoad(hdr_in, coord, 0).rgb;
+    let hdr = scene_light(textureLoad(hdr_in, coord, 0));
     let half_size = vec2<f32>(
         f32(max(params.width / 2u, 1u)),
         f32(max(params.height / 2u, 1u)),

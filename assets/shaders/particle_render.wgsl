@@ -8,6 +8,7 @@
 //     `textureStore` per pixel into HDR (zero write races).
 
 //!include "common/types.wgsl"
+//!include "common/radiance.wgsl"
 
 struct Particle {
     pos_size: vec4<f32>,
@@ -179,12 +180,13 @@ fn main(
     }
 
     let coord = vec2<i32>(i32(gid.x), i32(gid.y));
-    var hdr = textureLoad(hdr_in, coord, 0).rgb;
+    let scene = textureLoad(hdr_in, coord, 0);
     if (count == 0u) {
-        textureStore(hdr_out, coord, vec4<f32>(hdr, 1.0));
+        textureStore(hdr_out, coord, scene);
         return;
     }
 
+    var hdr = scene_light(scene);
     let geometry = textureLoad(pos_depth_in, coord, 0);
     let scene_depth = geometry.w;
     // Billboards are sorted along the forward axis. Cuboids intersect the
@@ -289,5 +291,5 @@ fn main(
     }
 
     // Single conflict-free write per pixel.
-    textureStore(hdr_out, coord, vec4<f32>(max(hdr, vec3<f32>(0.0)), 1.0));
+    textureStore(hdr_out, coord, pack_scene(hdr));
 }

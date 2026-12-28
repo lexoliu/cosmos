@@ -309,6 +309,15 @@ impl S64 {
         layout.leaf_material(branch.leaf_base + leaf_rank, local)
     }
 
+    /// Test the materials available to distant rays. A coarsened L1
+    /// tree can still be read at L0, using the original octant votes.
+    pub(crate) fn any_dominant_material(&self, matches: impl Fn(MaterialId) -> bool) -> bool {
+        let layout = S64Layout::parse(&self.data);
+        (0..ROOT_CHILDREN).any(|i| matches(layout.octant_dominant_material(i)))
+            || (layout.lod != S64Lod::L0
+                && (0..layout.leaf_count).any(|i| matches(layout.leaf_dominant_material(i))))
+    }
+
     /// Derive a compact L1 (4 m macro-voxel) S64 tree from an L2 or L1 tree.
     #[must_use]
     pub fn to_l1(&self) -> Self {

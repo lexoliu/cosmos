@@ -22,6 +22,9 @@ var<uniform> params: UpscaleParams;
 @group(0) @binding(2)
 var<storage, read_write> out_words: array<u32>;
 
+@group(0) @binding(3)
+var surface: texture_storage_2d<rgba16float, write>;
+
 fn clamp_coord(coord: vec2<i32>) -> vec2<i32> {
     return vec2<i32>(
         clamp(coord.x, 0, i32(params.render_width) - 1),
@@ -84,18 +87,30 @@ fn resolve_color(output_coord: vec2<u32>) -> vec4<f32> {
     return sum / max(weight_sum, 1e-5);
 }
 
-@compute @workgroup_size(8, 8, 1)
-fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
-    if (gid.x >= params.output_width || gid.y >= params.output_height) {
-        return;
-    }
-
-    var color = resolve_color(gid.xy);
+fn display_color(coord: vec2<u32>) -> vec4<f32> {
+    var color = resolve_color(coord);
     if (params.map_to_sdr != 0u) {
         // The float surface composites in linear light even at SDR range.
         let display = agx_tonemap(color.rgb);
         color = vec4<f32>(agx_display_to_linear(display), color.a);
     }
+    return color;
+}
+
+// Writable float surfaces consume the result of the same resolve as readback.
+@compute @workgroup_size(8, 8, 1)
+fn present(@builtin(global_invocation_id) gid: vec3<u32>) {
+    if (gid.x < params.output_width && gid.y < params.output_height) {
+        textureStore(surface, vec2<i32>(gid.xy), display_color(gid.xy));
+    }
+}
+
+@compute @workgroup_size(8, 8, 1)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+    if (gid.x >= params.output_width || gid.y >= params.output_height) {
+        return;
+    }
+    let color = display_color(gid.xy);
     let y_base_words = (gid.y * params.output_bytes_per_row) / 4u;
     let offset_words = y_base_words + gid.x * 2u;
     out_words[offset_words + 0u] = pack2x16float(vec2<f32>(color.x, color.y));

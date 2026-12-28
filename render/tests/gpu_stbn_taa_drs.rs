@@ -15,8 +15,8 @@ use std::thread;
 use cosmos_core::coord::{CHUNK_VOLUME, ChunkCoord, LocalPos};
 use cosmos_render::{
     BodyMotionRegion, ComputePresenter, DynamicResolutionController, MaterialGpu,
-    PlatformCapabilities, RenderScale, S64Builder, TimingSource, UpscalerBackend,
-    optional_device_features, request_device_with_optional_features,
+    PlatformCapabilities, PresentedSurfaceBytes, RenderScale, S64Builder, TimingSource,
+    UpscalerBackend, optional_device_features, request_device_with_optional_features,
 };
 
 struct ThreadWaker(thread::Thread);
@@ -136,6 +136,195 @@ fn solid_chunk(material: u16) -> Box<[u16; CHUNK_VOLUME]> {
 fn rgb_at(frame: &cosmos_render::PresentedRgbFrame, x: u32, y: u32) -> [u8; 3] {
     let idx = ((y * frame.width + x) * 3) as usize;
     [frame.rgb[idx], frame.rgb[idx + 1], frame.rgb[idx + 2]]
+}
+
+fn surface_pixels(gpu: &TestGpu, image: &wgpu::Texture) -> PresentedSurfaceBytes {
+    let (d, q) = (&gpu.device, &gpu.queue);
+    // RGBA16F is eight bytes per texel. Include row padding for the copy.
+    let alignment = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+    let stride = (image.width() * 8).next_multiple_of(alignment);
+    let readback = d.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("HDR surface test readback"),
+        size: u64::from(stride) * u64::from(image.height()),
+        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+        mapped_at_creation: false,
+    });
+    let mut encoder = d.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+    encoder.copy_texture_to_buffer(
+        image.as_image_copy(),
+        wgpu::TexelCopyBufferInfo {
+            buffer: &readback,
+            layout: wgpu::TexelCopyBufferLayout {
+                bytes_per_row: Some(stride),
+                ..Default::default()
+            },
+        },
+        image.size(),
+    );
+    q.submit([encoder.finish()]);
+    let slice = readback.slice(..);
+    let (tx, rx) = flume::bounded(1);
+    slice.map_async(wgpu::MapMode::Read, move |r| tx.try_send(r).unwrap());
+    // Rendering has already completed when we sample the frame timer.
+    d.poll(wgpu::PollType::Wait {
+        submission_index: None,
+        timeout: Some(std::time::Duration::from_secs(30)),
+    })
+    .expect("finish the surface copy");
+    rx.try_recv().unwrap().expect("map the surface copy");
+    PresentedSurfaceBytes {
+        width: image.width(),
+        height: image.height(),
+        bytes_per_pixel: 8,
+        bytes_per_row: stride,
+        bytes: slice.get_mapped_range().to_vec(),
+    }
+}
+
+fn half_channels(image: &PresentedSurfaceBytes) -> impl Iterator<Item = u16> + '_ {
+    assert_eq!(image.bytes_per_pixel, 8);
+    assert_eq!(
+        image.bytes.len(),
+        (image.bytes_per_row * image.height) as usize
+    );
+    image
+        .bytes
+        .chunks_exact(image.bytes_per_row as usize)
+        .flat_map(|row| row[..image.width as usize * 8].as_chunks::<2>().0)
+        .copied()
+        .map(u16::from_le_bytes)
+}
+
+fn compare_surface(
+    gpu: &TestGpu,
+    p: &mut ComputePresenter,
+    image: &wgpu::Texture,
+    scale: RenderScale,
+    hdr: bool,
+) {
+    let (d, q) = (&gpu.device, &gpu.queue);
+    let backend = p.upscaler_backend();
+    let prepare = |p: &mut ComputePresenter| {
+        p.set_render_scale(d, scale);
+        p.set_hdr_output(hdr);
+        p.reset_exposure_state(q, 1.0);
+        p.reset_temporal_history();
+        p.set_frame_index(0);
+        p.set_camera_offset(0.25, 0.5, 0.5);
+        p.encode_and_present(d, q, image, 1);
+        p.set_camera_offset(0.5, 0.5, 0.5);
+        p.set_frame_index(1);
+    };
+    // Consume the previous readback's sample before checking interactive frames.
+    let mut drs = DynamicResolutionController::new(16.67, scale);
+    let _ = p.wait_gpu_frame_ms(d, q);
+    p.update_drs(d, q, &mut drs, 16.67);
+    prepare(p);
+    p.encode_and_present(d, q, image, 1);
+    let elapsed = p.wait_gpu_frame_ms(d, q);
+    let mut drs = DynamicResolutionController::new(16.67, scale);
+    let control = p.update_drs(d, q, &mut drs, 16.67);
+    assert_eq!(
+        control.timing_source == TimingSource::GpuTimestamp,
+        p.supports_gpu_timestamps()
+    );
+    assert_eq!(
+        elapsed.is_some_and(|ms| ms > 0.0),
+        p.supports_gpu_timestamps()
+    );
+    let actual = surface_pixels(gpu, image);
+    let hit = p.collect_interaction_probe(d);
+    assert_eq!((hit.has_hit, hit.material, hit.hit_z), (1, 2, -1));
+
+    prepare(p);
+    let packed = p.render_to_surface_bytes(d, q, 1);
+    assert_eq!((actual.width, actual.height), (packed.width, packed.height));
+    // Positive binary16 red above 0x3c00 exceeds SDR white.
+    assert_eq!(
+        half_channels(&actual)
+            .step_by(4)
+            .any(|red| red > 0x3c00 && red < 0x7c00),
+        hdr
+    );
+    for (i, (a, b)) in half_channels(&actual)
+        .zip(half_channels(&packed))
+        .enumerate()
+    {
+        assert!(
+            a & 0x7c00 != 0x7c00 && b & 0x7c00 != 0x7c00 && a.abs_diff(b) <= 1,
+            "channel {i} at {scale:?} {backend:?} hdr={hdr}: {a:x} vs {b:x}"
+        );
+    }
+}
+
+#[test]
+fn a_reconstructed_hdr_surface_matches_the_packed_readback() {
+    let gpu = create_test_gpu_with_optional_features();
+    let (d, q) = (&gpu.device, &gpu.queue);
+    // Odd dimensions exercise both the last pixel and padded readback rows.
+    let (width, height) = (193, 109);
+    let format = wgpu::TextureFormat::Rgba16Float;
+    let target = |usage| {
+        d.create_texture(&wgpu::TextureDescriptor {
+            label: Some("HDR presentation surface"),
+            size: wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: usage | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        })
+    };
+    // With no COPY_DST the first target must exercise the texture dispatch.
+    let storage = wgpu::TextureUsages::STORAGE_BINDING;
+    let image = target(storage);
+    let both = target(storage | wgpu::TextureUsages::COPY_DST);
+
+    let mut palette = test_palette();
+    // Place an orange emitter beside the darker green wall.
+    palette[1].metallic_emission_opacity_ior[1] = 8.0;
+    let mut blocks = solid_chunk(2);
+    for y in 0..32 {
+        for x in 0..16 {
+            blocks[LocalPos::new(x, y, 31).to_index()] = 1;
+        }
+    }
+    let wall = S64Builder::new().build_for_chunk_material(&blocks);
+    for backend in [
+        UpscalerBackend::ComputeTAAU,
+        #[cfg(all(target_os = "macos", feature = "metalfx"))]
+        UpscalerBackend::MetalFx,
+    ] {
+        let mut p = ComputePresenter::with_upscaler(d, format, width, height, backend);
+        if p.upscaler_backend() != backend {
+            assert_ne!(
+                PlatformCapabilities::detect(&gpu.adapter, d.features()).upscaler,
+                backend
+            );
+            continue;
+        }
+        p.upload_material_palette(d, q, &palette);
+        p.upsert_chunk_s64(ChunkCoord { x: 0, y: 0, z: -1 }, &wall)
+            .unwrap();
+        p.flush_scene_arena(d, q);
+        p.set_camera_origin(16, 16, 5);
+        p.set_camera_angles(0.0, 0.0);
+        p.set_temporal_upscaling_enabled(true);
+        p.set_delta_time_s(0.0);
+        let allocs = p.total_texture_allocations();
+        for (scale, hdr) in [(0.5, true), (1.0, false), (1.0, true)] {
+            compare_surface(&gpu, &mut p, &image, RenderScale::new(scale), hdr);
+        }
+        assert_eq!(p.total_texture_allocations(), allocs);
+        compare_surface(&gpu, &mut p, &both, RenderScale::new(0.5), true);
+        p.set_temporal_upscaling_enabled(false);
+        compare_surface(&gpu, &mut p, &image, RenderScale::new(0.75), true);
+    }
 }
 
 #[test]

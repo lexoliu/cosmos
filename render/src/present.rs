@@ -138,6 +138,9 @@ impl Params {
     const DYNAMIC_BODIES: u32 = 2;
     const SUBMERGED: u32 = 4;
     const LIGHTING_HISTORY: u32 = 8;
+    const INTERLEAVED_ROWS: u32 = 16;
+    const WIDE_INTERFACE: u32 = 32;
+    const MIN_LIGHT_SAMPLES: u32 = 64;
 
     pub(crate) fn for_reference(
         width: u32,
@@ -212,6 +215,16 @@ impl Params {
     }
 }
 
+/// Inputs that determine the active bloom pyramid and the energy
+/// carried by its first level.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct BloomSettings {
+    extent: (u32, u32),
+    scale: RenderScale,
+    levels: usize,
+    exposure: f32,
+}
+
 /// Mirrors `DenoiseParams` in `assets/shaders/denoise.wgsl`.
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Pod, Zeroable)]
@@ -244,14 +257,14 @@ impl DenoiseParams {
     }
 }
 
-/// Mirrors `BloomMipParams` in `bloom_downsample.wgsl` and `bloom_upsample.wgsl`.
+/// Both passes over an adjacent pair use the same active subrectangles.
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Pod, Zeroable)]
 struct BloomMipParams {
-    src_width: u32,
-    src_height: u32,
-    dst_width: u32,
-    dst_height: u32,
+    larger: [u32; 2],
+    smaller: [u32; 2],
+    weight: f32,
+    exposure: f32,
 }
 
 #[repr(C)]
@@ -264,6 +277,38 @@ struct UpscaleParams {
     output_bytes_per_row: u32,
     map_to_sdr: u32,
     _padding: [u32; 2],
+}
+
+#[derive(Debug)]
+struct ResolvePipeline {
+    layout: wgpu::BindGroupLayout,
+    pipeline: wgpu::ComputePipeline,
+    output_binding: u32,
+}
+
+impl ResolvePipeline {
+    fn new(
+        device: &wgpu::Device,
+        shader: &wgpu::ShaderModule,
+        entry: &str,
+        output: wgpu::BindGroupLayoutEntry,
+    ) -> Self {
+        let output_binding = output.binding;
+        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("presentation resolve"),
+            entries: &[
+                texture_entry(0, wgpu::TextureSampleType::Float { filterable: false }),
+                uniform_buffer_entry(1),
+                output,
+            ],
+        });
+        let pipeline = make_pipeline_entry(device, "presentation resolve", &layout, shader, entry);
+        Self {
+            layout,
+            pipeline,
+            output_binding,
+        }
+    }
 }
 
 /// Tightly packed 8-bit sRGB RGB frame read back from an 8-bit presenter.
@@ -993,6 +1038,7 @@ impl GraphTextures {
 
 #[derive(Debug)]
 struct GraphPipelines {
+    interaction_probe: wgpu::ComputePipeline,
     raymarch: [wgpu::ComputePipeline; 2],
     raymarch_layout: wgpu::BindGroupLayout,
     shadow: wgpu::ComputePipeline,
@@ -1097,6 +1143,13 @@ impl GraphPipelines {
                 storage_buffer_entry(18, true),
             ],
         });
+        let interaction_probe = make_pipeline_entry(
+            device,
+            "graph interaction probe",
+            &raymarch_layout,
+            &raymarch_shader,
+            "update_interaction_probe",
+        );
         let raymarch = make_medium_pipelines(
             device,
             "graph raymarch",
@@ -1281,12 +1334,13 @@ impl GraphPipelines {
                     storage_buffer_entry(18, true),
                 ],
             });
-        let gi_temporal = make_pipeline_entry(
+        let gi_temporal = make_pipeline_with_constants(
             device,
             "graph gi_temporal",
             &gi_temporal_layout,
             &gi_shader,
             "main_temporal",
+            &[("CACHE_MIXED_LEAVES", 1.0)],
         );
         let gi_temporal_reproject = make_pipeline_entry(
             device,
@@ -1321,12 +1375,13 @@ impl GraphPipelines {
                 storage_buffer_entry(18, true),
             ],
         });
-        let gi_spatial = make_pipeline_entry(
+        let gi_spatial = make_pipeline_with_constants(
             device,
             "graph gi_spatial",
             &gi_spatial_layout,
             &gi_shader,
             "main_spatial",
+            &[("CACHE_MIXED_LEAVES", 1.0)],
         );
 
         let reflect_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -1495,9 +1550,10 @@ impl GraphPipelines {
                 label: Some("graph bloom_extract bgl"),
                 entries: &[
                     uniform_buffer_entry(0),
-                    texture_entry(1, wgpu::TextureSampleType::Float { filterable: false }),
+                    texture_entry(1, wgpu::TextureSampleType::Float { filterable: true }),
                     storage_texture_entry(2, wgpu::TextureFormat::Rgba16Float),
                     storage_buffer_entry(3, true),
+                    sampler_entry(4),
                 ],
             });
         let bloom_extract = make_pipeline(
@@ -1511,9 +1567,10 @@ impl GraphPipelines {
             device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
                 label: Some("graph bloom_downsample bgl"),
                 entries: &[
-                    texture_entry(0, wgpu::TextureSampleType::Float { filterable: false }),
+                    texture_entry(0, wgpu::TextureSampleType::Float { filterable: true }),
                     storage_texture_entry(1, wgpu::TextureFormat::Rgba16Float),
                     uniform_buffer_entry(2),
+                    sampler_entry(3),
                 ],
             });
         let bloom_downsample = make_pipeline(
@@ -1591,6 +1648,7 @@ impl GraphPipelines {
         );
 
         Self {
+            interaction_probe,
             raymarch,
             raymarch_layout,
             shadow,
@@ -1852,8 +1910,7 @@ pub struct ComputePresenter {
     restir_gi_params: [wgpu::Buffer; 2],
     /// Pre-allocated bloom mip sub-viewport parameter uniforms:
     /// downsample `0->1 .. 4->5` and upsample `5->4 .. 1->0`.
-    bloom_down_params: [wgpu::Buffer; MAX_BLOOM_MIPS - 1],
-    bloom_up_params: [wgpu::Buffer; MAX_BLOOM_MIPS - 1],
+    bloom_params: [wgpu::Buffer; MAX_BLOOM_MIPS],
 
     graph_pipelines: GraphPipelines,
     graph_textures: GraphTextures,
@@ -1864,8 +1921,8 @@ pub struct ComputePresenter {
     upscaler: Box<dyn TemporalUpscaler>,
     gpu_timer: GpuFrameTimer,
 
-    upscale_pipeline: wgpu::ComputePipeline,
-    upscale_bind_group_layout: wgpu::BindGroupLayout,
+    packed_resolve: ResolvePipeline,
+    surface_resolve: Option<ResolvePipeline>,
     upscale_params: wgpu::Buffer,
 
     scene_arena: GpuSceneArena,
@@ -1888,7 +1945,8 @@ pub struct ComputePresenter {
     exposure_histogram: wgpu::Buffer,
     render_target: wgpu::Texture,
     render_target_view: wgpu::TextureView,
-    /// Packed surface-format output buffer copied onto the swapchain texture.
+    /// Packed output of [`Self::encode_compute_only`] and presentations to
+    /// `COPY_DST` textures. Direct storage writes leave this buffer untouched.
     pub out: wgpu::Buffer,
     output_bytes_per_row: u32,
     output_width: u32,
@@ -1928,7 +1986,7 @@ pub struct ComputePresenter {
     target_voxel: Option<[i32; 3]>,
     atmosphere_configured_explicitly: bool,
     last_frame_has_particles: bool,
-    last_bloom_extents: Option<(u32, u32)>,
+    last_bloom_settings: Option<BloomSettings>,
     last_upscale_params: Option<UpscaleParams>,
 }
 
@@ -2087,21 +2145,20 @@ impl ComputePresenter {
         };
         let upscale_shader = make_shader(device, upscale_shader_label, upscale_shader_src);
 
-        let upscale_bind_group_layout =
-            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-                label: Some("present upscale bgl"),
-                entries: &[
-                    texture_entry(0, wgpu::TextureSampleType::Float { filterable: false }),
-                    uniform_buffer_entry(1),
-                    storage_buffer_entry(2, false),
-                ],
-            });
-        let upscale_pipeline = make_pipeline(
+        let packed_resolve = ResolvePipeline::new(
             device,
-            "present upscale pipeline",
-            &upscale_bind_group_layout,
             &upscale_shader,
+            "main",
+            storage_buffer_entry(2, false),
         );
+        let surface_resolve = (format_kind == FormatKind::Rgba16Float).then(|| {
+            ResolvePipeline::new(
+                device,
+                &upscale_shader,
+                "present",
+                storage_texture_entry(3, wgpu::TextureFormat::Rgba16Float),
+            )
+        });
 
         let (out, output_bytes_per_row) = create_output_buffer(device, format_kind, width, height);
         let (render_target, render_target_view) =
@@ -2164,17 +2221,9 @@ impl ComputePresenter {
             })
         });
 
-        let bloom_down_params = std::array::from_fn(|i| {
+        let bloom_params = std::array::from_fn(|i| {
             device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some(&format!("graph bloom down params {i}")),
-                size: std::mem::size_of::<BloomMipParams>() as u64,
-                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            })
-        });
-        let bloom_up_params = std::array::from_fn(|i| {
-            device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some(&format!("graph bloom up params {i}")),
+                label: Some(&format!("graph bloom params {i}")),
                 size: std::mem::size_of::<BloomMipParams>() as u64,
                 usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
                 mapped_at_creation: false,
@@ -2259,8 +2308,7 @@ impl ComputePresenter {
             restir_di_params: di_params_buffers,
             last_restir_params: None,
             restir_gi_params: gi_params_buffers,
-            bloom_down_params,
-            bloom_up_params,
+            bloom_params,
             graph_pipelines,
             graph_textures,
             atmosphere,
@@ -2269,8 +2317,8 @@ impl ComputePresenter {
             kulla_conty,
             upscaler,
             gpu_timer,
-            upscale_pipeline,
-            upscale_bind_group_layout,
+            packed_resolve,
+            surface_resolve,
             upscale_params,
             scene_arena,
             scene_lights_dirty: false,
@@ -2329,7 +2377,7 @@ impl ComputePresenter {
             target_voxel: None,
             atmosphere_configured_explicitly: false,
             last_frame_has_particles: false,
-            last_bloom_extents: None,
+            last_bloom_settings: None,
             last_upscale_params: None,
         }
     }
@@ -2445,13 +2493,35 @@ impl ComputePresenter {
         self.history_valid && !self.pending_history_reset && !self.lighting_changed
     }
 
+    const fn interleaved_rows(&self) -> bool {
+        // Halfway from full sampling to the floor, refresh one cell per
+        // 2×2 group. Reprojection needs a complete group on the GI grid.
+        self.reuse_lighting()
+            && self.sampling_budget_scale
+                <= f32::midpoint(1.0, DynamicResolutionController::MIN_SAMPLING)
+            && self.render_width >= 4
+            && self.render_height >= 4
+    }
+
+    const fn minimum_light_samples(&self) -> bool {
+        // A row of the staggered grid needs four half-resolution columns.
+        self.interleaved_rows()
+            && self.sampling_budget_scale <= DynamicResolutionController::MIN_SAMPLING
+            && self.render_width >= 8
+    }
+
+    const fn wide_interface(&self) -> bool {
+        self.sampling_budget_scale <= DynamicResolutionController::MIN_SAMPLING
+            && self.quality.reflection_bounces > 1
+    }
+
     fn build_params(&self) -> Params {
         let jitter = self.current_jitter(self.preset);
         Params {
             preset: self.preset,
             frame_index: self.frame_index,
             shadow_taps: self.effective_shadow_taps(),
-            // One ray pair per quad is always retained. Spread the remainder
+            // Retain one ray pair per group. Spread the remainder
             // across tiles so recovering a little headroom cannot double the
             // cost of all surface and submerged transport at once.
             water_pair_fraction: self.water_pair_fraction(),
@@ -2481,7 +2551,10 @@ impl ComputePresenter {
             scene_flags: (u32::from(self.target_voxel.is_some()) * Params::SELECTION)
                 | (u32::from(self.dynamic_bodies.active_body_count() > 0) * Params::DYNAMIC_BODIES)
                 | (u32::from(self.submerged) * Params::SUBMERGED)
-                | (u32::from(self.reuse_lighting()) * Params::LIGHTING_HISTORY),
+                | (u32::from(self.reuse_lighting()) * Params::LIGHTING_HISTORY)
+                | (u32::from(self.interleaved_rows()) * Params::INTERLEAVED_ROWS)
+                | (u32::from(self.wide_interface()) * Params::WIDE_INTERFACE)
+                | (u32::from(self.minimum_light_samples()) * Params::MIN_LIGHT_SAMPLES),
             ..self.scene_params(self.render_width, self.render_height, self.exposure)
         }
     }
@@ -2493,26 +2566,40 @@ impl ComputePresenter {
     }
 
     fn write_bloom_mip_params(&mut self, queue: &wgpu::Queue, extents: ActiveSubExtents) {
-        if self.last_bloom_extents == Some(extents.full) {
+        // The lens spreads 85% as much energy into each successive
+        // octave. A reduction in resolution skips -log2(scale) octaves.
+        // Normalize the sum so a change in tier cannot amplify a source.
+        const SCATTER: f32 = 0.85;
+        let levels = (self.quality.bloom_mips as usize).clamp(2, MAX_BLOOM_MIPS);
+        let settings = BloomSettings {
+            extent: extents.full,
+            scale: self.render_scale,
+            levels,
+            exposure: self.exposure,
+        };
+        if self.last_bloom_settings == Some(settings) {
             return;
         }
-        self.last_bloom_extents = Some(extents.full);
-        for i in 0..(MAX_BLOOM_MIPS - 1) {
-            let down = BloomMipParams {
-                src_width: extents.bloom_mips[i].0,
-                src_height: extents.bloom_mips[i].1,
-                dst_width: extents.bloom_mips[i + 1].0,
-                dst_height: extents.bloom_mips[i + 1].1,
+        self.last_bloom_settings = Some(settings);
+        let total = (0..levels).fold(0.0_f32, |sum, _| sum.mul_add(SCATTER, 1.0));
+        let extract = BloomMipParams {
+            larger: extents.full.into(),
+            smaller: extents.half.into(),
+            weight: SCATTER.powf(-self.render_scale.get().log2()) / total,
+            exposure: self.exposure,
+        };
+        queue.write_buffer(&self.bloom_params[0], 0, bytemuck::bytes_of(&extract));
+        for (buffer, pair) in self.bloom_params[1..levels]
+            .iter()
+            .zip(extents.bloom_mips.windows(2))
+        {
+            let mip = BloomMipParams {
+                larger: pair[0].into(),
+                smaller: pair[1].into(),
+                weight: SCATTER,
+                exposure: self.exposure,
             };
-            queue.write_buffer(&self.bloom_down_params[i], 0, bytemuck::bytes_of(&down));
-
-            let up = BloomMipParams {
-                src_width: extents.bloom_mips[i + 1].0,
-                src_height: extents.bloom_mips[i + 1].1,
-                dst_width: extents.bloom_mips[i].0,
-                dst_height: extents.bloom_mips[i].1,
-            };
-            queue.write_buffer(&self.bloom_up_params[i], 0, bytemuck::bytes_of(&up));
+            queue.write_buffer(buffer, 0, bytemuck::bytes_of(&mip));
         }
     }
 
@@ -2738,7 +2825,9 @@ impl ComputePresenter {
         }
         self.apply_render_scale(device, control.render_scale);
         self.sharpen_strength = control.sharpen_strength;
-        self.sampling_budget_scale = control.sampling_budget_scale.clamp(0.5, 1.0);
+        self.sampling_budget_scale = control
+            .sampling_budget_scale
+            .clamp(DynamicResolutionController::MIN_SAMPLING, 1.0);
         if control.reset_history {
             self.reset_temporal_history();
         }
@@ -3358,26 +3447,23 @@ impl ComputePresenter {
         device: &wgpu::Device,
         encoder: &mut wgpu::CommandEncoder,
         source_view: &wgpu::TextureView,
+        surface: Option<&wgpu::TextureView>,
         end_timestamp: Option<(&wgpu::QuerySet, u32)>,
     ) {
-        let upscale_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("present upscale bg"),
-            layout: &self.upscale_bind_group_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: wgpu::BindingResource::TextureView(source_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: self.upscale_params.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: self.out.as_entire_binding(),
-                },
+        let (resolve, output) = self.surface_resolve.as_ref().zip(surface).map_or_else(
+            || (&self.packed_resolve, self.out.as_entire_binding()),
+            |(resolve, view)| (resolve, wgpu::BindingResource::TextureView(view)),
+        );
+        let upscale_bg = bindings::bind(
+            device,
+            "present upscale bg",
+            &resolve.layout,
+            [
+                (0, wgpu::BindingResource::TextureView(source_view)),
+                (1, self.upscale_params.as_entire_binding()),
+                (resolve.output_binding, output),
             ],
-        });
+        );
         let timestamp_writes =
             end_timestamp.map(|(query_set, idx)| wgpu::ComputePassTimestampWrites {
                 query_set,
@@ -3388,7 +3474,7 @@ impl ComputePresenter {
             label: Some("present upscale compute"),
             timestamp_writes,
         });
-        cpass.set_pipeline(&self.upscale_pipeline);
+        cpass.set_pipeline(&resolve.pipeline);
         cpass.set_bind_group(0, &upscale_bg, &[]);
         cpass.dispatch_workgroups(
             self.output_width.div_ceil(8),
@@ -3479,7 +3565,7 @@ impl ComputePresenter {
         &self,
         encoder: &mut wgpu::CommandEncoder,
         timestamp_writes: Option<wgpu::ComputePassTimestampWrites<'_>>,
-        extent: [u32; 2],
+        extent: Option<[u32; 2]>,
     ) {
         let bindings = self.graph_textures.bindings.scene[self.history_index]
             .as_ref()
@@ -3488,9 +3574,15 @@ impl ComputePresenter {
             label: Some("raymarch"),
             timestamp_writes,
         });
-        pass.set_pipeline(&self.graph_pipelines.raymarch[usize::from(self.submerged)]);
+        // The unjittered interaction ray crosses whole voxels. Keep
+        // its traversal out of the kernel that shades every pixel.
+        pass.set_pipeline(&self.graph_pipelines.interaction_probe);
         pass.set_bind_group(0, &bindings.raymarch, &[]);
-        pass.dispatch_workgroups(extent[0].div_ceil(8), extent[1].div_ceil(8), 1);
+        pass.dispatch_workgroups(1, 1, 1);
+        if let Some([width, height]) = extent {
+            pass.set_pipeline(&self.graph_pipelines.raymarch[usize::from(self.submerged)]);
+            pass.dispatch_workgroups(width.div_ceil(8), height.div_ceil(8), 1);
+        }
     }
 
     fn clear_probe(&self, queue: &wgpu::Queue) {
@@ -3526,20 +3618,30 @@ impl ComputePresenter {
         let light_table_changed =
             self.light_table
                 .sync_local(device, queue, &self.cached_palette, self.sun_dir, solar);
-        let spatial_taps = if self.quality.shadow_taps >= 8 { 5 } else { 3 };
+        let reduced = self.minimum_light_samples();
+        let spatial_taps = if self.quality.shadow_taps >= 8 && !reduced {
+            5
+        } else {
+            3
+        };
         let truncated = u32::from(self.light_table.is_truncated());
         let changed_u32 = u32::from(light_table_changed);
         let di_stride = self.graph_textures.allocated_width;
         let gi_stride = (self.graph_textures.allocated_width / 2).max(1);
-        // Parameters change only when a pool grows, a tier changes or
-        // the set of light sources changes. The sun itself lives in the table.
+        // The sun itself lives in the table. Only changes to the reservoir
+        // layout, light set or sample count require new parameters.
         let di = RestirParams {
             mode: 0,
             spatial_taps,
             reservoir_stride: di_stride,
             light_table_changed: changed_u32,
             max_temporal_m: DEFAULT_DI_MAX_TEMPORAL_M,
-            initial_candidates: DEFAULT_DI_INITIAL_CANDIDATES,
+            // Halve the four steady-state candidates at the sampling floor.
+            initial_candidates: if reduced {
+                2
+            } else {
+                DEFAULT_DI_INITIAL_CANDIDATES
+            },
             light_table_truncated: truncated,
             pad0: 0,
         };
@@ -3574,7 +3676,14 @@ impl ComputePresenter {
         encoder: &mut wgpu::CommandEncoder,
         preset: u32,
     ) {
-        self.encode_frame(device, queue, encoder, preset, FrameDiagnostics::default());
+        self.encode_frame(
+            device,
+            queue,
+            encoder,
+            preset,
+            None,
+            FrameDiagnostics::default(),
+        );
     }
 
     fn encode_frame(
@@ -3583,6 +3692,7 @@ impl ComputePresenter {
         queue: &wgpu::Queue,
         encoder: &mut wgpu::CommandEncoder,
         preset: u32,
+        surface: Option<&wgpu::TextureView>,
         diagnostics: FrameDiagnostics<'_>,
     ) {
         // Upload the 128x128x64 STBN 3D texture and 32x32 R16Float Kulla-Conty
@@ -3662,7 +3772,7 @@ impl ComputePresenter {
         };
         let end_ts =
             ts_span.and_then(|span| self.gpu_timer.query_set().map(|qs| (qs, span.end_index)));
-        self.encode_upscale(device, encoder, source_view, end_ts);
+        self.encode_upscale(device, encoder, source_view, surface, end_ts);
 
         if !cfg!(target_os = "macos")
             && let Some(span) = ts_span
@@ -3797,6 +3907,7 @@ impl ComputePresenter {
             queue,
             &mut encoder,
             preset,
+            None,
             FrameDiagnostics {
                 profiler: Some(&mut recorder),
                 lighting: None,
@@ -3828,7 +3939,7 @@ impl ComputePresenter {
             self.encode_raymarch(
                 encoder,
                 timestamp_writes,
-                [self.render_width, self.render_height],
+                Some([self.render_width, self.render_height]),
             );
         }
 
@@ -3897,8 +4008,14 @@ impl ComputePresenter {
         let shade_air =
             lighting.is_some() || !self.submerged || self.graph_textures.lighting_pending;
         let paired = self.water_pair_fraction() > 0.0;
-        // Each lane owns a 2×2 quad within a 16×8 tile.
-        let interface_tiles = (extents.full.0.div_ceil(2), extents.full.1);
+        // Four rows of 2×3 groups cover twelve pixels instead of eight.
+        // Keep 2×2 groups for the underwater bed and dispersive exit rays.
+        let quads = (extents.full.0.div_ceil(2), extents.full.1);
+        let interface_tiles = if self.wide_interface() {
+            (quads.0, (quads.1 * 2).div_ceil(3))
+        } else {
+            quads
+        };
         let water = |graph: &mut G, encoder: &mut wgpu::CommandEncoder| {
             let pipeline =
                 &self.graph_pipelines.water[usize::from(paired)][usize::from(self.submerged)];
@@ -3906,7 +4023,11 @@ impl ComputePresenter {
                 "water",
                 pipeline,
                 &bindings.water,
-                interface_tiles,
+                if self.submerged {
+                    quads
+                } else {
+                    interface_tiles
+                },
             );
         };
         if self.atmosphere.has_clouds() {
@@ -3942,19 +4063,16 @@ impl ComputePresenter {
         if self.submerged {
             water(graph, encoder);
         }
-        if let Some(pipeline) = &self.graph_pipelines.crystal {
-            // Four rows of 2x3 groups cover twelve pixels at the high
-            // tier's sampling floor. Other crystal tiles use water's 2x2 layout.
-            let tiles = if !paired && self.quality.reflection_bounces > 1 {
-                (interface_tiles.0, (interface_tiles.1 * 2).div_ceil(3))
-            } else {
-                interface_tiles
-            };
+        // Only connected terrain volumes form crystal boundaries. A
+        // crystal in a moving body uses the regular surface shader.
+        if self.light_table.has_crystals()
+            && let Some(pipeline) = &self.graph_pipelines.crystal
+        {
             graph.batch(encoder, "ice and glass").tiles(
                 "crystal",
                 pipeline,
                 &bindings.water,
-                tiles,
+                interface_tiles,
             );
         }
         let denoise_passes = self.effective_denoise_passes() as usize;
@@ -4060,11 +4178,16 @@ impl ComputePresenter {
         denoise_passes: usize,
         shade_air: bool,
     ) {
-        let (label, trace_extent) = if self.reuse_lighting() {
+        let pairs = (extents.half.0.div_ceil(2), extents.half.1);
+        let (label, trace_extent) = if self.minimum_light_samples() {
             (
-                "gi_temporal_checker",
-                (extents.half.0.div_ceil(2), extents.half.1),
+                "gi_temporal_staggered",
+                (pairs.0.div_ceil(2), pairs.1.div_ceil(2)),
             )
+        } else if self.interleaved_rows() {
+            ("gi_temporal_quarter", (pairs.0, pairs.1.div_ceil(2)))
+        } else if self.reuse_lighting() {
+            ("gi_temporal_checker", pairs)
         } else {
             ("gi_temporal", extents.half)
         };
@@ -4079,7 +4202,7 @@ impl ComputePresenter {
                 "gi_temporal_reproject",
                 &self.graph_pipelines.gi_temporal_reproject,
                 &bindings.gi_temporal_res,
-                trace_extent,
+                pairs,
             );
         }
         pass.tiles(
@@ -4211,8 +4334,10 @@ impl ComputePresenter {
         );
     }
 
-    /// Encode compute passes, copy the packed output buffer to `frame`, and
-    /// submit along with non-blocking interaction-probe and GPU-timestamp readbacks.
+    /// Resolve the graph and submit non-blocking probe and timing readbacks.
+    ///
+    /// A `COPY_DST` frame receives a copy of [`Self::out`]. An RGBA16F frame
+    /// with `STORAGE_BINDING` in place of `COPY_DST` is written directly.
     pub fn encode_and_present(
         &mut self,
         device: &wgpu::Device,
@@ -4223,28 +4348,36 @@ impl ComputePresenter {
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("present encoder"),
         });
-        self.encode_compute_only(device, queue, &mut encoder, preset);
-        encoder.copy_buffer_to_texture(
-            wgpu::TexelCopyBufferInfo {
-                buffer: &self.out,
-                layout: wgpu::TexelCopyBufferLayout {
-                    offset: 0,
-                    bytes_per_row: Some(self.output_bytes_per_row),
-                    rows_per_image: Some(self.output_height),
-                },
-            },
-            wgpu::TexelCopyTextureInfo {
-                texture: frame,
-                mip_level: 0,
-                origin: wgpu::Origin3d::ZERO,
-                aspect: wgpu::TextureAspect::All,
-            },
-            wgpu::Extent3d {
-                width: self.output_width,
-                height: self.output_height,
-                depth_or_array_layers: 1,
-            },
+        let surface = (self.surface_resolve.is_some()
+            && !frame.usage().contains(wgpu::TextureUsages::COPY_DST)
+            && frame.usage().contains(wgpu::TextureUsages::STORAGE_BINDING))
+        .then(|| frame.create_view(&wgpu::TextureViewDescriptor::default()));
+        self.encode_frame(
+            device,
+            queue,
+            &mut encoder,
+            preset,
+            surface.as_ref(),
+            FrameDiagnostics::default(),
         );
+        if surface.is_none() {
+            encoder.copy_buffer_to_texture(
+                wgpu::TexelCopyBufferInfo {
+                    buffer: &self.out,
+                    layout: wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(self.output_bytes_per_row),
+                        rows_per_image: Some(self.output_height),
+                    },
+                },
+                frame.as_image_copy(),
+                wgpu::Extent3d {
+                    width: self.output_width,
+                    height: self.output_height,
+                    depth_or_array_layers: 1,
+                },
+            );
+        }
         self.submit_with_probe(queue, encoder);
         self.gpu_timer.submitted(queue);
     }
@@ -4276,9 +4409,7 @@ impl ComputePresenter {
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("interaction probe"),
         });
-        // Invocation (0,0) traces the centre ray. Other invocations in the
-        // first group only touch the next frame's scratch G-buffer.
-        self.encode_raymarch(&mut encoder, None, [1, 1]);
+        self.encode_raymarch(&mut encoder, None, None);
         self.submit_with_probe(queue, encoder)
     }
 }
@@ -4334,25 +4465,7 @@ impl ComputePresenter {
         queue.submit(Some(encoder.finish()));
         self.gpu_timer.submitted(queue);
 
-        let slice = readback.slice(..);
-        let mapped = std::sync::Arc::new(std::sync::Mutex::new(None));
-        let mapped_clone = mapped.clone();
-        slice.map_async(wgpu::MapMode::Read, move |result| {
-            *mapped_clone
-                .lock()
-                .expect("present readback callback lock poisoned") = Some(result);
-        });
-        let _ = device.poll(wgpu::PollType::wait_indefinitely());
-        let result = mapped
-            .lock()
-            .expect("present readback result lock poisoned")
-            .take()
-            .expect("present readback callback did not run");
-        result.expect("present readback failed");
-
-        let bytes = slice.get_mapped_range().to_vec();
-        readback.unmap();
-
+        let bytes = map_read_buffer_blocking(device, &readback, <[u8]>::to_vec);
         PresentedSurfaceBytes {
             width: self.output_width,
             height: self.output_height,
@@ -4407,17 +4520,7 @@ impl ComputePresenter {
         queue.submit(Some(encoder.finish()));
         self.gpu_timer.submitted(queue);
 
-        let bytes = map_read_buffer_blocking(device, &readback);
-        let mut vectors = Vec::with_capacity((w * h) as usize);
-        for y in 0..h {
-            let row_start = (y * bpr) as usize;
-            let row = &bytes[row_start..row_start + (w * 4) as usize];
-            for px in row.as_chunks::<4>().0 {
-                let vx = f16_to_f32(u16::from_le_bytes([px[0], px[1]]));
-                let vy = f16_to_f32(u16::from_le_bytes([px[2], px[3]]));
-                vectors.push([vx, vy]);
-            }
-        }
+        let vectors = read_half_pixels(device, &readback, w, h, bpr, std::convert::identity);
         (w, h, vectors)
     }
 
@@ -4482,6 +4585,7 @@ impl ComputePresenter {
             queue,
             &mut encoder,
             IN_GAME_PRESET,
+            None,
             FrameDiagnostics {
                 profiler: None,
                 lighting: Some(copy),
@@ -4490,20 +4594,14 @@ impl ComputePresenter {
         queue.submit(Some(encoder.finish()));
         self.gpu_timer.submitted(queue);
 
-        let bytes = map_read_buffer_blocking(device, &readback);
-        let mut rgba = Vec::with_capacity((width * height) as usize);
-        for y in 0..height {
-            let row_start = (y * bpr) as usize;
-            let row = &bytes[row_start..row_start + (width * 8) as usize];
-            for px in row.as_chunks::<8>().0 {
-                rgba.push([
-                    f16_to_f32(u16::from_le_bytes([px[0], px[1]])),
-                    f16_to_f32(u16::from_le_bytes([px[2], px[3]])),
-                    f16_to_f32(u16::from_le_bytes([px[4], px[5]])),
-                    f16_to_f32(u16::from_le_bytes([px[6], px[7]])),
-                ]);
-            }
-        }
+        let rgba = read_half_pixels(
+            device,
+            &readback,
+            width,
+            height,
+            bpr,
+            std::convert::identity,
+        );
         (width, height, rgba)
     }
 
@@ -4731,80 +4829,6 @@ impl ComputePresenter {
         (self.render_width, self.render_height)
     }
 
-    fn readback_rgba16f_texture(
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        mut encoder: wgpu::CommandEncoder,
-        texture: &wgpu::Texture,
-        width: u32,
-        height: u32,
-        label: &str,
-    ) -> LinearHdrImage {
-        let bytes_per_row = align_to(width * 8, wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
-        let size = u64::from(bytes_per_row) * u64::from(height);
-        let readback = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some(label),
-            size,
-            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        encoder.copy_texture_to_buffer(
-            wgpu::TexelCopyTextureInfo {
-                texture,
-                mip_level: 0,
-                origin: wgpu::Origin3d::ZERO,
-                aspect: wgpu::TextureAspect::All,
-            },
-            wgpu::TexelCopyBufferInfo {
-                buffer: &readback,
-                layout: wgpu::TexelCopyBufferLayout {
-                    offset: 0,
-                    bytes_per_row: Some(bytes_per_row),
-                    rows_per_image: Some(height),
-                },
-            },
-            wgpu::Extent3d {
-                width,
-                height,
-                depth_or_array_layers: 1,
-            },
-        );
-        queue.submit(Some(encoder.finish()));
-
-        let slice = readback.slice(..);
-        let mapped = std::sync::Arc::new(std::sync::Mutex::new(None));
-        let mapped_clone = mapped.clone();
-        slice.map_async(wgpu::MapMode::Read, move |result| {
-            *mapped_clone
-                .lock()
-                .expect("texture readback callback lock poisoned") = Some(result);
-        });
-        let _ = device.poll(wgpu::PollType::wait_indefinitely());
-        mapped
-            .lock()
-            .expect("texture readback result lock poisoned")
-            .take()
-            .expect("texture readback callback did not run")
-            .expect("texture readback failed");
-
-        let bytes = slice.get_mapped_range();
-        let mut pixels = Vec::with_capacity((width as usize) * (height as usize));
-        for y in 0..height {
-            let row_start = (y * bytes_per_row) as usize;
-            let row = &bytes[row_start..row_start + (width * 8) as usize];
-            for px in row.as_chunks::<8>().0 {
-                let r = f16_to_f32(u16::from_le_bytes([px[0], px[1]]));
-                let g = f16_to_f32(u16::from_le_bytes([px[2], px[3]]));
-                let b = f16_to_f32(u16::from_le_bytes([px[4], px[5]]));
-                pixels.push([r, g, b]);
-            }
-        }
-        drop(bytes);
-        readback.unmap();
-
-        LinearHdrImage::new(width, height, pixels)
-    }
-
     /// Execute the real-time compute graph and read back the pre-post-processing
     /// linear-HDR radiance buffer (directly after shading and
     /// atmosphere, before bloom, eye adaptation, tone mapping, and upscaling).
@@ -4831,17 +4855,20 @@ impl ComputePresenter {
         } else {
             &self.graph_textures.hdr_scene
         };
-        let image = Self::readback_rgba16f_texture(
+        let pixels = readback_rgba16f_texture(
             device,
             queue,
             encoder,
             final_hdr_tex,
             self.render_width,
             self.render_height,
-            "scene HDR readback",
+            |px| {
+                let [r, g, b, _] = decode_scene(px);
+                [r, g, b]
+            },
         );
         self.gpu_timer.submitted(queue);
-        image
+        LinearHdrImage::new(self.render_width, self.render_height, pixels)
     }
 
     /// Execute the real-time compute graph and read back the half-resolution
@@ -4866,17 +4893,17 @@ impl ComputePresenter {
         self.encode_compute_only(device, queue, &mut encoder, preset);
         let (bw, bh) =
             ActiveSubExtents::from_render(self.render_width, self.render_height).bloom_mips[0];
-        let image = Self::readback_rgba16f_texture(
+        let pixels = readback_rgba16f_texture(
             device,
             queue,
             encoder,
             &self.graph_textures.bloom_up[0],
             bw,
             bh,
-            "graph bloom_up0 readback",
+            |[r, g, b, _]| [r, g, b],
         );
         self.gpu_timer.submitted(queue);
-        image
+        LinearHdrImage::new(bw, bh, pixels)
     }
 
     /// Read back the current persisted eye-adaptation exposure multiplier.
@@ -4956,7 +4983,8 @@ impl ComputePresenter {
         } else {
             &self.graph_textures.hdr_scene
         };
-        let rgba = readback_rgba16f_texture(device, queue, encoder, final_hdr_tex, w, h);
+        let rgba =
+            readback_rgba16f_texture(device, queue, encoder, final_hdr_tex, w, h, decode_scene);
         self.gpu_timer.submitted(queue);
         (w, h, rgba)
     }
@@ -4981,6 +5009,7 @@ impl ComputePresenter {
             &self.graph_textures.vol,
             quarter_w,
             quarter_h,
+            std::convert::identity,
         );
         self.gpu_timer.submitted(queue);
         (quarter_w, quarter_h, rgba)
@@ -5006,6 +5035,7 @@ impl ComputePresenter {
             &self.graph_textures.bloom_up[0],
             half_w,
             half_h,
+            std::convert::identity,
         );
         self.gpu_timer.submitted(queue);
         (half_w, half_h, rgba)
@@ -5025,9 +5055,7 @@ impl ComputePresenter {
         });
         encoder.copy_buffer_to_buffer(&self.exposure_state, 0, &readback, 0, 16);
         queue.submit(Some(encoder.finish()));
-        let bytes = map_read_buffer_blocking(device, &readback);
-        let floats: &[f32] = bytemuck::cast_slice(&bytes);
-        [floats[0], floats[1], floats[2], floats[3]]
+        map_read_buffer_blocking(device, &readback, bytemuck::pod_read_unaligned)
     }
 
     /// Read back the GPU particle free-list counters `(free_count, alive_count)`.
@@ -5048,10 +5076,11 @@ impl ComputePresenter {
         });
         encoder.copy_buffer_to_buffer(self.particles.counters_buffer(), 0, &readback, 0, 16);
         queue.submit(Some(encoder.finish()));
-        let bytes = map_read_buffer_blocking(device, &readback);
-        let free_count = i32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
-        let alive_count = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
-        (free_count, alive_count)
+        map_read_buffer_blocking(device, &readback, |bytes| {
+            let free_count = i32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+            let alive_count = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
+            (free_count, alive_count)
+        })
     }
 
     /// Read back the precomputed 256x64 Bruneton transmittance LUT (`Rgba16Float`).
@@ -5071,18 +5100,32 @@ impl ComputePresenter {
             self.atmosphere.transmittance_texture(),
             crate::atmosphere::TRANSMITTANCE_LUT_WIDTH,
             crate::atmosphere::TRANSMITTANCE_LUT_HEIGHT,
+            std::convert::identity,
         )
     }
 }
 
-fn readback_rgba16f_texture(
+// Undo pack_scene in common/radiance.wgsl before comparing live
+// radiance with the floating-point path tracer.
+fn decode_scene([r, g, b, a]: [f32; 4]) -> [f32; 4] {
+    if a > 1.0 {
+        let excess = (a - 1.0) * 65_504.0;
+        let factor = 1.0 + excess / crate::reference::luminance([r, g, b]);
+        [r * factor, g * factor, b * factor, 1.0]
+    } else {
+        [r, g, b, 1.0]
+    }
+}
+
+fn readback_rgba16f_texture<T>(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
     mut encoder: wgpu::CommandEncoder,
     texture: &wgpu::Texture,
     width: u32,
     height: u32,
-) -> Vec<[f32; 4]> {
+    decode: impl Fn([f32; 4]) -> T,
+) -> Vec<T> {
     let bpr = align_to(width * 8, wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
     let size = u64::from(bpr) * u64::from(height);
     let readback = device.create_buffer(&wgpu::BufferDescriptor {
@@ -5114,42 +5157,49 @@ fn readback_rgba16f_texture(
     );
     queue.submit(Some(encoder.finish()));
 
-    let bytes = map_read_buffer_blocking(device, &readback);
-    let mut rgba = Vec::with_capacity((width * height) as usize);
-    for y in 0..height {
-        let row_start = (y * bpr) as usize;
-        let row = &bytes[row_start..row_start + (width * 8) as usize];
-        for px in row.as_chunks::<8>().0 {
-            rgba.push([
-                f16_to_f32(u16::from_le_bytes([px[0], px[1]])),
-                f16_to_f32(u16::from_le_bytes([px[2], px[3]])),
-                f16_to_f32(u16::from_le_bytes([px[4], px[5]])),
-                f16_to_f32(u16::from_le_bytes([px[6], px[7]])),
-            ]);
-        }
-    }
-    rgba
+    read_half_pixels(device, &readback, width, height, bpr, decode)
 }
 
-fn map_read_buffer_blocking(device: &wgpu::Device, buffer: &wgpu::Buffer) -> Vec<u8> {
+fn read_half_pixels<const CHANNELS: usize, T>(
+    device: &wgpu::Device,
+    readback: &wgpu::Buffer,
+    width: u32,
+    height: u32,
+    bytes_per_row: u32,
+    decode: impl Fn([f32; CHANNELS]) -> T,
+) -> Vec<T> {
+    map_read_buffer_blocking(device, readback, |bytes| {
+        let mut pixels = Vec::with_capacity((width * height) as usize);
+        for row in bytes.chunks_exact(bytes_per_row as usize) {
+            for pixel in row.chunks_exact(CHANNELS * 2).take(width as usize) {
+                pixels.push(decode(std::array::from_fn(|i| {
+                    f16_to_f32(u16::from_le_bytes([pixel[i * 2], pixel[i * 2 + 1]]))
+                })));
+            }
+        }
+        pixels
+    })
+}
+
+fn map_read_buffer_blocking<T>(
+    device: &wgpu::Device,
+    buffer: &wgpu::Buffer,
+    read: impl FnOnce(&[u8]) -> T,
+) -> T {
     let slice = buffer.slice(..);
-    let mapped = std::sync::Arc::new(std::sync::Mutex::new(None));
-    let mapped_clone = mapped.clone();
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
     slice.map_async(wgpu::MapMode::Read, move |result| {
-        *mapped_clone
-            .lock()
-            .expect("buffer readback callback lock poisoned") = Some(result);
+        tx.send(result).expect("readback receiver dropped");
     });
-    let _ = device.poll(wgpu::PollType::wait_indefinitely());
-    let result = mapped
-        .lock()
-        .expect("buffer readback result lock poisoned")
-        .take()
-        .expect("buffer readback callback did not run");
-    result.expect("buffer readback failed");
-    let bytes = slice.get_mapped_range().to_vec();
+    device
+        .poll(wgpu::PollType::wait_indefinitely())
+        .expect("readback poll failed");
+    rx.try_recv()
+        .expect("buffer readback callback did not run")
+        .expect("buffer readback failed");
+    let result = read(&slice.get_mapped_range());
     buffer.unmap();
-    bytes
+    result
 }
 
 impl GpuContext {

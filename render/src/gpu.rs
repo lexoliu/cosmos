@@ -134,8 +134,17 @@ impl GpuContext {
 
         let mut detected_capabilities = PlatformCapabilities::detect(&adapter, device.features());
 
+        let output_usage = if render_ctx.surface.format == wgpu::TextureFormat::Rgba16Float
+            && capabilities
+                .usages
+                .contains(wgpu::TextureUsages::STORAGE_BINDING)
+        {
+            wgpu::TextureUsages::STORAGE_BINDING
+        } else {
+            wgpu::TextureUsages::COPY_DST
+        };
         let surface_config = wgpu::SurfaceConfiguration {
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_DST,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | output_usage,
             format: render_ctx.surface.format,
             width: render_ctx.surface.width,
             height: render_ctx.surface.height,

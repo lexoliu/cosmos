@@ -275,6 +275,38 @@ struct UpscaleParams {
     _padding: [u32; 2],
 }
 
+#[derive(Debug)]
+struct ResolvePipeline {
+    layout: wgpu::BindGroupLayout,
+    pipeline: wgpu::ComputePipeline,
+    output_binding: u32,
+}
+
+impl ResolvePipeline {
+    fn new(
+        device: &wgpu::Device,
+        shader: &wgpu::ShaderModule,
+        entry: &str,
+        output: wgpu::BindGroupLayoutEntry,
+    ) -> Self {
+        let output_binding = output.binding;
+        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("presentation resolve"),
+            entries: &[
+                texture_entry(0, wgpu::TextureSampleType::Float { filterable: false }),
+                uniform_buffer_entry(1),
+                output,
+            ],
+        });
+        let pipeline = make_pipeline_entry(device, "presentation resolve", &layout, shader, entry);
+        Self {
+            layout,
+            pipeline,
+            output_binding,
+        }
+    }
+}
+
 /// Tightly packed 8-bit sRGB RGB frame read back from an 8-bit presenter.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PresentedRgbFrame {
@@ -1874,8 +1906,8 @@ pub struct ComputePresenter {
     upscaler: Box<dyn TemporalUpscaler>,
     gpu_timer: GpuFrameTimer,
 
-    upscale_pipeline: wgpu::ComputePipeline,
-    upscale_bind_group_layout: wgpu::BindGroupLayout,
+    packed_resolve: ResolvePipeline,
+    surface_resolve: Option<ResolvePipeline>,
     upscale_params: wgpu::Buffer,
 
     scene_arena: GpuSceneArena,
@@ -1898,7 +1930,8 @@ pub struct ComputePresenter {
     exposure_histogram: wgpu::Buffer,
     render_target: wgpu::Texture,
     render_target_view: wgpu::TextureView,
-    /// Packed surface-format output buffer copied onto the swapchain texture.
+    /// Packed output of [`Self::encode_compute_only`] and presentations to
+    /// `COPY_DST` textures. Direct storage writes leave this buffer untouched.
     pub out: wgpu::Buffer,
     output_bytes_per_row: u32,
     output_width: u32,
@@ -2097,21 +2130,20 @@ impl ComputePresenter {
         };
         let upscale_shader = make_shader(device, upscale_shader_label, upscale_shader_src);
 
-        let upscale_bind_group_layout =
-            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-                label: Some("present upscale bgl"),
-                entries: &[
-                    texture_entry(0, wgpu::TextureSampleType::Float { filterable: false }),
-                    uniform_buffer_entry(1),
-                    storage_buffer_entry(2, false),
-                ],
-            });
-        let upscale_pipeline = make_pipeline(
+        let packed_resolve = ResolvePipeline::new(
             device,
-            "present upscale pipeline",
-            &upscale_bind_group_layout,
             &upscale_shader,
+            "main",
+            storage_buffer_entry(2, false),
         );
+        let surface_resolve = (format_kind == FormatKind::Rgba16Float).then(|| {
+            ResolvePipeline::new(
+                device,
+                &upscale_shader,
+                "present",
+                storage_texture_entry(3, wgpu::TextureFormat::Rgba16Float),
+            )
+        });
 
         let (out, output_bytes_per_row) = create_output_buffer(device, format_kind, width, height);
         let (render_target, render_target_view) =
@@ -2270,8 +2302,8 @@ impl ComputePresenter {
             kulla_conty,
             upscaler,
             gpu_timer,
-            upscale_pipeline,
-            upscale_bind_group_layout,
+            packed_resolve,
+            surface_resolve,
             upscale_params,
             scene_arena,
             scene_lights_dirty: false,
@@ -3373,26 +3405,23 @@ impl ComputePresenter {
         device: &wgpu::Device,
         encoder: &mut wgpu::CommandEncoder,
         source_view: &wgpu::TextureView,
+        surface: Option<&wgpu::TextureView>,
         end_timestamp: Option<(&wgpu::QuerySet, u32)>,
     ) {
-        let upscale_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("present upscale bg"),
-            layout: &self.upscale_bind_group_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: wgpu::BindingResource::TextureView(source_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: self.upscale_params.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: self.out.as_entire_binding(),
-                },
+        let (resolve, output) = self.surface_resolve.as_ref().zip(surface).map_or_else(
+            || (&self.packed_resolve, self.out.as_entire_binding()),
+            |(resolve, view)| (resolve, wgpu::BindingResource::TextureView(view)),
+        );
+        let upscale_bg = bindings::bind(
+            device,
+            "present upscale bg",
+            &resolve.layout,
+            [
+                (0, wgpu::BindingResource::TextureView(source_view)),
+                (1, self.upscale_params.as_entire_binding()),
+                (resolve.output_binding, output),
             ],
-        });
+        );
         let timestamp_writes =
             end_timestamp.map(|(query_set, idx)| wgpu::ComputePassTimestampWrites {
                 query_set,
@@ -3403,7 +3432,7 @@ impl ComputePresenter {
             label: Some("present upscale compute"),
             timestamp_writes,
         });
-        cpass.set_pipeline(&self.upscale_pipeline);
+        cpass.set_pipeline(&resolve.pipeline);
         cpass.set_bind_group(0, &upscale_bg, &[]);
         cpass.dispatch_workgroups(
             self.output_width.div_ceil(8),
@@ -3589,7 +3618,14 @@ impl ComputePresenter {
         encoder: &mut wgpu::CommandEncoder,
         preset: u32,
     ) {
-        self.encode_frame(device, queue, encoder, preset, FrameDiagnostics::default());
+        self.encode_frame(
+            device,
+            queue,
+            encoder,
+            preset,
+            None,
+            FrameDiagnostics::default(),
+        );
     }
 
     fn encode_frame(
@@ -3598,6 +3634,7 @@ impl ComputePresenter {
         queue: &wgpu::Queue,
         encoder: &mut wgpu::CommandEncoder,
         preset: u32,
+        surface: Option<&wgpu::TextureView>,
         diagnostics: FrameDiagnostics<'_>,
     ) {
         // Upload the 128x128x64 STBN 3D texture and 32x32 R16Float Kulla-Conty
@@ -3677,7 +3714,7 @@ impl ComputePresenter {
         };
         let end_ts =
             ts_span.and_then(|span| self.gpu_timer.query_set().map(|qs| (qs, span.end_index)));
-        self.encode_upscale(device, encoder, source_view, end_ts);
+        self.encode_upscale(device, encoder, source_view, surface, end_ts);
 
         if !cfg!(target_os = "macos")
             && let Some(span) = ts_span
@@ -3812,6 +3849,7 @@ impl ComputePresenter {
             queue,
             &mut encoder,
             preset,
+            None,
             FrameDiagnostics {
                 profiler: Some(&mut recorder),
                 lighting: None,
@@ -4226,8 +4264,10 @@ impl ComputePresenter {
         );
     }
 
-    /// Encode compute passes, copy the packed output buffer to `frame`, and
-    /// submit along with non-blocking interaction-probe and GPU-timestamp readbacks.
+    /// Resolve the graph and submit non-blocking probe and timing readbacks.
+    ///
+    /// A `COPY_DST` frame receives a copy of [`Self::out`]. An RGBA16F frame
+    /// with `STORAGE_BINDING` in place of `COPY_DST` is written directly.
     pub fn encode_and_present(
         &mut self,
         device: &wgpu::Device,
@@ -4238,28 +4278,36 @@ impl ComputePresenter {
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("present encoder"),
         });
-        self.encode_compute_only(device, queue, &mut encoder, preset);
-        encoder.copy_buffer_to_texture(
-            wgpu::TexelCopyBufferInfo {
-                buffer: &self.out,
-                layout: wgpu::TexelCopyBufferLayout {
-                    offset: 0,
-                    bytes_per_row: Some(self.output_bytes_per_row),
-                    rows_per_image: Some(self.output_height),
-                },
-            },
-            wgpu::TexelCopyTextureInfo {
-                texture: frame,
-                mip_level: 0,
-                origin: wgpu::Origin3d::ZERO,
-                aspect: wgpu::TextureAspect::All,
-            },
-            wgpu::Extent3d {
-                width: self.output_width,
-                height: self.output_height,
-                depth_or_array_layers: 1,
-            },
+        let surface = (self.surface_resolve.is_some()
+            && !frame.usage().contains(wgpu::TextureUsages::COPY_DST)
+            && frame.usage().contains(wgpu::TextureUsages::STORAGE_BINDING))
+        .then(|| frame.create_view(&wgpu::TextureViewDescriptor::default()));
+        self.encode_frame(
+            device,
+            queue,
+            &mut encoder,
+            preset,
+            surface.as_ref(),
+            FrameDiagnostics::default(),
         );
+        if surface.is_none() {
+            encoder.copy_buffer_to_texture(
+                wgpu::TexelCopyBufferInfo {
+                    buffer: &self.out,
+                    layout: wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(self.output_bytes_per_row),
+                        rows_per_image: Some(self.output_height),
+                    },
+                },
+                frame.as_image_copy(),
+                wgpu::Extent3d {
+                    width: self.output_width,
+                    height: self.output_height,
+                    depth_or_array_layers: 1,
+                },
+            );
+        }
         self.submit_with_probe(queue, encoder);
         self.gpu_timer.submitted(queue);
     }
@@ -4469,6 +4517,7 @@ impl ComputePresenter {
             queue,
             &mut encoder,
             IN_GAME_PRESET,
+            None,
             FrameDiagnostics {
                 profiler: None,
                 lighting: Some(copy),

@@ -512,7 +512,7 @@ def compute_affected_scope(
             continue
 
         if path.startswith("tests/golden/"):
-            selections[root_pkg].integration_tests.add("render_present")
+            selections["cosmos-test-harness"].integration_tests.add("render_present")
             continue
 
         if parts and parts[0] == "tests":
@@ -705,9 +705,8 @@ def compute_affected_scope(
     run_lint = bool(clippy_cmds)
     run_test_client = bool(client_nextest_cmds or client_doctest_cmd or client_determinism_cmds)
 
-    # Lavapipe dominates the renderer suite. Count partitions distribute each
-    # binary round-robin across four runners, while keeping
-    # the server and scripting dependencies out of those builds.
+    # Keep the Vulkan suites on their own builds. The presentation cases
+    # use planet and the harness, without the game, server or scripting.
     render = selections["cosmos-render"]
     split_render = (
         render.all_targets
@@ -715,12 +714,20 @@ def compute_affected_scope(
         or "gpu_atmo_water" in render.integration_tests
         or len(render.integration_tests) > 1
     )
-    graphics = members & gpu_targets if split_render else set()
-    other = members - graphics
+    harness = selections["cosmos-test-harness"]
+    split_present = (
+        harness.all_targets
+        or harness.all_integration_tests
+        or "render_present" in harness.integration_tests
+    )
+    graphics = {"cosmos-render"} if split_render else set()
+    presentation = {"cosmos-test-harness"} if split_present else set()
+    other = members - graphics - presentation
     crates_shards = []
     for label, packages, count in (
         ("crates", other, 2 if len(other) >= 4 else 1),
         ("render", graphics, 4),
+        ("presentation", presentation, 4),
     ):
         commands = member_commands(packages)
         if not commands:
@@ -745,16 +752,6 @@ def compute_affected_scope(
     if members and not crates_shards:
         raise ValueError("member checks selected without a test target")
 
-    # Keep the eight render_present cases spread across runners even for
-    # a focused shader edit. Hash partitioning placed four on one runner.
-    render_client = (
-        root_sel.all_targets
-        or root_sel.all_integration_tests
-        or "render_present" in root_sel.integration_tests
-    )
-    client_shard_count = 4 if (run_test_client and render_client) else 1
-    client_shards = list(range(1, client_shard_count + 1))
-
     return {
         "full_workspace": full_workspace,
         "changed_files": normalized_files,
@@ -765,8 +762,6 @@ def compute_affected_scope(
         "run_test_crates": bool(crates_shards),
         "run_test_client": run_test_client,
         "crates_shards": crates_shards,
-        "client_shard_count": client_shard_count,
-        "client_shards": client_shards,
         "lint_needs_alsa_udev": run_lint
         and any_transitively_touches(affected_packages, native_audio_input_targets),
         "client_needs_alsa_udev": run_test_client
@@ -874,8 +869,6 @@ def _write_github_output(output_path: Path, plan: dict[str, object]) -> None:
     json_keys = (
         "affected_packages",
         "crates_shards",
-        "client_shard_count",
-        "client_shards",
         "clippy_cmds",
         "crates_determinism_cmds",
         "client_nextest_cmds",

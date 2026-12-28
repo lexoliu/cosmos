@@ -139,8 +139,6 @@ class AffectedScopeTests(unittest.TestCase):
         self.assertTrue(plan["run_lint"])
         self.assertFalse(plan["run_test_crates"])
         self.assertTrue(plan["run_test_client"])
-        self.assertEqual(plan["client_shard_count"], 1)
-        self.assertEqual(plan["client_shards"], [1])
         self.assertIsNone(plan["client_doctest_cmd"])
         self.assertEqual(plan["client_determinism_cmds"], [])
         self.assertEqual(
@@ -153,8 +151,6 @@ class AffectedScopeTests(unittest.TestCase):
         self.assertEqual(plan["affected_packages"], ["cosmos"])
         self.assertFalse(plan["run_test_crates"])
         self.assertTrue(plan["run_test_client"])
-        self.assertEqual(plan["client_shard_count"], 1)
-        self.assertEqual(plan["client_shards"], [1])
         self.assertIsNone(plan["client_doctest_cmd"])
         self.assertEqual(plan["client_determinism_cmds"], [])
         self.assertEqual(
@@ -201,14 +197,16 @@ class AffectedScopeTests(unittest.TestCase):
         )
         self.assertTrue(plan["client_needs_vulkan"])
         self._assert_no_cosmos_lib_leak(plan)
-        self.assertEqual(len(plan["crates_shards"]), 4)
-        for i, job in enumerate(plan["crates_shards"], 1):
-            self.assertTrue(job["needs_vulkan"])
-            self.assertFalse(job["needs_alsa_udev"])
-            self.assertEqual(job["commands"], [[
-                "cargo", "nextest", "run", "-p", "cosmos-render", "-p",
-                "cosmos-test-harness", "--no-tests", "warn", "--partition", f"count:{i}/4",
-            ]])
+        jobs = plan["crates_shards"]
+        self.assertEqual(len(jobs), 8)
+        for package, group in (("cosmos-render", jobs[:4]), ("cosmos-test-harness", jobs[4:])):
+            for i, job in enumerate(group, 1):
+                self.assertTrue(job["needs_vulkan"])
+                self.assertFalse(job["needs_alsa_udev"])
+                self.assertEqual(job["commands"], [[
+                    "cargo", "nextest", "run", "-p", package,
+                    "--no-tests", "warn", "--partition", f"count:{i}/4",
+                ]])
         self.assertEqual(
             plan["client_nextest_cmds"],
             [self._expected_root_fast_nextest_cmd()],
@@ -274,13 +272,33 @@ class AffectedScopeTests(unittest.TestCase):
         self.assertFalse(plan["run_test_client"])
         self.assertIsNone(job["doctest"])
 
-    def test_presenter_only_edit_still_distributes_gpu_work(self) -> None:
-        plan = affected_scope.compute_affected_scope(self.graph, ["tests/render_present.rs"])
-        self.assertEqual(plan["client_shards"], [1, 2, 3, 4])
-        self.assertEqual(plan["client_nextest_cmds"], [
-            ["cargo", "nextest", "run", "-p", "cosmos", "--test", "render_present",
-             "--no-tests", "warn"],
-        ])
+    def test_presenter_and_golden_edits_only_build_the_harness(self) -> None:
+        for path in ("test-harness/tests/render_present.rs", "tests/golden/first_voxel.png"):
+            with self.subTest(path=path):
+                plan = affected_scope.compute_affected_scope(self.graph, [path])
+                self.assertEqual(plan["affected_packages"], ["cosmos-test-harness"])
+                self.assertFalse(plan["run_test_client"])
+                self.assertEqual(len(plan["crates_shards"]), 4)
+                for i, job in enumerate(plan["crates_shards"], 1):
+                    self.assertTrue(job["needs_vulkan"])
+                    self.assertFalse(job["needs_alsa_udev"])
+                    self.assertEqual(job["commands"], [[
+                        "cargo", "nextest", "run", "-p", "cosmos-test-harness",
+                        "--test", "render_present", "--no-tests", "warn",
+                        "--partition", f"count:{i}/4",
+                    ]])
+
+    def test_presentation_assets_select_all_presentation_checks(self) -> None:
+        for path, (packages, _) in affected_scope.TOML_ASSET_CONSUMERS.items():
+            if "cosmos-test-harness" not in packages:
+                continue
+            with self.subTest(path=path):
+                plan = affected_scope.compute_affected_scope(self.graph, [path])
+                self.assertEqual(
+                    [job["label"] for job in plan["crates_shards"]
+                     if any("cosmos-test-harness" in cmd for cmd in job["commands"])],
+                    [f"presentation ({i}/4)" for i in range(1, 5)],
+                )
 
     def test_material_registry_runs_its_rendering_consumers(self) -> None:
         plan = affected_scope.compute_affected_scope(self.graph, ["assets/materials.toml"])
@@ -343,7 +361,7 @@ class AffectedScopeTests(unittest.TestCase):
                 self.assertEqual(len(plan["affected_packages"]), len(self.graph.packages))
                 self.assertTrue(plan["run_test_crates"])
                 jobs = plan["crates_shards"]
-                self.assertEqual(len(jobs), 6)
+                self.assertEqual(len(jobs), 10)
                 partitions = {}
                 for job in jobs:
                     command, = job["commands"]
@@ -356,8 +374,6 @@ class AffectedScopeTests(unittest.TestCase):
                     count = 4 if name in {"cosmos-render", "cosmos-test-harness"} else 2
                     self.assertEqual(parts, [f"count:{i}/{count}" for i in range(1, count + 1)])
             self.assertTrue(plan["run_test_client"])
-            self.assertEqual(plan["client_shard_count"], 4)
-            self.assertEqual(plan["client_shards"], [1, 2, 3, 4])
             self._assert_no_cosmos_lib_leak(plan)
             for cmd in plan["clippy_cmds"]:
                 self.assertEqual(cmd[-3:], ["--", "-D", "warnings"])
@@ -374,8 +390,6 @@ class AffectedScopeTests(unittest.TestCase):
         self.assertEqual(plan["affected_packages"], ["cosmos"])
         self.assertFalse(plan["run_test_crates"])
         self.assertTrue(plan["run_test_client"])
-        self.assertEqual(plan["client_shard_count"], 4)
-        self.assertEqual(plan["client_shards"], [1, 2, 3, 4])
         self.assertIsNone(plan["client_doctest_cmd"])
         self._assert_no_cosmos_lib_leak(plan)
         self.assertEqual(

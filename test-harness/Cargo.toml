@@ -21,5 +21,9 @@ cosmos-render = { path = "../render" }
 image = { version = "0.25", default-features = false, features = ["jpeg"] }
 tempfile = "3"
 
+[dev-dependencies]
+# Exercise the same renderer features as the desktop client.
+cosmos-render = { path = "../render", features = ["metalfx"] }
+
 [lints]
 workspace = true

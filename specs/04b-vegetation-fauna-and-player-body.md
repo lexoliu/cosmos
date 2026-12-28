@@ -209,7 +209,7 @@ TreeGrowthStage {
 ### Simulation coupling
 
 - **Fire**: leaf and wood materials define `ignition_point`. Fire spreads through canopy via combustion (spec 04). Burning trees collapse when structural connectivity is lost.
-- **Structural integrity**: trunk destruction → `UnionFind` connectivity check on remaining voxels → disconnected canopy becomes a falling `VoxelBody` (existing fracture system).
+- When a trunk or its support is removed, use the `VoxelBody` fracture solver to find face-connected natural stems. Grounded stems stay in place. Leaves follow the closest stem through adjacent foliage, with rooted stems winning ties. A disconnected crown falls as a single shape under the same fixed-step dynamics as granular terrain. Player-built wood stays separate.
 - **Wind**: leaf voxels near tree surfaces produce rustling particle effects scaled by wind speed from the weather system. Purely cosmetic.
 - **Temperature**: trees on frozen planets accumulate ice material on leaf surfaces when temperature drops below freezing and moisture is present.
 

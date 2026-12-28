@@ -291,7 +291,7 @@ async fn remote_client_connects_to_real_server_and_streams_frames() {
     .expect("client connect timed out")
     .expect("connect remote client");
 
-    let hello = recv_frame_until(&mut client, Duration::from_secs(30), |frame| {
+    let hello = recv_frame_until(&mut client, "hello", |frame| {
         frame.chat.iter().any(|packet| {
             matches!(
                 packet,
@@ -312,7 +312,7 @@ async fn remote_client_connects_to_real_server_and_streams_frames() {
         .send_packet(&ClientPacket::chat("network hello"))
         .await
         .expect("send chat");
-    let chat = recv_frame_until(&mut client, Duration::from_secs(30), |frame| {
+    let chat = recv_frame_until(&mut client, "chat", |frame| {
         frame.chat.iter().any(|packet| {
             matches!(
                 packet,
@@ -335,10 +335,8 @@ async fn remote_client_connects_to_real_server_and_streams_frames() {
         })
         .await
         .expect("subscribe region");
-    let chunks = recv_frame_until(&mut client, Duration::from_secs(30), |frame| {
-        !frame.chunk_data.is_empty()
-    })
-    .await;
+    let chunks =
+        recv_frame_until(&mut client, "chunks", |frame| !frame.chunk_data.is_empty()).await;
     assert_ne!(chunks.chunk_data, [] as [ServerPacket; 0]);
     assert!(
         chunks
@@ -376,19 +374,16 @@ fn spawn_server(
 
 async fn recv_frame_until(
     client: &mut RemoteClient,
-    timeout_duration: Duration,
+    stage: &str,
     predicate: impl Fn(&ServerFrame) -> bool,
 ) -> ServerFrame {
-    let deadline = Instant::now() + timeout_duration;
+    let deadline = Instant::now() + Duration::from_secs(30);
     loop {
         let remaining = deadline.saturating_duration_since(Instant::now());
-        assert!(
-            remaining > Duration::ZERO,
-            "timed out waiting for server frame"
-        );
+        assert!(remaining > Duration::ZERO, "timed out waiting for {stage}");
         let frame = timeout(remaining, client.recv_frame())
             .await
-            .expect("read frame timed out")
+            .unwrap_or_else(|_| panic!("timed out reading {stage}"))
             .expect("read frame")
             .expect("server closed connection before expected frame");
         if predicate(&frame) {

@@ -174,6 +174,18 @@ impl SpatialInterest {
         match packet {
             ServerPacket::ChunkData(chunk) => self.contains_chunk(chunk.coord),
             ServerPacket::VoxelChange(change) => self.is_voxel_relevant(change.pos),
+            // Pose deltas refer to shapes delivered on an earlier tick.
+            // This stateless filter cannot drop part of that ordered stream
+            // when an observer crosses the visibility boundary.
+            ServerPacket::Terrain(update) => {
+                !update.spawned.is_empty()
+                    || !update.moved.is_empty()
+                    || !update.settled.is_empty()
+                    || update
+                        .edits
+                        .iter()
+                        .any(|cell| self.is_voxel_relevant(cell.pos))
+            }
             ServerPacket::EntityUpdate { position, .. } => {
                 self.is_entity_visible(position.to_dvec3())
             }
@@ -432,6 +444,62 @@ mod tests {
         );
         assert_eq!(filtered.len(), 1);
         assert!(matches!(filtered[0], ServerPacket::ChatBroadcast { .. }));
+    }
+
+    #[test]
+    fn moving_terrain_keeps_its_shape_across_visibility_changes() {
+        use cosmos_core::terrain::{FallingBody, FallingPose, TerrainCell, TerrainUpdate};
+        use cosmos_core::voxel::Voxel;
+        let mut observer = SpatialInterest::new(DVec3::ZERO, 1, 32.);
+        let origin = WorldPos { x: 500, y: 2, z: 0 };
+        let cell = TerrainCell {
+            pos: WorldPos { x: 0, y: 0, z: 0 },
+            voxel: Voxel::solid(3),
+            latent_heat_j: 0.,
+            placed: false,
+        };
+        let pose = FallingPose {
+            id: 1,
+            position_m: [500., 2., 0.],
+            previous_position_m: [500., 2., 0.],
+            velocity_m_s: [0.; 3],
+        };
+        let shape = FallingBody {
+            origin,
+            cells: [cell].into(),
+            center_of_mass_m: [0.5; 3],
+            pose,
+        };
+        let update = |frame| ServerPacket::Terrain(frame);
+        let spawn = update(TerrainUpdate {
+            spawned: vec![shape],
+            ..TerrainUpdate::default()
+        });
+        let moving = update(TerrainUpdate {
+            moved: vec![pose],
+            ..TerrainUpdate::default()
+        });
+        let edits = vec![TerrainCell {
+            pos: origin,
+            ..cell
+        }];
+        let grid = update(TerrainUpdate {
+            edits: edits.clone(),
+            ..TerrainUpdate::default()
+        });
+        let landing = update(TerrainUpdate {
+            edits,
+            settled: vec![1],
+            ..TerrainUpdate::default()
+        });
+        assert!(observer.should_receive_server_packet(&spawn));
+        assert!(!observer.should_receive_server_packet(&grid));
+        observer.update_position(DVec3::from_array(pose.position_m));
+        assert!(observer.should_receive_server_packet(&moving));
+        assert!(observer.should_receive_server_packet(&grid));
+        observer.update_position(DVec3::ZERO);
+        assert!(observer.should_receive_server_packet(&moving));
+        assert!(observer.should_receive_server_packet(&landing));
     }
 
     #[test]

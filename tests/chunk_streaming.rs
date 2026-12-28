@@ -163,7 +163,7 @@ fn returning_to_an_edited_region_restores_nearby_ground_first() {
 
     let away = ChunkCoord { x: 10, ..start };
     assert!(pump(&mut harness, away, |world| area_around(world, away)));
-    assert_eq!(harness.streamer.persisted_chunk_count(), markers.len());
+    assert_eq!(harness.world.unloaded_chunks().len(), markers.len());
 
     assert!(harness.streamer.update(&mut harness.world, start));
     assert!(resident(&harness.world, start));
@@ -211,7 +211,7 @@ fn edited_chunk_flushes_before_eviction_and_reloads_intact() {
         "resident set must stay bounded even with edited chunks"
     );
     assert!(
-        harness.streamer.persisted_chunk_count() >= 1,
+        !harness.world.unloaded_chunks().is_empty(),
         "dirty chunk must flush to persistence before eviction"
     );
     assert!(

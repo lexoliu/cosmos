@@ -8,9 +8,8 @@
 //! Generation is far too slow to do on the frame thread — a chunk samples
 //! several noise fields across 32 768 voxels — so requests go to the rayon pool
 //! and finished chunks come back over a channel to be inserted between frames.
-//! Out-of-range storage-dirty chunks are flushed to compressed persistence
-//! before eviction and their backing buffers return to `ChunkPool`, so modified
-//! and simulated chunks never pin unbounded RAM.
+//! The world keeps modified terrain in packed form outside the resident set.
+//! An eviction checkpoint couples the grid to the same tick's moving shapes.
 //!
 //! When configured with a full solar system (`Vec<PlanetDef>`), chunks are
 //! automatically generated for whichever planet's surface/atmosphere envelope
@@ -21,21 +20,18 @@ use std::collections::VecDeque;
 use std::sync::Arc;
 
 use cosmos_core::biome::BiomeRegistry;
-use cosmos_core::coord::{CHUNK_SIZE_I64, ChunkCoord, LocalPos, WorldPos};
+use cosmos_core::coord::{CHUNK_SIZE_I64, ChunkCoord, WorldPos};
 use cosmos_core::poi::PoiRegistry;
 use cosmos_core::voxel::Voxel;
-use cosmos_net::ChunkDataPacket;
+use cosmos_engine::PersistenceBatch;
 use cosmos_physics::GRAVITATIONAL_CONSTANT;
 use cosmos_planet::generator::DEEP_SPACE_TEMP_K;
 use cosmos_planet::{
     GameWorld, PlanetDef, PlanetKind, SpawnArea, VegetationRegistry, generate_chunk,
 };
-use cosmos_storage::{DirtyChunk, StorageDatabase};
-use cosmos_voxel::{
-    ChunkData, ChunkPersistenceSink, ChunkPool, decode_block_entities, encode_block_entities,
-};
+use cosmos_voxel::{ChunkData, EvictionReport};
 use glam::{DVec3, Vec3};
-use rustc_hash::{FxHashMap, FxHashSet};
+use rustc_hash::FxHashSet;
 
 /// Chunks inserted per frame. Each insertion dirties a chunk, and the scene
 /// buffer is re-packed once per frame for however many landed, so this bounds
@@ -116,80 +112,6 @@ impl GeneratorContext {
     }
 }
 
-/// Compressed snapshot of an evicted storage-dirty chunk, retaining voxels,
-/// extension data, sparse latent heat remainders, and sparse block entities.
-#[derive(Debug, Clone)]
-struct PersistedChunkPayload {
-    packet: ChunkDataPacket,
-    latent_heat_j: Vec<(LocalPos, f32)>,
-    block_entities_bytes: Vec<u8>,
-}
-
-/// Persistence sink used by [`ChunkStreamer`] to flush storage-dirty chunks
-/// before eviction and restore them when the player re-enters their region.
-#[derive(Debug, Default)]
-struct StreamerPersistence {
-    chunks: FxHashMap<ChunkCoord, PersistedChunkPayload>,
-    storage: Option<Arc<StorageDatabase>>,
-}
-
-impl StreamerPersistence {
-    fn with_storage(storage: Arc<StorageDatabase>) -> Self {
-        Self {
-            chunks: FxHashMap::default(),
-            storage: Some(storage),
-        }
-    }
-
-    fn load_chunk(&self, coord: ChunkCoord, pool: &mut ChunkPool) -> Option<ChunkData> {
-        let payload = self.chunks.get(&coord)?;
-        let decoded = payload
-            .packet
-            .decode_chunk()
-            .expect("decode persisted streaming chunk");
-        let mut material = pool.acquire_material();
-        material.copy_from_slice(decoded.material.as_slice());
-        let latent_heat_j = (!payload.latent_heat_j.is_empty())
-            .then(|| payload.latent_heat_j.iter().copied().collect());
-        let block_entities = (!payload.block_entities_bytes.is_empty()).then(|| {
-            Box::new(
-                decode_block_entities(&payload.block_entities_bytes)
-                    .expect("decode persisted chunk block entities"),
-            )
-        });
-        Some(ChunkData::from_parts_full(
-            coord,
-            material,
-            decoded.ext,
-            latent_heat_j,
-            block_entities,
-        ))
-    }
-
-    fn len(&self) -> usize {
-        self.chunks.len()
-    }
-}
-
-impl ChunkPersistenceSink for StreamerPersistence {
-    type Error = anyhow::Error;
-
-    fn flush_chunk(&mut self, chunk: &ChunkData) -> Result<(), Self::Error> {
-        let packet = ChunkDataPacket::encode_chunk(chunk)?;
-        if let Some(storage) = &self.storage {
-            let record = cosmos_storage::encode_chunk_bundle(chunk, None)?;
-            storage.write_chunk_batch(&[DirtyChunk { record }])?;
-        }
-        let payload = PersistedChunkPayload {
-            packet,
-            latent_heat_j: chunk.latent_heat_entries(),
-            block_entities_bytes: chunk.block_entities().map_or_default(encode_block_entities),
-        };
-        self.chunks.insert(chunk.coord(), payload);
-        Ok(())
-    }
-}
-
 /// Streams chunks in and out around a moving centre across one or many planets.
 #[derive(Debug)]
 pub struct ChunkStreamer {
@@ -205,8 +127,6 @@ pub struct ChunkStreamer {
     /// Chunk the desired set was last computed around. Requests are only
     /// recomputed when the player crosses into a different chunk.
     centre: Option<ChunkCoord>,
-    /// Compressed backing store for flushed storage-dirty chunks evicted from RAM.
-    persistence: StreamerPersistence,
 }
 
 impl ChunkStreamer {
@@ -220,35 +140,7 @@ impl ChunkStreamer {
         pois: PoiRegistry,
         area: SpawnArea,
     ) -> Self {
-        Self::build(
-            vec![planet],
-            biomes,
-            vegetation,
-            pois,
-            area,
-            StreamerPersistence::default(),
-        )
-    }
-
-    /// A streamer backed by a `redb` [`StorageDatabase`] for a single `planet`, so evicted
-    /// storage-dirty chunks flush directly to durable storage.
-    #[must_use]
-    pub fn with_storage(
-        planet: PlanetDef,
-        biomes: BiomeRegistry,
-        vegetation: VegetationRegistry,
-        pois: PoiRegistry,
-        area: SpawnArea,
-        storage: Arc<StorageDatabase>,
-    ) -> Self {
-        Self::build(
-            vec![planet],
-            biomes,
-            vegetation,
-            pois,
-            area,
-            StreamerPersistence::with_storage(storage),
-        )
+        Self::new_solar_system(vec![planet], biomes, vegetation, pois, area)
     }
 
     /// A multi-planet solar-system streamer covering all `planets` loaded from `assets/planets.toml`.
@@ -263,48 +155,6 @@ impl ChunkStreamer {
         vegetation: VegetationRegistry,
         pois: PoiRegistry,
         area: SpawnArea,
-    ) -> Self {
-        Self::build(
-            planets,
-            biomes,
-            vegetation,
-            pois,
-            area,
-            StreamerPersistence::default(),
-        )
-    }
-
-    /// A multi-planet solar-system streamer backed by a durable `redb` [`StorageDatabase`].
-    ///
-    /// # Panics
-    ///
-    /// Panics if `planets` is empty.
-    #[must_use]
-    pub fn solar_system_with_storage(
-        planets: Vec<PlanetDef>,
-        biomes: BiomeRegistry,
-        vegetation: VegetationRegistry,
-        pois: PoiRegistry,
-        area: SpawnArea,
-        storage: Arc<StorageDatabase>,
-    ) -> Self {
-        Self::build(
-            planets,
-            biomes,
-            vegetation,
-            pois,
-            area,
-            StreamerPersistence::with_storage(storage),
-        )
-    }
-
-    fn build(
-        planets: Vec<PlanetDef>,
-        biomes: BiomeRegistry,
-        vegetation: VegetationRegistry,
-        pois: PoiRegistry,
-        area: SpawnArea,
-        persistence: StreamerPersistence,
     ) -> Self {
         assert!(
             !planets.is_empty(),
@@ -326,7 +176,6 @@ impl ChunkStreamer {
             pending: VecDeque::new(),
             area,
             centre: None,
-            persistence,
         }
     }
 
@@ -394,12 +243,6 @@ impl ChunkStreamer {
         compute_distant_planet_impostors(&self.context.planets, viewer_pos)
     }
 
-    /// Number of evicted storage-dirty chunks currently persisted in the backing store.
-    #[must_use]
-    pub fn persisted_chunk_count(&self) -> usize {
-        self.persistence.len()
-    }
-
     /// Change how far the world is kept loaded. Takes effect on the next
     /// update.
     pub fn set_area(&mut self, area: SpawnArea) {
@@ -417,6 +260,47 @@ impl ChunkStreamer {
     /// Returns whether the resident set changed, so the caller can skip a
     /// scene re-pack when nothing did.
     pub fn update(&mut self, world: &mut GameWorld, centre: ChunkCoord) -> bool {
+        self.stream(world, centre).0
+    }
+
+    /// Stream a world backed by the engine persistence worker. Submit the
+    /// returned batch to the writer in tick order. Eviction alone cannot
+    /// commit a cut without the body that owns the displaced cells.
+    #[must_use]
+    pub fn update_with_checkpoint(
+        &mut self,
+        session: &mut crate::ingame::InGameSession,
+        centre: ChunkCoord,
+    ) -> (bool, Option<PersistenceBatch>) {
+        let (changed, evicted) = self.stream(session.world_mut(), centre);
+        let checkpoint = (evicted.flushed_chunks > 0).then(|| {
+            let world = session.world();
+            let grid = world.voxels();
+            let dirty_chunks = grid
+                .iter_chunks()
+                .filter(|(coord, _)| grid.is_storage_dirty(**coord))
+                .map(|(&coord, chunk)| (coord, Arc::new(chunk.clone())))
+                .collect();
+            let unloaded = world
+                .unloaded_chunks()
+                .iter()
+                .map(|(&coord, packed)| (coord, Arc::clone(packed)))
+                .collect();
+            PersistenceBatch {
+                tick: session.world_tick(),
+                dirty_chunks,
+                unloaded,
+                falling: session.simulation().terrain.motion().clone(),
+                placed: session.snapshot_placed_voxels(),
+                wal_events: Vec::new(),
+                scripts: Vec::new(),
+                creatures: Vec::new(),
+            }
+        });
+        (changed, checkpoint)
+    }
+
+    fn stream(&mut self, world: &mut GameWorld, centre: ChunkCoord) -> (bool, EvictionReport) {
         let moved = self.centre != Some(centre);
         if moved {
             self.centre = Some(centre);
@@ -428,10 +312,13 @@ impl ChunkStreamer {
             self.pending = self.wanted_queue(world, centre);
             self.evict(world, centre)
         } else {
-            false
+            EvictionReport::default()
         };
         let restored = self.dispatch_pending(world, MAX_INSERTS_PER_FRAME - inserted);
-        inserted > 0 || evicted || restored
+        (
+            inserted > 0 || evicted.evicted_chunks != 0 || restored,
+            evicted,
+        )
     }
 
     fn collect_ready(&mut self, world: &mut GameWorld, centre: ChunkCoord) -> usize {
@@ -457,7 +344,14 @@ impl ChunkStreamer {
                 world.voxels_mut().recycle_chunk(chunk);
                 continue;
             }
-            world.insert_generated_chunk(chunk);
+            if world.unloaded_chunks().contains_key(&coord) {
+                world.voxels_mut().recycle_chunk(chunk);
+                if world.ensure_chunk(coord).is_none() {
+                    continue;
+                }
+            } else {
+                world.insert_generated_chunk(chunk);
+            }
             inserted += 1;
         }
         inserted
@@ -487,17 +381,13 @@ impl ChunkStreamer {
             if world.voxels().get_chunk(coord).is_some() || self.in_flight.contains(&coord) {
                 continue;
             }
-            if remaining == 0 && self.persistence.chunks.contains_key(&coord) {
-                self.pending.push_front(coord);
-                break;
-            }
-            if let Some(restored) = self
-                .persistence
-                .load_chunk(coord, world.voxels_mut().pool_mut())
-            {
-                world.insert_generated_chunk(restored);
+            if world.unloaded_chunks().contains_key(&coord) {
+                if remaining == 0 {
+                    self.pending.push_front(coord);
+                    break;
+                }
+                restored_any |= world.ensure_chunk(coord).is_some();
                 remaining -= 1;
-                restored_any = true;
                 continue;
             }
             self.in_flight.insert(coord);
@@ -515,27 +405,20 @@ impl ChunkStreamer {
         restored_any
     }
 
-    fn evict(&mut self, world: &mut GameWorld, centre: ChunkCoord) -> bool {
+    fn evict(&self, world: &mut GameWorld, centre: ChunkCoord) -> EvictionReport {
         let horizontal = self.area.horizontal_radius();
         let vertical = self.area.vertical_radius();
         let surface_anchor = self.surface_anchor_chunk(centre);
-        let report = world
-            .voxels_mut()
-            .evict_chunks_where(
-                |coord| {
-                    !within_streaming_window(
-                        coord,
-                        centre,
-                        surface_anchor,
-                        horizontal,
-                        vertical,
-                        EVICTION_MARGIN_CHUNKS,
-                    )
-                },
-                &mut self.persistence,
+        world.evict_chunks_where(|coord| {
+            !within_streaming_window(
+                coord,
+                centre,
+                surface_anchor,
+                horizontal,
+                vertical,
+                EVICTION_MARGIN_CHUNKS,
             )
-            .expect("flush dirty chunks before eviction");
-        report.evicted_chunks > 0
+        })
     }
 
     /// Computes the surface anchor chunk radially beneath `centre` on the dominant planet

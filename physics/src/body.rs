@@ -177,6 +177,16 @@ pub struct VoxelBody {
 }
 
 impl VoxelBody {
+    /// Assemble the local material grid shared by mass calculation and rendering.
+    #[must_use]
+    pub fn from_terrain_cells(id: u64, cells: &[cosmos_core::terrain::TerrainCell]) -> Self {
+        let mut hull = Self::new(id);
+        for cell in cells {
+            hull.set_voxel_material(cell.pos, cell.voxel.material);
+        }
+        hull
+    }
+
     /// Creates an empty [`VoxelBody`] at the origin with identity orientation.
     #[must_use]
     pub fn new(id: u64) -> Self {

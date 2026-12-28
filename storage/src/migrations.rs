@@ -16,7 +16,12 @@ use crate::record::{
 };
 
 /// Current `world.redb` schema version written into `META_TABLE["schema_version"]`.
-pub const CURRENT_SCHEMA_VERSION: u32 = 3;
+pub const CURRENT_SCHEMA_VERSION: u32 = 4;
+
+/// Highest id assigned to a moving terrain fragment, including settled fragments.
+pub const META_LAST_FALLING_ID: &str = "last_falling_id";
+/// Complete airborne shapes and their fixed-step SI transforms keyed by body id.
+pub const FALLING_TABLE: TableDefinition<u64, &[u8]> = TableDefinition::new("falling");
 
 /// `META_TABLE` key for the `u32` schema version (stored as 8-byte LE `u64`).
 pub const META_SCHEMA_VERSION: &str = "schema_version";
@@ -239,6 +244,7 @@ pub fn initialize_fresh_schema(db: &Database) -> Result<(), StorageError> {
             u64::from(CURRENT_SCHEMA_VERSION).to_le_bytes().as_slice(),
         )?;
         meta.insert(META_WORLD_TICK, 0u64.to_le_bytes().as_slice())?;
+        meta.insert(META_LAST_FALLING_ID, 0u64.to_le_bytes().as_slice())?;
         meta.insert(META_NEXT_CHAT_SEQ, 0u64.to_le_bytes().as_slice())?;
         meta.insert(META_NEXT_EVENT_SEQ, 0u64.to_le_bytes().as_slice())?;
         meta.insert(META_CHECKPOINT_EVENT_SEQ, 0u64.to_le_bytes().as_slice())?;
@@ -252,6 +258,7 @@ pub fn initialize_fresh_schema(db: &Database) -> Result<(), StorageError> {
 pub(crate) fn ensure_all_tables(write: &WriteTransaction) -> Result<(), StorageError> {
     let _ = write.open_table(META_TABLE)?;
     let _ = write.open_table(CHUNK_TABLE)?;
+    let _ = write.open_table(FALLING_TABLE)?;
     let _ = write.open_table(SCRIPT_TABLE)?;
     let _ = write.open_table(MACHINE_TABLE)?;
     let _ = write.open_table(PLACED_VOXEL_TABLE)?;
@@ -306,6 +313,7 @@ pub fn migrate_in_place(
         match current {
             1 => migrate_v1_to_v2(db)?,
             2 => migrate_v2_to_v3(db)?,
+            3 => migrate_v3_to_v4(db)?,
             other => {
                 return Err(SchemaError::UnsupportedVersion {
                     found: other,
@@ -543,6 +551,22 @@ pub fn migrate_v2_to_v3(db: &Database) -> Result<(), StorageError> {
     Ok(())
 }
 
+/// Add motion to the existing checkpoint without rewriting any chunks.
+/// V3 worlds have no airborne shapes.
+///
+/// # Errors
+/// Returns an error if the schema transaction fails.
+pub fn migrate_v3_to_v4(db: &Database) -> Result<(), StorageError> {
+    let write = db.begin_write()?;
+    ensure_all_tables(&write)?;
+    ensure_meta_defaults(&write)?;
+    write
+        .open_table(META_TABLE)?
+        .insert(META_SCHEMA_VERSION, 4u64.to_le_bytes().as_slice())?;
+    write.commit()?;
+    Ok(())
+}
+
 fn migrate_legacy_pos_table(
     write: &WriteTransaction,
     legacy_def: TableDefinition<'_, [u8; LEGACY_WORLD_POS_KEY_LEN], &[u8]>,
@@ -575,6 +599,7 @@ fn ensure_meta_defaults(write: &WriteTransaction) -> Result<(), StorageError> {
     let mut meta = write.open_table(META_TABLE)?;
     for key in [
         META_WORLD_TICK,
+        META_LAST_FALLING_ID,
         META_NEXT_CHAT_SEQ,
         META_NEXT_EVENT_SEQ,
         META_CHECKPOINT_EVENT_SEQ,

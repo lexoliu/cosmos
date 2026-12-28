@@ -247,6 +247,8 @@ pub enum ServerPacket {
         /// Error message or localization key.
         message: String,
     },
+    /// Ordered transfer between static terrain and moving voxel fragments.
+    Terrain(cosmos_core::terrain::TerrainUpdate),
 }
 
 impl ServerPacket {
@@ -523,9 +525,10 @@ impl ServerPacket {
             | Self::ScriptData { .. } => StreamRoute::for_channel(StreamChannel::Scripts),
             Self::AchievementUnlock { .. } => StreamRoute::for_channel(StreamChannel::Achievements),
             Self::ChunkData(_) => StreamRoute::for_channel(StreamChannel::ChunkData),
-            Self::VoxelChange(_) | Self::CreatureSpawn(_) | Self::CreatureDeath(_) => {
-                StreamRoute::for_channel(StreamChannel::VoxelOps)
-            }
+            Self::VoxelChange(_)
+            | Self::Terrain(_)
+            | Self::CreatureSpawn(_)
+            | Self::CreatureDeath(_) => StreamRoute::for_channel(StreamChannel::VoxelOps),
             Self::EntityUpdate { .. } | Self::CreatureUpdate(_) => {
                 StreamRoute::for_channel(StreamChannel::EntityState)
             }

@@ -385,7 +385,7 @@ fn trace_path(pixel: vec2<u32>, sample_idx: u32) -> vec3<f32> {
         // Shared inward S64 subsurface scattering on primary translucent hits
         // (matching `sss.wgsl` per Spec 05).
         if (bounce == 0u && material_subsurface_of(material) > 1e-4) {
-            radiance += throughput * evaluate_sss(hit_pos, geometric, v, material);
+            radiance += throughput * evaluate_sss(hit_pos, geometric, v, material, hit.body_index);
         }
 
         // Next Event Estimation (NEE) toward the solar disc with Veach MIS.

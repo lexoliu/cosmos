@@ -198,7 +198,7 @@ fn reflected_daylight(origin: vec3<f32>, dir: vec3<f32>, up: vec3<f32>) -> vec3<
     let pos = origin + dir * hit.distance;
     let n = normalize(hit.normal);
     let eps = max(2e-3, length(pos - camera_origin()) * 2e-5);
-    let vis = trace_shadow_transmittance_coarse(pos + n * eps, sun, GI_SHADOW_MAX_DISTANCE);
+    let vis = bounce_visibility(hit.body_index, pos + n * eps, sun, GI_SHADOW_MAX_DISTANCE);
     if (!any(vis > vec3<f32>(0.0))) {
         return vec3<f32>(0.0);
     }
@@ -229,7 +229,7 @@ fn eval_bounce_radiance(
         let sun_d = light_table.sun_dir_radius.xyz;
         let raw_ndl = dot(n_s, sun_d);
         if (raw_ndl > 0.0) {
-            let sun_vis = trace_shadow_transmittance_coarse(
+            let sun_vis = bounce_visibility(hit.body_index,
                 x_s + n_s * eps,
                 sun_d,
                 GI_SHADOW_MAX_DISTANCE,
@@ -241,7 +241,7 @@ fn eval_bounce_radiance(
         } else {
             let sub = material_subsurface_of(material);
             if (sub > 0.1) {
-                let back_vis = trace_shadow_transmittance_coarse(
+                let back_vis = bounce_visibility(hit.body_index,
                     x_s - n_s * 0.15,
                     sun_d,
                     GI_SHADOW_MAX_DISTANCE,
@@ -691,8 +691,7 @@ fn run_gi_spatial_and_resolve(
         let eps = max(2e-3, p.depth * 2e-5);
         let limit = select(distance(final_r.sample_pos_kind.xyz, p.x_v) - 2.0 * eps,
                            GI_MAX_DISTANCE, final_r.sample_pos_kind.w == GI_KIND_SKY);
-        let flags = DYNAMIC_BODY_FLAG_ACTIVE | DYNAMIC_BODY_FLAG_CAST_SHADOWS;
-        if (trace_dynamic_bodies(p.x_v + p.n_v * eps, wi, limit, flags, true).hit) {
+        if (trace_dynamic_bodies(p.x_v + p.n_v * eps, wi, limit, BODY_RECHECK).hit) {
             final_r.radiance_w.w = 0.0;
         }
     }

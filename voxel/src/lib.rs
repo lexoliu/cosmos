@@ -1,9 +1,12 @@
 //! Chunk storage, recycling memory pool, sparse block entities, 512-bit L1
 //! dirty masks, and authoritative [`VoxelWorld`] indexing.
 
+#[cfg(feature = "archive")]
+pub mod archive;
 pub mod block_entity;
 pub mod chunk;
 pub mod dirty;
+pub mod packed;
 pub mod pool;
 pub mod world;
 

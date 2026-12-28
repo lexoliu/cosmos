@@ -138,7 +138,9 @@ pub const fn decode_pressure_pascal(raw: u16) -> f32 {
 ///     pressure: 0,
 /// };
 /// ```
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, bitcode::Encode, bitcode::Decode,
+)]
 pub struct Voxel {
     /// Structural solid material (`0` = no solid block).
     pub material: MaterialId,

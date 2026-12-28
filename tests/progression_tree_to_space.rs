@@ -318,14 +318,14 @@ fn full_progression_tree_to_space_and_second_planet() {
         3,
         "all 3 sand blocks above removed support must detach into smooth falling bodies"
     );
-    let stats_mid = session.step_falling_blocks(1.0 / 60.0);
-    assert_eq!(
-        stats_mid.active_count, 3,
-        "sand should fall smoothly over frames"
-    );
-    for _ in 0..120 {
-        let s = session.step_falling_blocks(1.0 / 60.0);
-        if s.active_count == 0 {
+    session.tick_world();
+    assert_eq!(session.falling_blocks().len(), 3);
+    for body in session.falling_blocks() {
+        assert!(body.pose.position_m[1] < body.pose.previous_position_m[1]);
+    }
+    for _ in 0..40 {
+        session.tick_world();
+        if session.falling_blocks().is_empty() {
             break;
         }
     }

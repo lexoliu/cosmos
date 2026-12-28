@@ -240,18 +240,6 @@ impl ShipRenderBridge {
         self.cached.len()
     }
 
-    /// Synchronizes `ships` into `presenter` and flushes updated dynamic-body buffers to the GPU.
-    pub fn sync_ships(
-        &mut self,
-        presenter: &mut ComputePresenter,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        ships: &[&VoxelBody],
-    ) {
-        self.sync_ships_to_sink(presenter, ships);
-        let _ = presenter.flush_dynamic_bodies(device, queue);
-    }
-
     /// Synchronizes `ships` into any [`DynamicBodySink`] without flushing GPU buffers.
     pub fn sync_ships_to_sink<S: DynamicBodySink>(
         &mut self,
@@ -320,20 +308,6 @@ impl ShipRenderBridge {
 
         self.last_stats = stats;
         stats
-    }
-
-    /// Removes all tracked ship dynamic bodies from `presenter` and clears the cache.
-    pub fn clear(
-        &mut self,
-        presenter: &mut ComputePresenter,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-    ) {
-        if self.cached.is_empty() {
-            return;
-        }
-        self.clear_from_sink(presenter);
-        let _ = presenter.flush_dynamic_bodies(device, queue);
     }
 
     /// Removes all tracked ship dynamic bodies from a [`DynamicBodySink`] and clears the cache.

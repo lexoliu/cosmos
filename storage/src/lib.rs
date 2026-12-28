@@ -15,7 +15,8 @@ pub mod worker;
 
 pub use codec::{
     DecodedChunkBundle, MAX_DECOMPRESSED_CHUNK_BYTES, ZSTD_COMPRESSION_LEVEL, decode_chunk_bundle,
-    encode_chunk_bundle, rle_decode_u8, rle_decode_u16, rle_encode_u8, rle_encode_u16,
+    encode_chunk_bundle, encode_packed_chunk, rle_decode_u8, rle_decode_u16, rle_encode_u8,
+    rle_encode_u16,
 };
 pub use cosmos_voxel::block_entity::{
     BlockEntity, ChunkBlockEntities, ChunkBlockEntitiesRecord, CompositeBlockEntity,
@@ -27,7 +28,7 @@ pub use error::{CodecError, SchemaError, StorageError};
 pub use facade::{DirtyChunk, PersistenceBatch, StorageCommand, StorageFacade, StorageQueueClosed};
 pub use migrations::{
     CURRENT_SCHEMA_VERSION, legacy_player_pubkey, migrate_in_place, migrate_v1_to_v2,
-    migrate_v2_to_v3,
+    migrate_v2_to_v3, migrate_v3_to_v4,
 };
 pub use record::{
     CHUNK_KEY_LEN, ChatRecord, ChunkAgriRecord, ChunkRecord, CreatureNeedsRecord, CreatureRecord,

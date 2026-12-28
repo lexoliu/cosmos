@@ -37,6 +37,8 @@ pub mod signal;
 pub mod sim;
 /// Static string and slice leaking helpers for compiled asset data.
 pub mod static_data;
+/// Detached voxel geometry, motion and terrain edits.
+pub mod terrain;
 /// Borrowed static text and slice aliases (`GameStr`, `GameSlice`).
 pub mod text;
 /// Vegetation species, L-system, canopy, and tree growth definitions.

@@ -482,6 +482,57 @@ fn connect_remote_quic_peer(
     pair
 }
 
+fn place_host_terrain(engine: &cosmos_engine::EngineHandle) -> (PlayerId, WorldPos, WorldPos) {
+    let local_player = PlayerId(1);
+    engine
+        .send(EngineCommand::RegisterPlayer {
+            player_id: local_player,
+            name: "host-local".to_owned(),
+            position: WorldPos {
+                x: 0,
+                y: 5000,
+                z: 0,
+            },
+        })
+        .expect("register local player");
+    let pre_host_pos = WorldPos {
+        x: 2,
+        y: 5000,
+        z: 1,
+    };
+    let unsupported = WorldPos {
+        x: 1,
+        ..pre_host_pos
+    };
+    for (pos, material) in [
+        (
+            WorldPos {
+                y: pre_host_pos.y - 1,
+                ..pre_host_pos
+            },
+            STONE_ID,
+        ),
+        (unsupported, DIRT_ID),
+        (pre_host_pos, DIRT_ID),
+    ] {
+        engine
+            .send(EngineCommand::PlaceVoxel {
+                player_id: local_player,
+                pos,
+                material,
+            })
+            .expect("place terrain in singleplayer");
+    }
+    let body = make_test_body(9, DVec3::new(0.0, 500.0, 0.0));
+    engine
+        .send(EngineCommand::SpawnBody {
+            body: Box::new(body),
+        })
+        .expect("spawn body");
+
+    (local_player, pre_host_pos, unsupported)
+}
+
 #[test]
 fn live_singleplayer_host_singleplayer_transition_preserves_world_and_accepts_remote_quic() {
     let rt = tokio::runtime::Builder::new_multi_thread()
@@ -500,33 +551,16 @@ fn live_singleplayer_host_singleplayer_transition_preserves_world_and_accepts_re
     assert!(mode.host_bind_addr().is_none());
 
     let engine = mode.engine().expect("authoritative engine");
-    let local_player = PlayerId(1);
-    engine
-        .send(EngineCommand::RegisterPlayer {
-            player_id: local_player,
-            name: "host-local".to_owned(),
-            position: WorldPos { x: 0, y: 10, z: 0 },
-        })
-        .expect("register local player");
-    let pre_host_pos = WorldPos { x: 2, y: 10, z: 1 };
-    engine
-        .send(EngineCommand::PlaceVoxel {
-            player_id: local_player,
-            pos: pre_host_pos,
-            material: 3,
-        })
-        .expect("place voxel in singleplayer");
-    let body = make_test_body(9, DVec3::new(0.0, 500.0, 0.0));
-    engine
-        .send(EngineCommand::SpawnBody {
-            body: Box::new(body),
-        })
-        .expect("spawn body");
-
+    let (local_player, pre_host_pos, unsupported) = place_host_terrain(engine);
+    let mut airborne = None;
     for _ in 0..5 {
         let _ = engine.step_once().expect("step singleplayer");
-        let _ = consumers.render_rx.recv().expect("drain render snap");
+        let snap = consumers.render_rx.recv().expect("drain render snap");
+        assert_eq!(snap.falling.len(), 1);
+        assert_eq!(snap.falling[0].origin, unsupported);
+        airborne = Some(snap.falling[0].pose);
     }
+    let airborne = airborne.unwrap();
     let pre_host_digest = engine.query_checksum().expect("pre-host digest");
     assert_eq!(pre_host_digest.tick, 5);
     assert_eq!(engine.query_voxel(pre_host_pos).expect("voxel").material, 3);
@@ -559,16 +593,28 @@ fn live_singleplayer_host_singleplayer_transition_preserves_world_and_accepts_re
     let (_remote_client, remote_conn) =
         connect_remote_quic_peer(&rt, bound_addr.port(), mode.host_listener().expect("host"));
 
-    let during_host_pos = WorldPos { x: 3, y: 10, z: 1 };
+    let during_host_pos = WorldPos {
+        x: 3,
+        y: 5000,
+        z: 1,
+    };
     engine
         .send(EngineCommand::PlaceVoxel {
             player_id: local_player,
             pos: during_host_pos,
-            material: 5,
+            material: WATER_ID,
         })
         .expect("place voxel while hosting");
     assert_eq!(engine.step_once().expect("step tick 6").tick, 6);
-    assert_eq!(consumers.render_rx.recv().expect("render snap").tick, 6);
+    let snap = consumers.render_rx.recv().expect("render snap");
+    assert_eq!(snap.tick, 6);
+    assert_eq!(snap.falling.len(), 1);
+    assert_eq!(snap.falling[0].pose.id, airborne.id);
+    assert_eq!(
+        snap.falling[0].pose.previous_position_m,
+        airborne.position_m
+    );
+    assert!(snap.falling[0].pose.position_m[1] < airborne.position_m[1]);
 
     remote_conn.close(0_u32.into(), b"done");
     let mode = mode
@@ -583,16 +629,101 @@ fn live_singleplayer_host_singleplayer_transition_preserves_world_and_accepts_re
         engine.query_voxel(pre_host_pos).expect("pre-host").material,
         3
     );
+    let water = engine.query_voxel(during_host_pos).expect("during-host");
     assert_eq!(
-        engine
-            .query_voxel(during_host_pos)
-            .expect("during-host")
-            .material,
-        5
+        (water.material, water.fluid_type, water.fluid_level),
+        (0, WATER_ID, u8::MAX)
     );
     assert_eq!(engine.step_once().expect("step tick 7").tick, 7);
+    let after = consumers.render_rx.recv().expect("resumed singleplayer");
+    assert_eq!(
+        after.falling[0].pose.previous_position_m,
+        snap.falling[0].pose.position_m
+    );
 
     mode.shutdown().expect("clean engine shutdown");
+}
+
+#[test]
+fn a_full_writer_queue_still_checkpoints_the_last_terrain_and_motion_together() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("terrain.redb");
+    let mut config = EngineConfig::headless_manual(27);
+    config.simulation.stages = SimulationStages::PHYSICS;
+    config.channels.persistence_batches = 1;
+    config.persistence.database_path = Some(path.clone());
+    let (handle, consumers) = EngineRuntime::spawn(config.clone()).unwrap();
+    let player_id = PlayerId(1);
+    let at = |y: i64| WorldPos {
+        x: 1,
+        y: 5000 + y,
+        z: 0,
+    };
+    handle
+        .send(EngineCommand::RegisterPlayer {
+            player_id,
+            name: "builder".to_owned(),
+            position: at(1),
+        })
+        .unwrap();
+    for (pos, material) in [(at(0), STONE_ID), (at(2), STONE_ID), (at(3), DIRT_ID)] {
+        handle
+            .send(EngineCommand::PlaceVoxel {
+                player_id,
+                pos,
+                material,
+            })
+            .unwrap();
+    }
+    handle.send(EngineCommand::FlushPersistence).unwrap();
+    assert!(handle.step_once().unwrap().persistence_flushed);
+    assert!(consumers.render_rx.recv().unwrap().falling.is_empty());
+    handle
+        .send(EngineCommand::RemoveVoxel {
+            player_id,
+            pos: at(2),
+        })
+        .unwrap();
+    handle.send(EngineCommand::FlushPersistence).unwrap();
+    assert!(!handle.step_once().unwrap().persistence_flushed);
+    assert_eq!(consumers.render_rx.recv().unwrap().falling.len(), 1);
+    handle.shutdown().unwrap();
+    let final_frame = consumers.render_rx.recv().unwrap();
+    let airborne = &final_frame.falling[0];
+    assert_eq!(airborne.cells[0].voxel.material, DIRT_ID);
+    assert!(airborne.cells[0].placed);
+    let db = StorageDatabase::open(&path).unwrap();
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let stats = rt
+        .block_on(run_persistence_worker(consumers.persistence_rx, db))
+        .unwrap();
+    assert_eq!(stats.batches_committed, 2);
+
+    let (restored, rx) = EngineRuntime::spawn(config).unwrap();
+    assert_eq!(restored.current_tick(), final_frame.tick);
+    assert_eq!(restored.query_voxel(at(0)).unwrap().material, STONE_ID);
+    for pos in [at(2), at(3)] {
+        assert!(restored.query_voxel(pos).unwrap().is_vacuum());
+    }
+    restored.step_once().unwrap();
+    let next = rx.render_rx.recv().unwrap();
+    assert_eq!(
+        next.falling[0].pose.previous_position_m,
+        airborne.pose.position_m
+    );
+    assert_eq!(next.falling[0].cells, airborne.cells);
+    for _ in 0..20 {
+        restored.step_once().unwrap();
+        if rx.render_rx.recv().unwrap().falling.is_empty() {
+            break;
+        }
+    }
+    assert_eq!(restored.query_voxel(at(1)).unwrap().material, DIRT_ID);
+    assert_eq!(restored.dropped_persistence_batches(), 0);
+    restored.shutdown().unwrap();
 }
 
 #[test]
@@ -664,7 +795,7 @@ fn reach_validation_rejects_out_of_range_mutations_and_persistence_round_trips()
         .block_on(run_persistence_worker(consumers.persistence_rx, db))
         .expect("run persistence worker");
     assert!(stats.chunks_persisted >= 1);
-    assert!(stats.wal_events_persisted >= 2);
+    assert!(stats.wal_events_checkpointed >= 2);
 
     let reopened = StorageDatabase::open(&db_path).expect("reopen redb");
     let (chunk_coord, local_pos) = near.to_chunk_and_local();
@@ -733,6 +864,120 @@ fn fixed_rate_game_thread_ticks_autonomously_and_shuts_down_cleanly() {
 }
 
 #[test]
+fn airborne_grain_pauses_on_eviction_and_resumes_without_regenerating_terrain() {
+    use cosmos_engine::EngineWorld;
+    for checkpoint in [false, true] {
+        let mut config = EngineConfig::headless_manual(27);
+        config.simulation.stages = SimulationStages::PHYSICS;
+        let mut engine = EngineWorld::new(config).unwrap();
+        let at = |y: i64| WorldPos {
+            x: 1,
+            y: 5000 + y,
+            z: 1,
+        };
+        let coord = at(0).to_chunk_and_local().0;
+        let set = |h, material| EngineCommand::SetVoxel {
+            actor: None,
+            pos: at(h),
+            voxel: Voxel::solid(material),
+        };
+        let start = engine.step_tick(vec![set(0, STONE_ID), set(5, DIRT_ID)]);
+        let first = &start.render_snapshot.falling[0];
+        assert!(first.pose.velocity_m_s[1] < 0.0);
+        let mut commands = vec![EngineCommand::EvictChunk { coord }];
+        if checkpoint {
+            commands.push(EngineCommand::FlushPersistence);
+        }
+        let evicted = engine.step_tick(commands);
+        assert_eq!(evicted.summary.chunks_evicted, 1);
+        assert_eq!(evicted.summary.persistence_flushed, checkpoint);
+        assert!(engine.voxels().get_chunk(coord).is_none());
+        let frozen = &evicted.render_snapshot.falling[0].pose;
+        assert_eq!(frozen.id, first.pose.id);
+        assert_eq!(frozen.position_m, first.pose.position_m);
+        assert_eq!(frozen.velocity_m_s, first.pose.velocity_m_s);
+        assert_eq!(
+            engine.step_tick(vec![]).render_snapshot.falling[0].pose,
+            *frozen
+        );
+
+        let loaded = engine.step_tick(vec![EngineCommand::LoadChunk { coord }]);
+        let resumed = &loaded.render_snapshot.falling[0];
+        assert_eq!(resumed.pose.id, first.pose.id);
+        assert_eq!(resumed.pose.previous_position_m, frozen.position_m);
+        assert!(resumed.pose.velocity_m_s[1] < frozen.velocity_m_s[1]);
+        assert_eq!(engine.voxels().get_voxel(at(0)), Voxel::solid(STONE_ID));
+        for _ in 0..30 {
+            if engine.step_tick(vec![]).render_snapshot.falling.is_empty() {
+                break;
+            }
+        }
+        let settled = engine.step_tick(vec![EngineCommand::FlushPersistence]);
+        assert!(settled.render_snapshot.falling.is_empty());
+        let batch = settled.persistence_batch.unwrap();
+        assert_eq!(batch.dirty_chunks.len(), 1);
+        let chunk = &batch.dirty_chunks[0].1;
+        for h in 0..=5 {
+            let cell = match h {
+                0 => Voxel::solid(STONE_ID),
+                1 => Voxel::solid(DIRT_ID),
+                _ => Voxel::VACUUM,
+            };
+            assert_eq!(engine.voxels().get_voxel(at(h)), cell);
+            assert_eq!(chunk.get(at(h).to_chunk_and_local().1), cell);
+        }
+    }
+}
+
+#[test]
+fn evicted_terrain_is_hashed_and_restored_before_the_next_edit() {
+    use cosmos_engine::EngineWorld;
+
+    let base = WorldPos {
+        x: 3,
+        y: 5000,
+        z: 3,
+    };
+    let above = WorldPos {
+        y: base.y + 1,
+        ..base
+    };
+    let coord = base.to_chunk_and_local().0;
+    let set = |pos, voxel| EngineCommand::SetVoxel {
+        actor: None,
+        pos,
+        voxel,
+    };
+    let run = |temperature, evict| {
+        let mut config = EngineConfig::headless_manual(22);
+        config.simulation.stages = SimulationStages::NONE;
+        let mut world = EngineWorld::new(config).unwrap();
+        world.step_tick(vec![set(
+            base,
+            Voxel::solid(STONE_ID).with_temperature_kelvin(temperature),
+        )]);
+        let mut commands = vec![EngineCommand::FlushPersistence];
+        if evict {
+            commands.push(EngineCommand::EvictChunk { coord });
+        }
+        let outputs = world.step_tick(commands);
+        let batch = outputs.persistence_batch.unwrap();
+        assert_eq!(batch.unloaded.len(), usize::from(evict));
+        let digest = world.compute_digest();
+        world.step_tick(vec![set(above, Voxel::solid(WOOD_ID))]);
+        assert_eq!(world.voxels().get_voxel(above), Voxel::solid(WOOD_ID));
+        assert_eq!(
+            world.voxels().get_voxel(base),
+            Voxel::solid(STONE_ID).with_temperature_kelvin(temperature)
+        );
+        digest
+    };
+    let cold = run(272., true);
+    assert_ne!(cold, run(320., true));
+    assert_eq!(cold, run(272., false));
+}
+
+#[test]
 fn streaming_and_safe_eviction_flushes_edited_chunks_before_dropping() {
     let mut config = EngineConfig::headless_manual(404);
     config.simulation.stages = SimulationStages::NONE;
@@ -779,13 +1024,23 @@ fn streaming_and_safe_eviction_flushes_edited_chunks_before_dropping() {
         .persistence_rx
         .try_recv()
         .expect("persistence batch contains evicted dirty chunk");
-    let (_, saved_chunk) = batch
-        .dirty_chunks
+    let (_, saved) = batch
+        .unloaded
         .iter()
         .find(|(c, _)| *c == coord)
         .expect("edited chunk saved before eviction");
     let (_, local) = edited_pos.to_chunk_and_local();
-    assert_eq!(saved_chunk.get(local).material, 5);
+    let saved_chunk = saved
+        .unpack(coord, &mut cosmos_voxel::ChunkPool::default())
+        .unwrap();
+    assert_eq!(saved_chunk.get(local).material, WATER_ID);
+    for _ in 0..2 {
+        handle.send(EngineCommand::LoadChunk { coord }).unwrap();
+        assert_eq!(handle.step_once().unwrap().chunks_loaded, 1);
+        assert_eq!(handle.query_voxel(edited_pos).unwrap().material, WATER_ID);
+        handle.send(EngineCommand::EvictChunk { coord }).unwrap();
+        assert_eq!(handle.step_once().unwrap().chunks_evicted, 1);
+    }
 
     handle.shutdown().expect("shutdown engine");
 }

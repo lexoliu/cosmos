@@ -6,15 +6,18 @@ use cosmos_core::creature::CreatureRegistry;
 use cosmos_core::poi::PoiRegistry;
 use cosmos_core::voxel::Voxel;
 use cosmos_simulate::{ActiveChunks, SimKind};
-use cosmos_voxel::{ChunkData, VoxelWorld};
+use cosmos_voxel::archive::ChunkArchive;
+use cosmos_voxel::packed::PackedChunk;
+use cosmos_voxel::{ChunkData, EvictionReport, VoxelWorld};
+use rayon::prelude::*;
+use rustc_hash::FxHashMap;
+use std::sync::Arc;
 
 use crate::poi::{
     AnomalyFieldSample, OrbitalWreckTemplate, PoiChunkMetadata, orbital_wrecks_for_planet,
     poi_chunk_metadata, query_anomaly_field,
 };
-use crate::{
-    PlanetDef, PlanetRegistry, VegetationRegistry, generate_chunk, generate_chunks_parallel,
-};
+use crate::{PlanetDef, PlanetRegistry, VegetationRegistry, generate_chunk};
 
 /// The block of chunks kept resident around the spawn point.
 ///
@@ -97,6 +100,8 @@ impl SpawnArea {
 #[derive(Debug)]
 pub struct GameWorld {
     voxels: VoxelWorld,
+    // Modified terrain outlives any one streamer (for example, when entering settings).
+    unloaded: ChunkArchive,
     planets: PlanetRegistry,
     biomes: BiomeRegistry,
     vegetation: VegetationRegistry,
@@ -129,6 +134,7 @@ impl GameWorld {
             .unwrap_or_else(|error| panic!("{error}"));
         Self {
             voxels: VoxelWorld::new(),
+            unloaded: ChunkArchive::default(),
             planets,
             biomes,
             vegetation,
@@ -209,6 +215,12 @@ impl GameWorld {
         &self.active
     }
 
+    /// Planet definitions used to generate this world's resident chunks.
+    #[must_use]
+    pub const fn planets(&self) -> &PlanetRegistry {
+        &self.planets
+    }
+
     /// Borrow the loaded [`BiomeRegistry`].
     #[must_use]
     pub const fn biomes(&self) -> &BiomeRegistry {
@@ -250,13 +262,7 @@ impl GameWorld {
     /// inside a planet's domain.
     #[must_use]
     pub fn local_ambient_at(&self, world_pos: WorldPos) -> Option<(f32, f32)> {
-        let (coord, _) = world_pos.to_chunk_and_local();
-        let planet = self.covering_planet(coord)?;
-        Some(crate::generator::local_ambient_environment(
-            planet,
-            &self.biomes,
-            world_pos,
-        ))
+        self.planets.local_ambient_at(&self.biomes, world_pos)
     }
 
     /// Evaluate volumetric anomaly modifiers (`AntiGravity`, `Radiation`,
@@ -287,17 +293,85 @@ impl GameWorld {
         orbital_wrecks_for_planet(planet, &self.pois)
     }
 
-    /// Ensure chunk `coord` is generated and resident if it lies inside a
-    /// planet's domain, returning a shared reference to it.
+    /// Modified chunks outside the resident set, including their physical overlays.
+    #[must_use]
+    pub const fn unloaded_chunks(&self) -> &FxHashMap<ChunkCoord, Arc<PackedChunk>> {
+        self.unloaded.entries()
+    }
+
+    /// Keep changed terrain in the world and release its dense backing arrays.
+    pub fn evict_chunks_where(
+        &mut self,
+        should_evict: impl FnMut(ChunkCoord) -> bool,
+    ) -> EvictionReport {
+        let Ok(report) = self
+            .voxels
+            .evict_chunks_where(should_evict, &mut self.unloaded);
+        report
+    }
+
+    /// Insert terrain that cannot be regenerated from the seed. It must be
+    /// archived on eviction even if no edits follow the load.
+    pub fn insert_saved_chunk(&mut self, chunk: ChunkData) {
+        let coord = chunk.coord();
+        self.insert_generated_chunk(chunk);
+        self.voxels.mark_storage_dirty(coord);
+    }
+
+    // A failed decode still owns the coordinate. Only an absent record
+    // permits procedural generation or a write into previously empty space.
+    fn needs_generation(&mut self, coord: ChunkCoord) -> bool {
+        if self.voxels.get_chunk(coord).is_some() {
+            return false;
+        }
+        match self.unloaded.take(coord, self.voxels.pool_mut()) {
+            Ok(Some(chunk)) => self.insert_saved_chunk(chunk),
+            Ok(None) => return true,
+            Err(_) => {}
+        }
+        false
+    }
+
+    /// Ensure a chunk is resident, preferring edits to procedural terrain even
+    /// when a simulation query gets there ahead of the background streamer.
     pub fn ensure_chunk(&mut self, coord: ChunkCoord) -> Option<&ChunkData> {
-        if self.voxels.get_chunk(coord).is_none()
+        if self.needs_generation(coord)
             && let Some(planet) = self.covering_planet(coord)
         {
             let chunk = generate_chunk(planet, &self.biomes, &self.vegetation, &self.pois, coord);
-            self.register_generated_chunk(&chunk);
-            self.voxels.insert_chunk(chunk);
+            self.insert_generated_chunk(chunk);
         }
         self.voxels.get_chunk(coord)
+    }
+
+    /// Restore edits first and generate the missing part of a subscription in
+    /// parallel. The game thread commits results in the subscriber's order.
+    pub fn ensure_chunks(&mut self, coords: &[ChunkCoord]) {
+        self.populate(coords, None);
+    }
+
+    fn populate(&mut self, coords: &[ChunkCoord], planet: Option<&PlanetDef>) {
+        let missing: Vec<_> = coords
+            .iter()
+            .copied()
+            .filter(|&c| self.needs_generation(c))
+            .collect();
+        let chunks: Vec<_> = missing
+            .into_par_iter()
+            .filter_map(|coord| {
+                let planet = planet.or_else(|| self.covering_planet(coord))?;
+                Some(generate_chunk(
+                    planet,
+                    &self.biomes,
+                    &self.vegetation,
+                    &self.pois,
+                    coord,
+                ))
+            })
+            .collect();
+        for chunk in chunks {
+            self.insert_generated_chunk(chunk);
+        }
     }
 
     /// Read the voxel at `world_pos`, lazily generating its chunk if needed.
@@ -311,30 +385,26 @@ impl GameWorld {
     /// return the previous voxel value.
     pub fn set_voxel_lazy(&mut self, world_pos: WorldPos, voxel: Voxel) -> Voxel {
         let (coord, _) = world_pos.to_chunk_and_local();
-        let _ = self.ensure_chunk(coord);
+        if self.ensure_chunk(coord).is_none() && self.unloaded_chunks().contains_key(&coord) {
+            return self.voxels.get_voxel(world_pos);
+        }
         self.voxels.set_voxel(world_pos, voxel)
     }
 
     /// Generate and insert all chunks in `area` around `planet`'s spawn point
     /// in parallel.
     pub fn prewarm_spawn_area(&mut self, planet: &PlanetDef, area: SpawnArea) {
-        let generated = generate_chunks_parallel(
-            planet,
-            &self.biomes,
-            &self.vegetation,
-            &self.pois,
-            Self::spawn_area_chunk_coords(planet, area),
-        );
-        for chunk in generated {
-            self.insert_generated_chunk(chunk);
-        }
+        self.populate(&Self::spawn_area_chunk_coords(planet, area), Some(planet));
     }
 
     /// Insert a pre-generated [`ChunkData`] and activate simulation domains for
     /// non-uniform chunks.
     pub fn insert_generated_chunk(&mut self, chunk: ChunkData) {
+        self.unloaded.invalidate(chunk.coord());
         self.register_generated_chunk(&chunk);
-        self.voxels.insert_chunk(chunk);
+        if let Some(previous) = self.voxels.insert_chunk(chunk) {
+            self.voxels.recycle_chunk(previous);
+        }
     }
 
     fn register_generated_chunk(&mut self, chunk: &ChunkData) {
@@ -348,8 +418,25 @@ impl GameWorld {
     }
 
     fn covering_planet(&self, coord: ChunkCoord) -> Option<&PlanetDef> {
+        self.planets.covering_planet(coord)
+    }
+}
+
+impl PlanetRegistry {
+    pub(crate) fn local_ambient_at(
+        &self,
+        biomes: &BiomeRegistry,
+        pos: WorldPos,
+    ) -> Option<(f32, f32)> {
+        let planet = self.covering_planet(pos.to_chunk_and_local().0)?;
+        Some(crate::generator::local_ambient_environment(
+            planet, biomes, pos,
+        ))
+    }
+
+    fn covering_planet(&self, coord: ChunkCoord) -> Option<&PlanetDef> {
         let chunk_center = coord.to_world_pos(cosmos_core::coord::LocalPos::new(16, 16, 16));
-        self.planets.iter().find(|planet| {
+        self.iter().find(|planet| {
             #[expect(
                 clippy::cast_precision_loss,
                 reason = "planet-relative distances and radii fit within f64 52-bit mantissa"
@@ -473,6 +560,30 @@ mod tests {
         );
         world.prewarm_spawn_area(&planet, SpawnArea::new(1, 1));
         assert_eq!(world.len(), 27);
+
+        // Repeated prewarming and overlapping subscriptions preserve both
+        // resident and evicted changes at the same location.
+        let spawn = planet.spawn_point.unwrap();
+        let coord = spawn.to_chunk_and_local().0;
+        let edited = world.get_voxel_lazy(spawn).with_temperature_kelvin(412.0);
+        world.set_voxel_lazy(spawn, edited);
+        world.voxels_mut().set_latent_heat_j(spawn, 9.5);
+        world.prewarm_spawn_area(&planet, SpawnArea::new(1, 1));
+        assert_eq!(world.voxels().get_voxel(spawn), edited);
+        assert_eq!(world.evict_chunks_where(|_| true).flushed_chunks, 1);
+        assert!(world.unloaded_chunks().contains_key(&coord));
+        world.ensure_chunks(&GameWorld::spawn_area_chunk_coords(
+            &planet,
+            SpawnArea::new(1, 1),
+        ));
+        assert_eq!(world.len(), 27);
+        assert!(world.unloaded_chunks().is_empty());
+        assert_eq!(world.voxels().get_voxel(spawn), edited);
+        assert_eq!(
+            world.voxels().latent_heat_j(spawn).to_bits(),
+            9.5_f32.to_bits()
+        );
+        assert!(world.voxels().is_storage_dirty(coord));
     }
 
     #[test]

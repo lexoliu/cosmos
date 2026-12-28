@@ -375,6 +375,48 @@ fn chat_ring_pruning_preserves_monotonic_order_across_same_ms_and_restarts() {
 }
 
 #[test]
+fn schema_three_chunk_bytes_decode_without_rewriting_the_record() {
+    // The schema 3 bundle encodes these eight fields in order, with the
+    // four optional physical slabs represented by independent RLE streams.
+    let coord = ChunkCoord { x: -2, y: 17, z: 9 };
+    let local = LocalPos::new(3, 4, 5);
+    let water = Voxel::new(0, 5, 127, 281.5, 98_240.);
+    let mut chunk = ChunkData::new(coord);
+    chunk.set(local, water);
+    let ext = chunk.ext.as_ref().unwrap();
+    let wire = bitcode::encode(&(
+        1_u8,
+        coord,
+        rle_encode_u16(chunk.material.as_slice()),
+        Some((
+            rle_encode_u16(&ext.fluid_type),
+            rle_encode_u8(&ext.fluid_level),
+            rle_encode_u16(&ext.temperature),
+            rle_encode_u16(&ext.pressure),
+        )),
+        vec![(local, 123.5_f32)],
+        vec![(local, BlockEntity::Sign("north gate".into()))],
+        Vec::<(LocalPos, CropStateRecord)>::new(),
+        Vec::<(LocalPos, SoilStateRecord)>::new(),
+    ));
+    let saved = ChunkRecord {
+        coord,
+        compressed_chunk: zstd::bulk::compress(&wire, 3).unwrap(),
+    };
+    let chunk = decode_chunk_bundle(&saved).unwrap().chunk;
+    assert_eq!(chunk.get(local), water);
+    assert!((chunk.latent_heat_j(local) - 123.5).abs() < f32::EPSILON);
+    assert_eq!(
+        chunk.get_block_entity(local),
+        Some(&BlockEntity::Sign("north gate".into()))
+    );
+    let packed = cosmos_voxel::packed::PackedChunk::from(&chunk);
+    let fresh =
+        cosmos_storage::encode_packed_chunk(coord, std::sync::Arc::new(packed), None).unwrap();
+    assert_eq!(decode_chunk_bundle(&fresh).unwrap().chunk, chunk);
+}
+
+#[test]
 #[allow(clippy::too_many_lines)]
 fn rle_and_zstd_round_trip_full_chunk_bundle_and_compress_uniform_chunks() {
     // 1. Uniform chunk compresses to a handful of bytes.
@@ -808,4 +850,181 @@ fn database_round_trips_creatures_machines_and_placed_voxels() {
     let mut expected = positions;
     expected.sort_unstable_by_key(|pos| (pos.x, pos.y, pos.z));
     assert_eq!(loaded, expected);
+}
+
+#[test]
+fn terrain_checkpoint_preserves_motion_and_ownership_with_the_grid() {
+    use cosmos_core::terrain::{FallingBody, FallingPose, FallingTerrain, TerrainCell};
+    let temp = tempdir().unwrap();
+    let path = temp.path().join("world.redb");
+    let origin = WorldPos { x: 0, y: 0, z: 0 };
+    let cell = TerrainCell {
+        pos: origin,
+        voxel: Voxel::solid(6)
+            .with_fluid(1, 2)
+            .with_temperature_kelvin(317.5)
+            .with_pressure_pascal(102_000.0),
+        latent_heat_j: 12.5,
+        placed: true,
+    };
+    let mut falling = FallingTerrain {
+        last_id: 7,
+        bodies: vec![FallingBody {
+            origin,
+            pose: FallingPose {
+                id: 7,
+                previous_position_m: [1.5, 3., -1.],
+                position_m: [1.4, 3., -1.],
+                velocity_m_s: [-2.0, 0., 0.],
+            },
+            center_of_mass_m: [0.5; 3],
+            cells: [cell].into(),
+        }],
+    };
+    let mut chunk = ChunkData::new(origin.to_chunk_and_local().0);
+    let encode = |c: &ChunkData| DirtyChunk {
+        record: encode_chunk_bundle(c, None).unwrap(),
+    };
+    let db = StorageDatabase::open(&path).unwrap();
+    assert_eq!(
+        db.load_falling_terrain().unwrap(),
+        FallingTerrain::default()
+    );
+    db.replace_placed_voxels(&[origin]).unwrap();
+    db.write_terrain(4, &[encode(&chunk)], &[], &falling, 0)
+        .unwrap();
+    let checkpoint = db.recover_world().unwrap();
+    assert_eq!(checkpoint.falling, falling);
+    assert_eq!(checkpoint.world.get_voxel(origin), Voxel::VACUUM);
+    assert_eq!(
+        db.load_placed_voxels().unwrap(),
+        [] as [cosmos_core::coord::WorldPos; 0]
+    );
+    let mut invalid = falling.clone();
+    for cells in [
+        vec![cell, cell],
+        vec![TerrainCell {
+            pos: WorldPos { x: 1, ..origin },
+            ..cell
+        }],
+        vec![TerrainCell {
+            pos: WorldPos { x: -1, ..origin },
+            ..cell
+        }],
+    ] {
+        invalid.bodies[0].cells = cells.into();
+        db.write_terrain(4, &[], &[], &invalid, 0).unwrap();
+        assert!(matches!(
+            db.load_falling_terrain(),
+            Err(StorageError::Serialization(_))
+        ));
+    }
+    falling.bodies[0].pose.position_m[0] = 1.25;
+    db.write_terrain(5, &[], &[], &falling, 0).unwrap();
+    drop(db);
+    let db = StorageDatabase::open(&path).unwrap();
+    let later = db.recover_world().unwrap();
+    assert_eq!(later.falling, falling);
+    assert_ne!(later.world_hash(), checkpoint.world_hash());
+    falling.bodies.clear();
+    let local = origin.to_chunk_and_local().1;
+    chunk.set(local, cell.voxel);
+    chunk.set_latent_heat_j(local, cell.latent_heat_j);
+    db.append_event(&WorldEvent {
+        tick: 5,
+        kind: WorldEventKind::ClearVoxel { pos: origin },
+    })
+    .unwrap();
+    let prior = db.next_event_seq().unwrap();
+    db.write_terrain(6, &[encode(&chunk)], &[origin], &falling, 2)
+        .unwrap();
+    assert_eq!(db.next_event_seq().unwrap(), prior + 2);
+    assert_eq!(db.checkpoint_event_seq().unwrap(), prior + 2);
+    drop(db);
+    let db = StorageDatabase::open(&path).unwrap();
+    let landed = db.recover_world().unwrap();
+    assert_eq!(landed.falling, falling);
+    assert_eq!(landed.world_tick, 6);
+    assert_eq!(landed.replayed_events, 0);
+    assert_eq!(landed.world.get_voxel(origin), cell.voxel);
+    assert_eq!(
+        landed.world.latent_heat_j(origin).to_bits(),
+        cell.latent_heat_j.to_bits()
+    );
+    assert_eq!(db.load_placed_voxels().unwrap(), [origin]);
+}
+
+#[test]
+fn damaged_motion_is_not_a_legacy_save() {
+    let temp = tempdir().unwrap();
+    let path = temp.path().join("world.redb");
+    drop(StorageDatabase::open(&path).unwrap());
+    {
+        let raw = Database::create(&path).unwrap();
+        let write = raw.begin_write().unwrap();
+        write
+            .open_table(cosmos_storage::migrations::FALLING_TABLE)
+            .unwrap()
+            .insert(1u64, &[255u8][..])
+            .unwrap();
+        write.commit().unwrap();
+    }
+    let db = StorageDatabase::open(&path).unwrap();
+    assert!(matches!(
+        db.load_falling_terrain(),
+        Err(StorageError::Serialization(_))
+    ));
+}
+
+#[test]
+fn v3_world_without_motion_retains_its_cells_and_ownership() {
+    use cosmos_storage::migrations::{CHUNK_TABLE, META_WORLD_TICK, PLACED_VOXEL_TABLE};
+    let temp = tempdir().unwrap();
+    let path = temp.path().join("old.redb");
+    let pos = WorldPos {
+        x: -38,
+        y: 23,
+        z: 128,
+    };
+    let (coord, local) = pos.to_chunk_and_local();
+    let mut chunk = ChunkData::new(coord);
+    let block = Voxel::solid(6).with_temperature_kelvin(287.5);
+    chunk.set(local, block);
+    chunk.set_latent_heat_j(local, 0.125);
+    let record = encode_chunk_bundle(&chunk, None).unwrap();
+    {
+        let db = Database::create(&path).unwrap();
+        let txn = db.begin_write().unwrap();
+        {
+            let mut meta = txn.open_table(META_TABLE).unwrap();
+            meta.insert(META_SCHEMA_VERSION, 3u64.to_le_bytes().as_slice())
+                .unwrap();
+            meta.insert(META_WORLD_TICK, 91u64.to_le_bytes().as_slice())
+                .unwrap();
+        }
+        txn.open_table(CHUNK_TABLE)
+            .unwrap()
+            .insert(
+                cosmos_storage::chunk_coord_key(coord),
+                record.compressed_chunk.as_slice(),
+            )
+            .unwrap();
+        txn.open_table(PLACED_VOXEL_TABLE)
+            .unwrap()
+            .insert(world_pos_key(pos), &[1u8][..])
+            .unwrap();
+        txn.commit().unwrap();
+    }
+    let db = StorageDatabase::open(&path).unwrap();
+    let old = db.recover_world().unwrap();
+    assert_eq!(db.schema_version().unwrap(), CURRENT_SCHEMA_VERSION);
+    assert_eq!(old.world_tick, 91);
+    assert_eq!(old.world.get_voxel(pos), block);
+    assert_eq!(old.world.latent_heat_j(pos).to_bits(), 0.125_f32.to_bits());
+    assert_eq!(db.load_placed_voxels().unwrap(), [pos]);
+    assert_eq!(
+        old.falling.bodies,
+        [] as [cosmos_core::terrain::FallingBody; 0]
+    );
+    assert_eq!(old.falling.last_id, 0);
 }

@@ -39,15 +39,21 @@ fn measure_inward_thickness(
     start_world: vec3<f32>,
     geom_n: vec3<f32>,
     material: u32,
+    body_index: u32,
 ) -> ThicknessResult {
-    let inward = -geom_n;
-    let step_sign = vec3<i32>(axis_sign(inward.x), axis_sign(inward.y), axis_sign(inward.z));
-    let inv_inward = vec3<f32>(
-        select(0.0, 1.0 / inward.x, abs(inward.x) > 1e-5),
-        select(0.0, 1.0 / inward.y, abs(inward.y) > 1e-5),
-        select(0.0, 1.0 / inward.z, abs(inward.z) > 1e-5),
-    );
-    let origin = start_world + inward * 0.002;
+    let world_origin = start_world - geom_n * 0.002;
+    var origin = world_origin;
+    var inward = -geom_n;
+    if (body_index != SCENE_NO_BODY) {
+        let body = dynamic_bodies[body_index];
+        // Local cells per metre, so all ray distances stay in SI units.
+        origin = quat_rotate(body.inv_rotation, world_origin - scene_camera_origin()
+            - body.pos_rel_radius.xyz) / body.local_aabb_min.w;
+        inward = quat_rotate(body.inv_rotation, inward) / body.local_aabb_min.w;
+    }
+    let base = vec3<i32>(floor(origin));
+    let frac = origin - vec3<f32>(base);
+    let inv_inward = ray_slopes(inward).cells;
 
     let is_foliage = material_is_porous_foliage(material);
     let max_steps = select(SSS_MAX_STEPS, 4u, is_foliage);
@@ -59,38 +65,29 @@ fn measure_inward_thickness(
     for (var i = 0u; i < max_steps; i += 1u) {
         let probe = origin + inward * (t + 1e-3);
         let voxel = vec3<i32>(floor(probe));
-        let sample = sample_scene_cached_lod(voxel, &cache, SCENE_LOD_L2);
-
-        if (sample.material == 0u) {
-            return ThicknessResult(max(t, 0.05), true, origin + inward * (t + 0.01));
+        var found: u32;
+        if (body_index == SCENE_NO_BODY) {
+            found = sample_scene_cached_lod(voxel, &cache, SCENE_LOD_L2).material;
+        } else {
+            found = sample_dynamic_body_voxel(dynamic_bodies[body_index], voxel).material;
         }
-        if (sample.material != material) {
-            // Hit a different opaque backing material — no back-face exit.
-            return ThicknessResult(max(t, 0.05), false, origin + inward * t);
-        }
-
-        // Advance to the next voxel boundary along `inward` using precomputed inverse direction.
-        var t_next = max_dist + 1.0;
-        if (abs(inward.x) > 1e-5) {
-            let bound = select(f32(voxel.x), f32(voxel.x + 1), step_sign.x > 0);
-            t_next = min(t_next, (bound - origin.x) * inv_inward.x);
-        }
-        if (abs(inward.y) > 1e-5) {
-            let bound = select(f32(voxel.y), f32(voxel.y + 1), step_sign.y > 0);
-            t_next = min(t_next, (bound - origin.y) * inv_inward.y);
-        }
-        if (abs(inward.z) > 1e-5) {
-            let bound = select(f32(voxel.z), f32(voxel.z + 1), step_sign.z > 0);
-            t_next = min(t_next, (bound - origin.z) * inv_inward.z);
+        if (found != material) {
+            let exit_pos = world_origin - geom_n * (t + 0.01);
+            var open = found == 0u;
+            if (open && body_index != SCENE_NO_BODY) {
+                open = !voxel_occupied(vec3<i32>(floor(exit_pos)));
+            }
+            return ThicknessResult(max(t, 0.05), open, exit_pos);
         }
 
-        t = max(t_next, t + 0.25);
+        let crossing = cell_exit(voxel, 1, base, frac, inward, inv_inward);
+        t = max(crossing.distance, t + 1e-4);
         if (t >= max_dist) {
             break;
         }
     }
 
-    return ThicknessResult(max_dist, false, origin + inward * max_dist);
+    return ThicknessResult(max_dist, false, world_origin - geom_n * max_dist);
 }
 
 /// Evaluate subsurface scattering radiance at a surface hit point, optionally
@@ -100,6 +97,7 @@ fn evaluate_sss_with_sun_vis(
     geom_n: vec3<f32>,
     v: vec3<f32>,
     material: u32,
+    body_index: u32,
     has_front_vis: bool,
     known_front_vis: vec3<f32>,
 ) -> vec3<f32> {
@@ -123,7 +121,7 @@ fn evaluate_sss_with_sun_vis(
         }
         var front_sun_vis = known_front_vis;
         if (!has_front_vis) {
-            front_sun_vis = trace_shadow_transmittance_coarse(
+            front_sun_vis = bounce_visibility(body_index,
                 surface_world + geom_n * 0.005,
                 l,
                 32.0,
@@ -142,7 +140,7 @@ fn evaluate_sss_with_sun_vis(
     // apply a physical default extinction floor (1.5 m^-1) so thick solid
     // terrain does not stay at transmittance = 1.0, while explicit translucent
     // media (ice, leaves, water) follow their exact `absorption`.
-    let thick = measure_inward_thickness(surface_world, geom_n, material);
+    let thick = measure_inward_thickness(surface_world, geom_n, material, body_index);
     let has_absorption = any(absorption > vec3<f32>(1e-5));
     let eff_absorption = select(vec3<f32>(1.5), absorption, has_absorption);
     let transmittance = exp(-thick.thickness_m * eff_absorption);
@@ -158,7 +156,7 @@ fn evaluate_sss_with_sun_vis(
         if (has_front_vis && dot(geom_n, l) > 0.0) {
             front_sun_vis = known_front_vis;
         } else {
-            front_sun_vis = trace_shadow_transmittance_coarse(surface_world + geom_n * 0.005, l, 32.0)
+            front_sun_vis = bounce_visibility(body_index, surface_world + geom_n * 0.005, l, 32.0)
                 * cloud_visibility(surface_world, l);
         }
     }
@@ -172,7 +170,7 @@ fn evaluate_sss_with_sun_vis(
         let forward_lobe = pow(clamp(dot(v, -h_back), 0.0, 1.0), 2.5);
         let back_drive = back_wrap * 0.65 + forward_lobe * max(dot(-geom_n, l) + subsurface, 0.0) * 0.45;
         if (back_drive > 1e-4) {
-            let back_vis = trace_shadow_transmittance_coarse(thick.exit_pos, l, 32.0)
+            let back_vis = bounce_visibility(body_index, thick.exit_pos, l, 32.0)
                 * cloud_visibility(thick.exit_pos, l);
             back_term = back_vis * back_drive;
         }
@@ -195,7 +193,7 @@ fn evaluate_sss_with_sun_vis(
         // chamber even a thin slab has no access to diffuse skylight.
         let sky_fraction = 0.5 - 0.5 * dot(geom_n, params.local_up);
         let probe = normalize(params.local_up - geom_n + 0.05 * params.local_up);
-        let sky_vis = trace_shadow_transmittance_coarse(thick.exit_pos, probe, 32.0);
+        let sky_vis = bounce_visibility(body_index, thick.exit_pos, probe, 32.0);
         let sky = sky_radiance_indirect(probe) * sky_fraction * sky_vis;
         sss_ambient = sss_color * subsurface * transmittance * sky * back_scale;
     }
@@ -209,6 +207,7 @@ fn evaluate_sss(
     geom_n: vec3<f32>,
     v: vec3<f32>,
     material: u32,
+    body_index: u32,
 ) -> vec3<f32> {
-    return evaluate_sss_with_sun_vis(surface_world, geom_n, v, material, false, vec3<f32>(0.0));
+    return evaluate_sss_with_sun_vis(surface_world, geom_n, v, material, body_index, false, vec3<f32>(0.0));
 }

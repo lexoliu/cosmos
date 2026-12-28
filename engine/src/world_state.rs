@@ -54,6 +54,7 @@ use crate::protocol::{
     TickSummary, TimeSyncPayload, WeatherSnapshot,
 };
 use crate::simulation::AuthoritativeSimulation;
+use cosmos_voxel::archive::ChunkArchive;
 
 #[derive(Debug, Clone)]
 struct AuthoritativePlayer {
@@ -154,9 +155,13 @@ pub struct EngineWorld {
     client_subscriptions: FxHashMap<u64, ClientSubscription>,
 
     pending_storage_chunks: FxHashSet<ChunkCoord>,
+    deferred_flush: bool,
     pending_wal_events: Vec<EngineWalEvent>,
     pending_script_records: Vec<ScriptRecord>,
-    evicted_dirty_chunks: Vec<(ChunkCoord, Arc<ChunkData>)>,
+    // Modified terrain cannot be re-created from the seed. Keep it packed
+    // while unloaded, even after the writer has taken its own snapshot.
+    modified_chunks: FxHashSet<ChunkCoord>,
+    cold_chunks: ChunkArchive,
 
     explicit_load_queue: Vec<ChunkCoord>,
     explicit_evict_queue: Vec<ChunkCoord>,
@@ -184,7 +189,14 @@ impl EngineWorld {
         let creatures = compiled_assets::creatures();
         let behaviors = compiled_assets::behaviors();
         let materials = compiled_assets::materials();
-        let sim = AuthoritativeSimulation::new(&materials, &active_planet, &biomes)?;
+        let sim = AuthoritativeSimulation::new(
+            &materials,
+            &active_planet,
+            &biomes,
+            &vegetation,
+            &planets,
+            &config.simulation,
+        )?;
         let machines = compiled_assets::machines();
         let recipes = compiled_assets::recipes();
         let crops = compiled_assets::crops();
@@ -234,14 +246,19 @@ impl EngineWorld {
             camera: CameraSnapshot::default(),
             client_subscriptions: FxHashMap::default(),
             pending_storage_chunks: FxHashSet::default(),
+            deferred_flush: false,
             pending_wal_events: Vec::new(),
             pending_script_records: Vec::new(),
-            evicted_dirty_chunks: Vec::new(),
+            modified_chunks: FxHashSet::default(),
+            cold_chunks: ChunkArchive::default(),
             explicit_load_queue: Vec::new(),
             explicit_evict_queue: Vec::new(),
             pending_audio_cues: Vec::new(),
         };
 
+        world
+            .restore_terrain()
+            .map_err(|e| EngineError::Storage(format!("restore terrain: {e}")))?;
         if world.config.streaming.prewarm_spawn_area {
             world.prewarm_spawn_area();
         }
@@ -415,12 +432,11 @@ impl EngineWorld {
         EngineStats {
             tick: self.tick,
             loaded_chunks: self.voxels.len(),
-            body_count: self.sim.bodies.len(),
+            body_count: self.sim.bodies.len() + self.sim.terrain.motion().bodies.len(),
             player_count: self.players.len(),
             subscribed_clients: self.client_subscriptions.len(),
             script_count: self.processors_by_pos.len(),
-            pending_persistence_chunks: self.pending_storage_chunks.len()
-                + self.evicted_dirty_chunks.len(),
+            pending_persistence_chunks: self.pending_storage_chunks.len(),
         }
     }
 
@@ -443,7 +459,9 @@ impl EngineWorld {
             tick: self.tick,
             world_seed: self.config.world_seed,
             voxels: &self.voxels,
+            unloaded: self.cold_chunks.entries(),
             bodies: &self.sim.bodies,
+            terrain: &self.sim.terrain,
             players: &players,
             weather: &self.sim.weather,
             signals: &self.signals,
@@ -473,6 +491,14 @@ impl EngineWorld {
     /// 6. Immutable `CoW` snapshot publication (`RenderSnapshot`, `AudioSnapshot`, `ClientBroadcast`)
     /// 7. Persistence & WAL batching
     pub fn step_tick(&mut self, commands: Vec<EngineCommand>) -> TickOutputs {
+        self.step_with_capacity(commands, true)
+    }
+
+    pub(crate) fn step_with_capacity(
+        &mut self,
+        commands: Vec<EngineCommand>,
+        writable: bool,
+    ) -> TickOutputs {
         let mut events = Vec::new();
         let mut voxel_changes = Vec::new();
         let mut dirty_masks: FxHashMap<ChunkCoord, L1DirtyMask> = FxHashMap::default();
@@ -521,22 +547,22 @@ impl EngineWorld {
             self.step_fauna(&mut voxel_changes, &mut dirty_masks);
         }
 
+        self.collect_terrain_edits(&mut voxel_changes);
+
         // 6. Refresh CoW chunk cache ONLY for chunks dirtied this tick.
         let dirty_entries = self.refresh_cow_cache(&mut dirty_masks, &unloaded_chunks);
 
         // 7. Persistence / WAL batching (reuses CoW Arc handles).
-        let persistence_batch =
-            self.maybe_build_persistence_batch(batch_meta.force_flush, &mut events);
+        let persistence_batch = self.maybe_build_persistence_batch(
+            batch_meta.force_flush,
+            writable || batch_meta.shutdown_requested,
+            &mut events,
+        );
         let persistence_flushed = persistence_batch.is_some();
 
         // Build immutable snapshots for render, audio, and subscribed remote clients.
         let body_snapshots = self.snapshot_bodies();
         let player_snapshots = self.snapshot_players();
-        let weather_snapshot = self.snapshot_weather();
-        let power_snapshot = self.power_grid_snapshot();
-        let resident_chunks = self.snapshot_resident_chunks();
-        let unloaded_arc: Arc<[ChunkCoord]> = unloaded_chunks.as_slice().into();
-
         let client_broadcasts = self.build_client_broadcasts(
             &voxel_changes,
             &dirty_entries,
@@ -563,12 +589,13 @@ impl EngineWorld {
         let render_snapshot = RenderSnapshot {
             tick: current_tick,
             dirty_chunks: dirty_entries.into(),
-            resident_chunks,
-            unloaded_chunks: unloaded_arc,
+            resident_chunks: self.snapshot_resident_chunks(),
+            unloaded_chunks: unloaded_chunks.into(),
             bodies: body_snapshots,
+            falling: self.sim.terrain.motion().bodies.as_slice().into(),
             players: player_snapshots,
-            weather: weather_snapshot,
-            power: power_snapshot,
+            weather: self.snapshot_weather(),
+            power: self.power_grid_snapshot(),
             camera: self.camera,
             summary,
         };
@@ -587,6 +614,19 @@ impl EngineWorld {
             persistence_batch,
             shutdown_requested: batch_meta.shutdown_requested,
             step_replies: batch_meta.step_replies,
+        }
+    }
+
+    fn collect_terrain_edits(&mut self, changes: &mut Vec<VoxelChange>) {
+        for pos in self.sim.terrain.drain_edits() {
+            let (coord, _) = pos.to_chunk_and_local();
+            if self.voxels.get_chunk(coord).is_some() {
+                self.pending_storage_chunks.insert(coord);
+                changes.push(VoxelChange {
+                    pos,
+                    material: self.voxels.get_voxel(pos).material,
+                });
+            }
         }
     }
 
@@ -652,6 +692,10 @@ impl EngineWorld {
         dirty_masks: &mut FxHashMap<ChunkCoord, L1DirtyMask>,
         unloaded_chunks: &[ChunkCoord],
     ) -> Vec<ChunkSnapshotEntry> {
+        let storage_dirty = self.voxels.take_storage_dirty();
+        self.pending_storage_chunks
+            .extend(storage_dirty.iter().copied());
+        self.modified_chunks.extend(storage_dirty.iter().copied());
         let world_dirty = self.voxels.take_render_dirty();
         let mut world_dirty_coords: Vec<ChunkCoord> = world_dirty.keys().copied().collect();
         world_dirty_coords.sort_unstable_by_key(|c| (c.x, c.y, c.z));
@@ -681,6 +725,15 @@ impl EngineWorld {
             }
         }
 
+        // Thermal and pressure writes can change physics without invalidating
+        // any visible cells. Checkpoints still need the latest chunk contents.
+        for coord in storage_dirty {
+            if !dirty_masks.contains_key(&coord)
+                && let Some(chunk) = self.voxels.get_chunk(coord)
+            {
+                self.cow_chunks.insert(coord, Arc::new(chunk.clone()));
+            }
+        }
         for &coord in unloaded_chunks {
             self.cow_chunks.remove(&coord);
         }
@@ -718,6 +771,25 @@ impl EngineWorld {
         }
     }
 
+    fn restore_terrain(&mut self) -> Result<(), cosmos_storage::StorageError> {
+        let Some(path) = &self.config.persistence.database_path else {
+            return Ok(());
+        };
+        let db = cosmos_storage::StorageDatabase::open(path)?;
+        let recovered = db.recover_world()?;
+        self.tick = recovered.world_tick;
+        self.voxels = recovered.world;
+        self.sim.terrain.restore(recovered.falling);
+        self.sim.terrain.placed = db.load_placed_voxels()?.into_iter().collect();
+        let mut coords: Vec<_> = self.voxels.iter_chunks().map(|(&coord, _)| coord).collect();
+        coords.sort_unstable_by_key(|c| (c.x, c.y, c.z));
+        for coord in coords {
+            self.modified_chunks.insert(coord);
+            self.register_chunk(coord, true);
+        }
+        Ok(())
+    }
+
     fn prewarm_spawn_area(&mut self) {
         if self.active_planet.spawn_point.is_none() {
             return;
@@ -726,6 +798,7 @@ impl EngineWorld {
             &self.active_planet,
             self.config.streaming.spawn_area,
         );
+        coords.retain(|&coord| self.voxels.get_chunk(coord).is_none());
         coords.sort_unstable_by_key(|c| (c.x, c.y, c.z));
         let generated = generate_chunks_parallel(
             &self.active_planet,
@@ -736,20 +809,26 @@ impl EngineWorld {
         );
         for chunk in generated {
             let coord = chunk.coord();
-            if scan_chunk_into_power_grid(
-                &chunk,
-                &self.power_bindings,
-                &self.materials,
-                &self.machines,
-                &mut self.sim.power_grid,
-            ) {
-                self.sim.active_chunks.activate(SimKind::Signal, coord);
-            }
-            let arc = Arc::new(chunk.clone());
             self.voxels.insert_chunk(chunk);
-            self.cow_chunks.insert(coord, arc);
+            self.register_chunk(coord, true);
         }
         self.voxels.clear_render_dirty();
+    }
+
+    fn register_chunk(&mut self, coord: ChunkCoord, snapshot: bool) {
+        let chunk = self.voxels.get_chunk(coord).expect("just loaded");
+        if scan_chunk_into_power_grid(
+            chunk,
+            &self.power_bindings,
+            &self.materials,
+            &self.machines,
+            &mut self.sim.power_grid,
+        ) {
+            self.sim.active_chunks.activate(SimKind::Signal, coord);
+        }
+        if snapshot {
+            self.cow_chunks.insert(coord, Arc::new(chunk.clone()));
+        }
     }
 
     fn apply_command(
@@ -945,6 +1024,13 @@ impl EngineWorld {
                     });
                     return;
                 }
+                if voxel.material != 0 && self.sim.terrain.occupies(pos) {
+                    events.push(EngineEvent::CommandRejected {
+                        player_id: actor,
+                        reason: "moving terrain occupies the placement".to_owned(),
+                    });
+                    return;
+                }
                 self.mutate_voxel(pos, voxel, voxel_changes, dirty_masks);
             }
             EngineCommand::PlaceVoxel {
@@ -959,7 +1045,21 @@ impl EngineWorld {
                     });
                     return;
                 }
-                self.mutate_voxel(pos, Voxel::solid(material), voxel_changes, dirty_masks);
+                if self.sim.terrain.occupies(pos) {
+                    events.push(EngineEvent::CommandRejected {
+                        player_id: Some(player_id),
+                        reason: "moving terrain occupies the placement".to_owned(),
+                    });
+                    return;
+                }
+                self.place_material(
+                    pos,
+                    material,
+                    Some(player_id),
+                    events,
+                    voxel_changes,
+                    dirty_masks,
+                );
             }
             EngineCommand::RemoveVoxel { player_id, pos } => {
                 if !self.within_player_reach(player_id, pos) {
@@ -1209,6 +1309,42 @@ impl EngineWorld {
         dist_sq <= self.config.player_reach_metres * self.config.player_reach_metres
     }
 
+    fn place_material(
+        &mut self,
+        pos: WorldPos,
+        material: MaterialId,
+        player_id: Option<PlayerId>,
+        events: &mut Vec<EngineEvent>,
+        voxel_changes: &mut Vec<VoxelChange>,
+        dirty_masks: &mut FxHashMap<ChunkCoord, L1DirtyMask>,
+    ) {
+        if !self.restore_unloaded(pos.to_chunk_and_local().0) {
+            return;
+        }
+        if player_id.is_none() && self.voxels.get_voxel(pos).material != 0 {
+            events.push(EngineEvent::CommandRejected {
+                player_id,
+                reason: format!("script place target {pos:?} is occupied"),
+            });
+            return;
+        }
+        let Some(voxel) = self.planets.placement_voxel(
+            &self.biomes,
+            &self.materials,
+            pos,
+            material,
+            self.voxels.get_voxel(pos),
+        ) else {
+            events.push(EngineEvent::CommandRejected {
+                player_id,
+                reason: format!("unknown placement material {material}"),
+            });
+            return;
+        };
+        self.sim.terrain.placed.insert(pos);
+        self.mutate_voxel(pos, voxel, voxel_changes, dirty_masks);
+    }
+
     fn mutate_voxel(
         &mut self,
         pos: WorldPos,
@@ -1217,8 +1353,23 @@ impl EngineWorld {
         dirty_masks: &mut FxHashMap<ChunkCoord, L1DirtyMask>,
     ) {
         let (chunk_coord, local_pos) = pos.to_chunk_and_local();
-        let prev_material = self.voxels.get_voxel(pos).material;
-        let _ = self.voxels.set_voxel(pos, voxel);
+        if !self.restore_unloaded(chunk_coord) {
+            return;
+        }
+        let previous = self.voxels.set_voxel(pos, voxel);
+        let prev_material = previous.material;
+        if voxel.is_vacuum() {
+            self.sim.terrain.placed.remove(&pos);
+        }
+        if self
+            .config
+            .simulation
+            .stages
+            .contains(SimulationStages::PHYSICS)
+        {
+            self.sim
+                .terrain_edited(&mut self.voxels, &self.materials, pos, previous);
+        }
         let mask = dirty_masks.entry(chunk_coord).or_insert(L1_DIRTY_EMPTY);
         l1_set_dirty(mask, local_pos);
 
@@ -1230,7 +1381,11 @@ impl EngineWorld {
         });
         voxel_changes.push(VoxelChange {
             pos,
-            material: voxel.material,
+            material: if voxel.material == 0 && voxel.fluid_level != 0 {
+                voxel.fluid_type
+            } else {
+                voxel.material
+            },
         });
 
         // Synchronize power-grid / machine attachment whenever a voxel's material changes.
@@ -1260,7 +1415,7 @@ impl EngineWorld {
         }
 
         // Wake relevant local simulation subsystems around mutated voxel.
-        self.sim.activate_mutated_chunk(chunk_coord);
+        self.sim.activate_mutated_cell(pos);
         if !self.fauna.creatures().is_empty() {
             let _ = self.fauna.on_voxel_modified(pos);
         }
@@ -1394,32 +1549,49 @@ impl EngineWorld {
         to_load: Vec<ChunkCoord>,
         dirty_masks: &mut FxHashMap<ChunkCoord, L1DirtyMask>,
     ) -> usize {
-        if to_load.is_empty() {
-            return 0;
+        let mut fresh = Vec::new();
+        let mut count = 0;
+        for coord in to_load {
+            if self.cold_chunks.entries().contains_key(&coord) {
+                if self.restore_unloaded(coord) {
+                    count += 1;
+                    dirty_masks.insert(coord, L1_DIRTY_ALL);
+                }
+            } else {
+                fresh.push(coord);
+            }
         }
-        let generated = generate_chunks_parallel(
+        if fresh.is_empty() {
+            return count;
+        }
+        for chunk in generate_chunks_parallel(
             &self.active_planet,
             &self.biomes,
             &self.vegetation,
             &self.pois,
-            to_load,
-        );
-        let count = generated.len();
-        for chunk in generated {
+            fresh,
+        ) {
             let coord = chunk.coord();
-            if scan_chunk_into_power_grid(
-                &chunk,
-                &self.power_bindings,
-                &self.materials,
-                &self.machines,
-                &mut self.sim.power_grid,
-            ) {
-                self.sim.active_chunks.activate(SimKind::Signal, coord);
-            }
             self.voxels.insert_chunk(chunk);
+            self.register_chunk(coord, false);
             dirty_masks.insert(coord, L1_DIRTY_ALL);
+            count += 1;
         }
         count
+    }
+
+    // Commands run before the streaming pass. Never let a write into an
+    // unloaded chunk replace the rest of that chunk with empty cells.
+    fn restore_unloaded(&mut self, coord: ChunkCoord) -> bool {
+        match self.cold_chunks.take(coord, self.voxels.pool_mut()) {
+            Ok(Some(chunk)) => {
+                self.voxels.insert_chunk(chunk);
+                self.register_chunk(coord, false);
+                true
+            }
+            Ok(None) => true,
+            Err(_) => false,
+        }
     }
 
     fn evict_requested_and_overflow(
@@ -1476,16 +1648,19 @@ impl EngineWorld {
     }
 
     fn evict_chunk_safely(&mut self, coord: ChunkCoord) -> bool {
-        let was_dirty =
-            self.pending_storage_chunks.remove(&coord) || self.voxels.is_storage_dirty(coord);
+        if self.voxels.is_storage_dirty(coord) {
+            self.pending_storage_chunks.insert(coord);
+        }
         let Some(removed) = self.voxels.remove_chunk(coord) else {
             return false;
         };
-        if was_dirty {
-            self.evicted_dirty_chunks.push((coord, Arc::new(removed)));
-        } else {
-            self.voxels.recycle_chunk(removed);
+        if self.pending_storage_chunks.contains(&coord) {
+            self.modified_chunks.insert(coord);
         }
+        if self.modified_chunks.contains(&coord) {
+            self.cold_chunks.store(&removed);
+        }
+        self.voxels.recycle_chunk(removed);
         self.machines_state
             .retain(|pos, _| pos.to_chunk_and_local().0 != coord);
         self.machine_work_accums
@@ -1498,7 +1673,7 @@ impl EngineWorld {
 
     fn step_physics(&mut self) -> usize {
         self.sim.step_physics(
-            &self.voxels,
+            &mut self.voxels,
             &self.materials,
             &self.active_planet,
             &self.config.simulation,
@@ -1638,7 +1813,14 @@ impl EngineWorld {
                     y: origin.y + i64::from(offset.dy),
                     z: origin.z + i64::from(offset.dz),
                 };
-                self.mutate_voxel(target, Voxel::solid(material), voxel_changes, dirty_masks);
+                if self.sim.terrain.occupies(target) {
+                    events.push(EngineEvent::CommandRejected {
+                        player_id: None,
+                        reason: format!("script place target {target:?} is occupied"),
+                    });
+                    return;
+                }
+                self.place_material(target, material, None, events, voxel_changes, dirty_masks);
             }
             ScriptEffect::RemoveVoxel { offset } => {
                 let target = WorldPos {
@@ -1655,10 +1837,12 @@ impl EngineWorld {
     fn maybe_build_persistence_batch(
         &mut self,
         force_flush: bool,
+        writable: bool,
         events: &mut Vec<EngineEvent>,
     ) -> Option<PersistenceBatch> {
-        let dirty_count = self.pending_storage_chunks.len() + self.evicted_dirty_chunks.len();
+        let dirty_count = self.pending_storage_chunks.len();
         let has_work = dirty_count > 0
+            || !self.sim.terrain.motion().bodies.is_empty()
             || !self.pending_wal_events.is_empty()
             || !self.pending_script_records.is_empty()
             || self.fauna_persistence_dirty;
@@ -1671,22 +1855,28 @@ impl EngineWorld {
             dirty_count >= self.config.persistence.batch_policy.max_dirty_chunks;
         let interval_reached = self.tick.is_multiple_of(interval);
 
-        if !force_flush && !threshold_reached && !interval_reached {
+        if !self.deferred_flush && !force_flush && !threshold_reached && !interval_reached {
+            return None;
+        }
+        self.deferred_flush = !writable;
+        if !writable {
             return None;
         }
 
         let mut coords: Vec<ChunkCoord> = self.pending_storage_chunks.drain().collect();
         coords.sort_unstable_by_key(|c| (c.x, c.y, c.z));
 
-        let mut dirty_chunks = Vec::with_capacity(coords.len() + self.evicted_dirty_chunks.len());
+        let mut dirty_chunks = Vec::new();
+        let mut unloaded = Vec::new();
         for coord in coords {
-            if let Some(arc_chunk) = self.cow_chunks.get(&coord) {
+            if let Some(packed) = self.cold_chunks.entries().get(&coord) {
+                unloaded.push((coord, Arc::clone(packed)));
+            } else if let Some(arc_chunk) = self.cow_chunks.get(&coord) {
                 dirty_chunks.push((coord, Arc::clone(arc_chunk)));
             } else if let Some(chunk) = self.voxels.get_chunk(coord) {
                 dirty_chunks.push((coord, Arc::new(chunk.clone())));
             }
         }
-        dirty_chunks.append(&mut self.evicted_dirty_chunks);
 
         let wal_events = std::mem::take(&mut self.pending_wal_events);
         let scripts = std::mem::take(&mut self.pending_script_records);
@@ -1695,13 +1885,16 @@ impl EngineWorld {
 
         events.push(EngineEvent::PersistenceDispatched {
             tick: self.tick,
-            chunks: dirty_chunks.len(),
+            chunks: dirty_chunks.len() + unloaded.len(),
             wal_events: wal_events.len(),
         });
 
         Some(PersistenceBatch {
             tick: self.tick,
             dirty_chunks,
+            unloaded,
+            falling: self.sim.terrain.motion().clone(),
+            placed: self.sim.terrain.placed_positions(),
             wal_events,
             scripts,
             creatures,
@@ -1843,6 +2036,23 @@ impl EngineWorld {
         }
     }
 
+    const fn time_sync(&self) -> Option<TimeSyncPayload> {
+        if self
+            .tick
+            .is_multiple_of(self.config.time_sync_interval_ticks)
+        {
+            Some(TimeSyncPayload {
+                server_tick: self.tick,
+                server_unix_ms: self.config.epoch_unix_ms.saturating_add(
+                    self.tick
+                        .saturating_mul(crate::config::TICK_INTERVAL_MILLIS),
+                ),
+            })
+        } else {
+            None
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn build_client_broadcasts(
         &mut self,
@@ -1858,21 +2068,7 @@ impl EngineWorld {
             return Vec::new();
         }
 
-        let time_sync = if self
-            .tick
-            .is_multiple_of(self.config.time_sync_interval_ticks)
-        {
-            Some(TimeSyncPayload {
-                server_tick: self.tick,
-                server_unix_ms: self.config.epoch_unix_ms.saturating_add(
-                    self.tick
-                        .saturating_mul(crate::config::TICK_INTERVAL_MILLIS),
-                ),
-            })
-        } else {
-            None
-        };
-
+        let time_sync = self.time_sync();
         let mut client_ids: Vec<u64> = self.client_subscriptions.keys().copied().collect();
         client_ids.sort_unstable();
 
@@ -1958,6 +2154,18 @@ impl EngineWorld {
                 chunk_updates,
                 unloaded_chunks: client_unloaded,
                 body_transforms: Arc::clone(body_transforms),
+                falling: self
+                    .sim
+                    .terrain
+                    .motion()
+                    .bodies
+                    .iter()
+                    .filter(|body| {
+                        crate::terrain::occupied_positions(body)
+                            .any(|pos| chunk_in_region(pos.to_chunk_and_local().0, &region))
+                    })
+                    .cloned()
+                    .collect(),
                 players: Arc::clone(players),
                 time_sync,
                 script_outputs: filtered_outputs,

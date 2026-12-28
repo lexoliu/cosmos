@@ -475,6 +475,180 @@ fn sub_kelvin_accumulation_prevents_stalling_on_si_stone_and_conserves_energy() 
 }
 
 #[test]
+fn opposing_fluxes_balance_inside_one_material() {
+    let materials = si_materials();
+    let stone = materials.id_of("stone").expect("stone");
+    let mut world = VoxelWorld::new();
+    let mut state = ThermalState::new();
+    let center = WorldPos { x: 1, y: 1, z: 1 };
+    let (coord, local) = center.to_chunk_and_local();
+    let set = |world: &mut VoxelWorld, pos, t| {
+        let _ = world.set_voxel(pos, Voxel::solid(stone).with_temperature_kelvin(t));
+    };
+    set(&mut world, center, 300.0);
+    let neighbors = Direction::all().map(|dir| {
+        let (dx, dy, dz) = dir.offset();
+        let pos = WorldPos {
+            x: center.x + i64::from(dx),
+            y: center.y + i64::from(dy),
+            z: center.z + i64::from(dz),
+        };
+        let t = if dx + dy + dz > 0 { 400.0 } else { 200.0 };
+        set(&mut world, pos, t);
+        (pos, t)
+    });
+    let report = step_thermal_with_state(
+        &mut world,
+        &mut state,
+        &[coord],
+        &materials,
+        ThermalStepConfig {
+            dt_seconds: 1.0,
+            radiation_enabled: false,
+            gravity: GravityField::Microgravity,
+            ..ThermalStepConfig::default()
+        },
+    );
+    assert_eq!(report.updated_voxels, 0);
+    assert!(report.changed_chunks.contains(&coord));
+    assert_eq!(state.sub_kelvin_energy_j(coord, local), 0.0);
+    for (pos, t) in neighbors {
+        let expected_j = f64::from(materials[stone].thermal_conductivity) * (300.0 - f64::from(t));
+        let actual_j = state.sub_kelvin_energy_j(coord, pos.to_chunk_and_local().1);
+        assert!((actual_j - expected_j).abs() < 1e-6);
+    }
+}
+
+#[test]
+fn moving_phase_overrides_refreshes_properties_even_with_equal_index_sums() {
+    let materials = si_materials();
+    let water = materials.id_of("water").expect("water");
+    let mut world = VoxelWorld::new();
+    let coord = ChunkCoord { x: 0, y: 0, z: 0 };
+    let chunk = world.get_or_create_chunk(coord);
+    let cells = [0, 1, 2, 3].map(LocalPos::from_index);
+    for local in cells {
+        let _ = chunk.set(local, Voxel::VACUUM.with_fluid(water, 128));
+    }
+    let mut state = ThermalState::new();
+    for local in [cells[0], cells[3]] {
+        state.set_vapor(coord, local, true);
+    }
+    assert_eq!(
+        state.ensure_chunk_cache(chunk, &materials).props()[0].phase,
+        VoxelPhase::Gas
+    );
+    for (source, target) in [(0, 1), (3, 2)] {
+        state.set_vapor(coord, cells[source], false);
+        state.set_vapor(coord, cells[target], true);
+    }
+    let props = state.ensure_chunk_cache(chunk, &materials).props();
+    assert_eq!(
+        cells.map(|local| props[local.to_index()].phase),
+        [
+            VoxelPhase::Liquid,
+            VoxelPhase::Gas,
+            VoxelPhase::Gas,
+            VoxelPhase::Liquid
+        ]
+    );
+    let before = props[1].heat_capacity_j_per_k;
+    state.set_mass_remainder_kg(coord, cells[1], 0.25);
+    let after = state.ensure_chunk_cache(chunk, &materials).props()[1].heat_capacity_j_per_k;
+    assert!(
+        0.25f64
+            .mul_add(-f64::from(materials[water].specific_heat), after - before)
+            .abs()
+            < 1e-8
+    );
+}
+
+#[test]
+fn consecutive_cells_with_the_same_contents_keep_phase_and_mass_overrides() {
+    let materials = si_materials();
+    let water = materials.id_of("water").expect("water");
+    let mut world = VoxelWorld::new();
+    let mut state = ThermalState::new();
+    let coord = ChunkCoord { x: 0, y: 0, z: 0 };
+    let cells = [0, 1, 2].map(LocalPos::from_index);
+    let chunk = world.get_or_create_chunk(coord);
+    for local in cells {
+        let _ = chunk.set(local, Voxel::VACUUM.with_fluid(water, 128));
+    }
+    state.set_vapor(coord, cells[1], true);
+    state.set_mass_remainder_kg(coord, cells[2], 0.25);
+    let props = state.ensure_chunk_cache(chunk, &materials).props();
+    let cp = f64::from(materials[water].specific_heat);
+    let density = f64::from(materials[water].density);
+    assert_eq!(props[0].phase, VoxelPhase::Liquid);
+    assert_eq!(props[1].phase, VoxelPhase::Gas);
+    assert_eq!(props[2].phase, VoxelPhase::Liquid);
+    let liquid = density * 128.0 / 255.0;
+    for (p, mass) in props.iter().zip([liquid, density, liquid + 0.25]) {
+        assert!(f64::mul_add(mass, -cp, p.heat_capacity_j_per_k).abs() < 1e-8);
+    }
+}
+
+#[test]
+fn thin_liquid_stability_accounts_for_inactive_neighbour_conductivity() {
+    let materials = si_materials();
+    let fast = materials.id_of("fast_phase").expect("fast_phase");
+    let conductor = materials.id_of("superconductor").expect("superconductor");
+    let center = WorldPos { x: 0, y: 1, z: 1 };
+    let across = WorldPos { x: -1, ..center };
+    let (coord, local) = center.to_chunk_and_local();
+    let mut world = VoxelWorld::new();
+    let _ = world.set_voxel(
+        center,
+        Voxel::new(0, fast, 1, 300.0, STANDARD_ATMOSPHERE_PASCAL),
+    );
+    for dir in Direction::all() {
+        let (dx, dy, dz) = dir.offset();
+        let pos = WorldPos {
+            x: center.x + i64::from(dx),
+            y: center.y + i64::from(dy),
+            z: center.z + i64::from(dz),
+        };
+        let _ = world.set_voxel(pos, Voxel::solid(fast).with_temperature_kelvin(300.0));
+    }
+    let mut state = ThermalState::new();
+    let step = |world: &mut VoxelWorld, state: &mut ThermalState, dt_seconds| {
+        step_thermal_with_state(
+            world,
+            state,
+            &[coord],
+            &materials,
+            ThermalStepConfig {
+                dt_seconds,
+                radiation_enabled: false,
+                gravity: GravityField::Microgravity,
+                ..ThermalStepConfig::default()
+            },
+        )
+    };
+    // With one level of liquid, the uniform limit is 29.41 ms. Replacing
+    // only the inactive face lowers the interface limit to 27.45 ms.
+    assert_eq!(step(&mut world, &mut state, 0.0285).substeps, 1);
+    let hot = Voxel::solid(conductor).with_temperature_kelvin(400.0);
+    let _ = world.set_voxel(across, hot);
+    let short = step(&mut world, &mut state, 0.010);
+    assert_eq!(short.substeps, 1);
+    let k = harmonic_mean_conductivity(
+        f64::from(materials[fast].thermal_conductivity),
+        f64::from(materials[conductor].thermal_conductivity),
+    );
+    let cap = f64::from(materials[fast].density) * f64::from(materials[fast].specific_heat) / 255.0;
+    let expected = 300.0 + k * 100.0 * f64::from(0.010_f32) / cap;
+    let actual =
+        voxel_exact_temperature_k(&world.get_voxel(center), &state, coord, local, &materials);
+    assert!((actual - expected).abs() < 1e-9);
+    let long = step(&mut world, &mut state, 0.0285);
+    assert_eq!(long.substeps, 2);
+    assert_eq!(long.boundary_flux_faces[&coord].count_ones(), 1);
+    assert_eq!(world.get_voxel(across), hot);
+}
+
+#[test]
 fn cfl_3d_substepping_stays_stable_at_extreme_conductivity_ratio() {
     let materials = si_materials();
     let super_mat = materials.id_of("superconductor").expect("superconductor");

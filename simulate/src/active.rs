@@ -17,7 +17,32 @@ pub const DEFAULT_IDLE_SLEEP_TICKS: u32 = 16;
 pub const CHECKERBOARD_COLORS: usize = 8;
 
 const MAX_LOCAL_COORD: u8 = 31;
-const _: () = assert!(CHUNK_SIZE == 32);
+const _: () = assert!(CHUNK_SIZE == MAX_LOCAL_COORD as usize + 1 && CHUNK_SIZE.is_power_of_two());
+
+pub(crate) const fn adjacent_chunk(coord: ChunkCoord, dir: Direction) -> ChunkCoord {
+    let (dx, dy, dz) = dir.offset();
+    ChunkCoord {
+        x: coord.x + dx,
+        y: coord.y + dy,
+        z: coord.z + dz,
+    }
+}
+
+// A face step changes only one coordinate. When it leaves this chunk,
+// wrap that axis into the neighbouring chunk before indexing its arrays.
+pub(crate) const fn step_face(mut local: LocalPos, dir: Direction) -> (LocalPos, bool) {
+    let (axis, step) = match dir {
+        Direction::PosX => (&mut local.x, 1),
+        Direction::NegX => (&mut local.x, -1),
+        Direction::PosY => (&mut local.y, 1),
+        Direction::NegY => (&mut local.y, -1),
+        Direction::PosZ => (&mut local.z, 1),
+        Direction::NegZ => (&mut local.z, -1),
+    };
+    let next = axis.wrapping_add_signed(step);
+    *axis = next & MAX_LOCAL_COORD;
+    (local, next > MAX_LOCAL_COORD)
+}
 
 /// Simulation subsystems tracked by [`ActiveChunks`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Enum)]
@@ -155,15 +180,7 @@ impl ActiveChunks {
     /// Activates all 6 face-adjacent neighbour chunks of `coord` in `kind`.
     pub fn activate_neighbors_6(&mut self, kind: SimKind, coord: ChunkCoord) {
         for dir in Direction::all() {
-            let (dx, dy, dz) = dir.offset();
-            self.activate(
-                kind,
-                ChunkCoord {
-                    x: coord.x + dx,
-                    y: coord.y + dy,
-                    z: coord.z + dz,
-                },
-            );
+            self.activate(kind, adjacent_chunk(coord, dir));
         }
     }
 
@@ -221,57 +238,10 @@ impl ActiveChunks {
             return;
         }
         self.activate(kind, coord);
-        let max_local = MAX_LOCAL_COORD;
-        if local.x == 0 {
-            self.activate(
-                kind,
-                ChunkCoord {
-                    x: coord.x - 1,
-                    ..coord
-                },
-            );
-        } else if local.x == max_local {
-            self.activate(
-                kind,
-                ChunkCoord {
-                    x: coord.x + 1,
-                    ..coord
-                },
-            );
-        }
-        if local.y == 0 {
-            self.activate(
-                kind,
-                ChunkCoord {
-                    y: coord.y - 1,
-                    ..coord
-                },
-            );
-        } else if local.y == max_local {
-            self.activate(
-                kind,
-                ChunkCoord {
-                    y: coord.y + 1,
-                    ..coord
-                },
-            );
-        }
-        if local.z == 0 {
-            self.activate(
-                kind,
-                ChunkCoord {
-                    z: coord.z - 1,
-                    ..coord
-                },
-            );
-        } else if local.z == max_local {
-            self.activate(
-                kind,
-                ChunkCoord {
-                    z: coord.z + 1,
-                    ..coord
-                },
-            );
+        for dir in Direction::all() {
+            if step_face(local, dir).1 {
+                self.activate(kind, adjacent_chunk(coord, dir));
+            }
         }
     }
 
@@ -279,15 +249,7 @@ impl ActiveChunks {
     pub fn wake_boundary_faces(&mut self, kind: SimKind, coord: ChunkCoord, face_mask: u8) {
         for (bit, dir) in Direction::all().into_iter().enumerate() {
             if (face_mask & (1u8 << bit)) != 0 {
-                let (dx, dy, dz) = dir.offset();
-                self.activate(
-                    kind,
-                    ChunkCoord {
-                        x: coord.x + dx,
-                        y: coord.y + dy,
-                        z: coord.z + dz,
-                    },
-                );
+                self.activate(kind, adjacent_chunk(coord, dir));
             }
         }
     }
@@ -794,6 +756,30 @@ mod tests {
         assert_eq!(out_1, out_4);
         assert_eq!(out_4, out_16);
         assert_eq!(out_1.len(), coords.len());
+    }
+
+    #[test]
+    fn face_step_matches_world_coordinates_in_all_directions() {
+        let coord = ChunkCoord { x: -1, y: 0, z: 1 };
+        for index in 0..cosmos_core::coord::CHUNK_VOLUME {
+            let local = LocalPos::from_index(index);
+            let pos = coord.to_world_pos(local);
+            for dir in Direction::all() {
+                let (dx, dy, dz) = dir.offset();
+                let expected = WorldPos {
+                    x: pos.x + i64::from(dx),
+                    y: pos.y + i64::from(dy),
+                    z: pos.z + i64::from(dz),
+                };
+                let (neighbor, crossed) = super::step_face(local, dir);
+                let at = if crossed {
+                    super::adjacent_chunk(coord, dir)
+                } else {
+                    coord
+                };
+                assert_eq!(at.to_world_pos(neighbor), expected);
+            }
+        }
     }
 
     #[test]

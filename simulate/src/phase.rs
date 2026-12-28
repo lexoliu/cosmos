@@ -15,7 +15,8 @@ use cosmos_voxel::VoxelWorld;
 
 use crate::active::checkerboard_groups_from_slice;
 use crate::thermal::{
-    ThermalState, VoxelPhase, effective_voxel_phase, voxel_exact_temperature_k, voxel_mass_kg,
+    ThermalState, VoxelPhase, effective_voxel_phase, exact_kelvin, voxel_exact_temperature_k,
+    voxel_mass_kg,
 };
 
 /// Universal molar gas constant `R` in J/(mol·K).
@@ -50,7 +51,7 @@ pub struct ClausiusClapeyronTable {
 
 #[derive(Debug, Clone)]
 struct MaterialBoilingCurve {
-    has_boiling: bool,
+    max_boiling_k: f32,
     melting_floor_k: f64,
     inv_t_knots: [f64; CC_LUT_KNOTS],
 }
@@ -84,7 +85,13 @@ impl ClausiusClapeyronTable {
             }
 
             entries.push(MaterialBoilingCurve {
-                has_boiling,
+                // The curve is monotone in pressure. Its last knot bounds
+                // condensation at every pressure representable by the table.
+                max_boiling_k: if has_boiling {
+                    f64_to_f32(inv_t_knots[CC_LUT_KNOTS - 1].recip())
+                } else {
+                    0.0
+                },
                 melting_floor_k: t_melt.max(1.0),
                 inv_t_knots,
             });
@@ -100,7 +107,7 @@ impl ClausiusClapeyronTable {
         let Some(curve) = self.entries.get(usize::from(material)) else {
             return 0.0;
         };
-        if !curve.has_boiling {
+        if curve.max_boiling_k == 0.0 {
             return 0.0;
         }
         let p = f64::from(pressure_pa).clamp(MIN_CC_PRESSURE_PA, MAX_CC_PRESSURE_PA);
@@ -243,6 +250,7 @@ fn scan_phase_candidates(
         return Vec::new();
     };
     let mut out = Vec::new();
+    let remainders = state.remainders(coord);
     for index in 0..CHUNK_VOLUME {
         let local = LocalPos::from_index(index);
         let voxel = chunk.get(local);
@@ -258,11 +266,19 @@ fn scan_phase_candidates(
             out.push(local);
             continue;
         }
-        let t_k = voxel_exact_temperature_k(&voxel, state, coord, local, materials);
         let t_melt = f64::from(def.melting_point);
+        if phase == VoxelPhase::Solid && t_melt <= 0.0 {
+            continue;
+        }
+        let mass = state.mass_in_phase(phase, def, voxel.fluid_level, coord, local);
+        let t_k = exact_kelvin(
+            voxel.temperature_kelvin(),
+            remainders.map_or(0.0, |energy| energy[index]),
+            mass * f64::from(def.specific_heat),
+        );
         let needs_check = match phase {
             VoxelPhase::Vacuum => false,
-            VoxelPhase::Solid => t_melt > 0.0 && t_k > t_melt,
+            VoxelPhase::Solid => t_k > t_melt,
             VoxelPhase::Liquid => {
                 if t_melt > 0.0 && t_k < t_melt {
                     true
@@ -274,6 +290,14 @@ fn scan_phase_candidates(
                 }
             }
             VoxelPhase::Gas => {
+                // Allow one rounding step for interpolation near the upper knot.
+                if cc_table
+                    .entries
+                    .get(usize::from(species))
+                    .is_none_or(|curve| t_k >= f64::from(curve.max_boiling_k.next_up()))
+                {
+                    continue;
+                }
                 let world_pos = coord.to_world_pos(local);
                 let p_pa = effective_local_pressure_pa(world, world_pos, &voxel);
                 let t_boil = f64::from(cc_table.boiling_point_k(species, p_pa));
@@ -325,7 +349,7 @@ fn apply_voxel_phase_change(
         let Some(def) = materials.get(species) else {
             break;
         };
-        let mass = voxel_mass_kg(&voxel, state, coord, local, materials);
+        let mass = state.mass_in_phase(phase, def, voxel.fluid_level, coord, local);
         let cap = mass * f64::from(def.specific_heat);
         if mass <= 0.0 || cap <= 0.0 {
             break;
@@ -340,7 +364,7 @@ fn apply_voxel_phase_change(
             def,
             mass,
             cap,
-            t_exact: voxel_exact_temperature_k(&voxel, state, coord, local, materials),
+            t_exact: state.temperature_with_capacity(&voxel, coord, local, cap),
             latent: read_chunk_latent_heat_j(world, coord, local),
             t_melt: f64::from(def.melting_point),
             t_boil: f64::from(cc_table.boiling_point_k(species, p_local)),

@@ -6,7 +6,7 @@
 //!
 //! ```text
 //! word 0            chunk_count
-//! word 1            hash_capacity (power of two, 0 when the scene is empty)
+//! word 1            hash_capacity (power of two, possibly retained when empty)
 //! word 2            hash_base     (word index of the chunk hash table)
 //! word 3            payload_base  (word index of the S64 payload)
 //! word 4..7         scene AABB min voxel `[x, y, z]` (`i32` bits, inclusive)

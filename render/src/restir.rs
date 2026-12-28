@@ -18,7 +18,7 @@ mod emitters;
 use bytemuck::{Pod, Zeroable, bytes_of, cast_slice};
 use cosmos_core::coord::{CHUNK_SIZE, ChunkCoord, LocalPos};
 use cosmos_core::voxel::MaterialId;
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::material_gpu::MaterialGpu;
 use crate::s64::{S64, S64Lod};
@@ -452,12 +452,6 @@ fn exposed_face_mask_for_uniform_leaf(s64: &S64, origin: [u8; 3], palette: &[Mat
 /// Extract all exposed emissive voxels (and clustered uniform `4x4x4` emissive
 /// leaves) from a single L2 [`S64`] chunk.
 #[must_use]
-#[expect(
-    clippy::cast_possible_truncation,
-    clippy::cast_possible_wrap,
-    clippy::cast_precision_loss,
-    reason = "CHUNK_SIZE is 32 and resident L2 chunk coordinates sit within +/-256 m of camera"
-)]
 pub fn extract_chunk_emissives(
     coord: ChunkCoord,
     s64: &S64,
@@ -466,17 +460,46 @@ pub fn extract_chunk_emissives(
     if s64.lod_level() != S64Lod::L2 || !palette.iter().any(is_emissive_material) {
         return Vec::new();
     }
+    chunk_lighting(coord, s64, palette).emitters
+}
 
+#[derive(Default)]
+struct ChunkLighting {
+    emitters: Vec<RawEmissiveVoxel>,
+    has_crystals: bool,
+}
+
+// Discover both kinds of light transport in a single walk of the
+// occupied leaves. Only L2 can emit, but any LOD can transmit.
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_possible_wrap,
+    clippy::cast_precision_loss,
+    reason = "CHUNK_SIZE is 32 and resident L2 chunk coordinates sit within +/-256 m of camera"
+)]
+fn chunk_lighting(coord: ChunkCoord, s64: &S64, palette: &[MaterialGpu]) -> ChunkLighting {
+    if s64.lod_level() != S64Lod::L2 {
+        return ChunkLighting {
+            has_crystals: s64.any_dominant_material(|id| {
+                palette
+                    .get(usize::from(id))
+                    .is_some_and(MaterialGpu::is_transparent_crystal)
+            }),
+            ..ChunkLighting::default()
+        };
+    }
     let chunk_axis = CHUNK_SIZE as i32;
     let base_x = coord.x * chunk_axis;
     let base_y = coord.y * chunk_axis;
     let base_z = coord.z * chunk_axis;
     let mut out = Vec::new();
+    let mut has_crystals = false;
 
     s64.visit_l2_occupied(|local, mat, is_uniform| {
         let Some(entry) = palette.get(usize::from(mat)) else {
             return;
         };
+        has_crystals |= entry.is_transparent_crystal();
         if !is_emissive_material(entry) {
             return;
         }
@@ -516,7 +539,10 @@ pub fn extract_chunk_emissives(
         }
     });
 
-    out
+    ChunkLighting {
+        emitters: out,
+        has_crystals,
+    }
 }
 
 /// Extract emissive voxels across every resident chunk in a packed `scene_words`
@@ -526,16 +552,34 @@ pub fn extract_scene_words_emissives(
     scene_words: &[u32],
     palette: &[MaterialGpu],
 ) -> FxHashMap<ChunkCoord, Vec<RawEmissiveVoxel>> {
+    if !palette.iter().any(is_emissive_material) {
+        return FxHashMap::default();
+    }
+    scene_lighting(scene_words, palette, |_| {})
+}
+
+fn scene_lighting(
+    scene_words: &[u32],
+    palette: &[MaterialGpu],
+    mut crystal_chunk: impl FnMut(ChunkCoord),
+) -> FxHashMap<ChunkCoord, Vec<RawEmissiveVoxel>> {
     let mut map = FxHashMap::default();
-    if scene_words.is_empty() || !palette.iter().any(is_emissive_material) {
+    if scene_words.is_empty()
+        || !palette
+            .iter()
+            .any(|entry| is_emissive_material(entry) || entry.is_transparent_crystal())
+    {
         return map;
     }
     let view = SceneView::new(scene_words);
     view.for_each_chunk(|coord, offset| {
         let s64 = view.extract_chunk_s64(offset);
-        let lights = extract_chunk_emissives(coord, &s64, palette);
-        if !lights.is_empty() {
-            map.insert(coord, lights);
+        let lighting = chunk_lighting(coord, &s64, palette);
+        if lighting.has_crystals {
+            crystal_chunk(coord);
+        }
+        if !lighting.emitters.is_empty() {
+            map.insert(coord, lighting.emitters);
         }
     });
     map
@@ -634,6 +678,7 @@ pub fn sample_alias_table(lights: &[EmissiveLightGpu], u: f32) -> Option<usize> 
 #[derive(Debug)]
 pub struct GpuLightTable {
     sources: emitters::Emitters,
+    crystal_chunks: FxHashSet<ChunkCoord>,
     packed_lights: Vec<EmissiveLightGpu>,
     total_emissive_power: f32,
     emissive_aabb_min_max_flux: [f32; 4],
@@ -654,6 +699,7 @@ impl GpuLightTable {
         let buffer = Self::create_buffer(device, cap);
         Self {
             sources: emitters::Emitters::default(),
+            crystal_chunks: FxHashSet::default(),
             packed_lights: Vec::new(),
             total_emissive_power: 0.0,
             emissive_aabb_min_max_flux: [0.0; 4],
@@ -679,19 +725,33 @@ impl GpuLightTable {
 
     /// Update extracted emissive voxels for a single chunk.
     pub fn upsert_chunk(&mut self, coord: ChunkCoord, s64: &S64, palette: &[MaterialGpu]) {
-        let extracted = extract_chunk_emissives(coord, s64, palette);
-        self.sources.replace_chunk(coord, extracted, palette);
+        let lighting = chunk_lighting(coord, s64, palette);
+        if lighting.has_crystals {
+            self.crystal_chunks.insert(coord);
+        } else {
+            self.crystal_chunks.remove(&coord);
+        }
+        self.sources
+            .replace_chunk(coord, lighting.emitters, palette);
     }
 
     /// Remove all emissive voxels belonging to the chunk.
     pub fn remove_chunk(&mut self, coord: ChunkCoord) {
+        self.crystal_chunks.remove(&coord);
         self.sources.remove_chunk(coord);
     }
 
     /// Replace all chunk emissive records by scanning packed scene words.
     pub fn rebuild_from_scene_words(&mut self, scene_words: &[u32], palette: &[MaterialGpu]) {
-        self.sources
-            .replace_scene(extract_scene_words_emissives(scene_words, palette), palette);
+        self.crystal_chunks.clear();
+        let lights = scene_lighting(scene_words, palette, |coord| {
+            self.crystal_chunks.insert(coord);
+        });
+        self.sources.replace_scene(lights, palette);
+    }
+
+    pub(crate) fn has_crystals(&self) -> bool {
+        !self.crystal_chunks.is_empty()
     }
 
     /// Rebuild and upload the GPU light table buffer if dirty, and refresh the

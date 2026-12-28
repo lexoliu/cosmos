@@ -203,22 +203,32 @@ struct SceneSample {
     fill: f32,
 }
 
-/// Cache the absolute u32 address of the chunk for the march. Hash slots
-/// use S64 offsets relative to the payload, so resolve the base only on a miss.
+// Diffuse rays often take several steps in a mixed 4×4×4 leaf. Keep
+// its payload address and uniform-octant mask in those kernels only.
+// Long refractive paths need the registers for their interface state.
+override CACHE_MIXED_LEAVES: bool = false;
+
+/// Cache the absolute u32 address of the chunk for the march.
 struct ChunkCache {
     coord: vec3<i32>,
     address: u32,
+    leaf_key: u32,
+    payload: u32,
+    uniform_bits: u32,
 }
 
 fn empty_chunk_cache() -> ChunkCache {
     // A signed voxel coordinate shifted right by five can never reach i32::MAX.
-    return ChunkCache(vec3<i32>(0x7FFFFFFF), SCENE_NO_CHUNK);
+    return ChunkCache(vec3<i32>(0x7FFFFFFF), SCENE_NO_CHUNK, SCENE_NO_CHUNK, 0u, 0u);
 }
 
 fn cached_chunk_address(world: vec3<i32>, cache: ptr<function, ChunkCache>) -> u32 {
     let coord = scene_chunk_of(world);
     if (any(coord != (*cache).coord)) {
         (*cache).coord = coord;
+        if (CACHE_MIXED_LEAVES) {
+            (*cache).leaf_key = SCENE_NO_CHUNK;
+        }
         let offset = chunk_payload_offset(coord);
         let address = scene_payload_base() + offset * 2u;
         (*cache).address = select(address, SCENE_NO_CHUNK, offset == SCENE_NO_CHUNK);
@@ -226,10 +236,30 @@ fn cached_chunk_address(world: vec3<i32>, cache: ptr<function, ChunkCache>) -> u
     return (*cache).address;
 }
 
-/// Decode one sample of a resident chunk at `max(stored_lod, min_lod)`.
-/// Uses unsigned bit shifts/masks on `local in [0, 31]^3` and single-word
-/// `scene_words` fetches wherever only one 32-bit half is needed.
-fn sample_chunk_lod(address: u32, local: vec3<i32>, min_lod: u32) -> SceneSample {
+fn sample_mixed_leaf(payload: u32, uniform_bits: u32, local: vec3<i32>) -> SceneSample {
+    let lx = u32(local.x);
+    let ly = u32(local.y);
+    let lz = u32(local.z);
+    let voxel_index = (lx & 3u) | ((ly & 3u) << 2u) | ((lz & 3u) << 4u);
+    let material = scene_lane(payload, voxel_index);
+    // The upper half of the descriptor records x,y,z uniform octants.
+    // Only vacuum and continuous water can skip voxel-local evaluation.
+    // Partial liquids are palette indirections, never the raw water ID.
+    let octant = ((lx >> 1u) & 1u) | (ly & 2u) | ((lz & 2u) << 1u);
+    let uniform_block = (uniform_bits & (0x10000u << octant)) != 0u;
+    let skip = uniform_block && (material == 0u || material == params.water_material_id);
+    return SceneSample(material, select(1, 2, skip), 1.0);
+}
+
+/// Decode at max(stored_lod, min_lod) for a voxel local to this chunk.
+fn sample_chunk_lod(address: u32, local: vec3<i32>, min_lod: u32,
+                    cache: ptr<function, ChunkCache>) -> SceneSample {
+    // A chunk has eight leaves per axis. The key is invalidated on a
+    // chunk crossing and may never override a coarser requested LOD.
+    let key = dot(vec3<u32>(local) >> vec3<u32>(2u), vec3<u32>(1u, 8u, 64u));
+    if (CACHE_MIXED_LEAVES && min_lod == SCENE_LOD_L2 && (*cache).leaf_key == key) {
+        return sample_mixed_leaf((*cache).payload, (*cache).uniform_bits, local);
+    }
     let hx = scene_words[address];
     let root_mask = hx & 0xFFu;
     if (root_mask == 0u) {
@@ -299,15 +329,12 @@ fn sample_chunk_lod(address: u32, local: vec3<i32>, min_lod: u32) -> SceneSample
     }
 
     let payload = leaves_start + 2u * (leaf_count + desc_lo);
-    let voxel_index = (lx & 3u) | ((ly & 3u) << 2u) | ((lz & 3u) << 4u);
-    let material = scene_lane(payload, voxel_index);
-    // The upper half of the descriptor records x,y,z uniform octants.
-    // Only vacuum and continuous water can skip voxel-local evaluation.
-    // Partial liquids are palette indirections, never the raw water ID.
-    let octant = ((lx >> 1u) & 1u) | (ly & 2u) | ((lz & 2u) << 1u);
-    let uniform_block = (desc_hi & (0x10000u << octant)) != 0u;
-    let skip = uniform_block && (material == 0u || material == params.water_material_id);
-    return SceneSample(material, select(1, 2, skip), 1.0);
+    if (CACHE_MIXED_LEAVES) {
+        (*cache).leaf_key = key;
+        (*cache).payload = payload;
+        (*cache).uniform_bits = desc_hi;
+    }
+    return sample_mixed_leaf(payload, desc_hi, local);
 }
 
 /// Sample the scene at a world voxel with LOD floor `min_lod`, reusing `cache`.
@@ -321,7 +348,7 @@ fn sample_scene_cached_lod(
         return SceneSample(0u, SCENE_CHUNK_AXIS, 1.0);
     }
     let local = world & vec3<i32>(SCENE_CHUNK_AXIS - 1);
-    let sample = sample_chunk_lod(address, local, min_lod);
+    let sample = sample_chunk_lod(address, local, min_lod, cache);
     if (sample.material >= params.first_liquid_layer) {
         // Render-only liquid entries store the optical material and negative
         // occupied height. Game probes always return the original species.
@@ -857,6 +884,19 @@ fn default_face_normal(dir: vec3<f32>, step_sign: vec3<i32>) -> vec3<i32> {
     return vec3<i32>(0, 0, -step_sign.z);
 }
 
+// Keep the same X/Y/Z tie order as the terrain grid. A vector update
+// lets lanes crossing different faces advance together.
+fn advance_foliage(sub: ptr<function, vec3<i32>>, p: ptr<function, vec3<f32>>,
+                    times: ptr<function, vec3<f32>>, delta: vec3<f32>, step_p: vec3<f32>,
+                    normal: vec3<i32>, resolution: i32) -> bool {
+    let axes = normal != vec3<i32>(0);
+    *times += select(vec3<f32>(0.0), delta, axes);
+    *sub -= normal;
+    *p += select(vec3<f32>(0.0), step_p, axes);
+    // A negative subcell index also falls outside the unsigned range.
+    return all(vec3<u32>(*sub) < vec3<u32>(u32(resolution)));
+}
+
 /// Exact division-free Amanatides-Woo micro-DDA through an 8x8x8 porous foliage voxel.
 /// Returns a hit on the first solid leaf micro-voxel, or a miss if the ray
 /// passes cleanly through open air gaps inside the voxel.
@@ -927,42 +967,14 @@ fn trace_foliage_voxel_hit(
             return RayHit(true, voxel, hit_n, vec3<f32>(hit_n), t_curr, material, SCENE_NO_BODY);
         }
 
-        if (t_axis.x <= t_axis.y && t_axis.x <= t_axis.z) {
-            t_curr = max(t_axis.x, t_curr);
-            if (t_curr > max_distance) {
-                break;
-            }
-            t_axis.x += t_delta.x;
-            sub.x += step_sign.x;
-            p.x += step_p.x;
-            sub_n = vec3<i32>(-step_sign.x, 0, 0);
-            if (sub.x < 0 || sub.x >= FOLIAGE_SUB_RES) {
-                break;
-            }
-        } else if (t_axis.y <= t_axis.z) {
-            t_curr = max(t_axis.y, t_curr);
-            if (t_curr > max_distance) {
-                break;
-            }
-            t_axis.y += t_delta.y;
-            sub.y += step_sign.y;
-            p.y += step_p.y;
-            sub_n = vec3<i32>(0, -step_sign.y, 0);
-            if (sub.y < 0 || sub.y >= FOLIAGE_SUB_RES) {
-                break;
-            }
-        } else {
-            t_curr = max(t_axis.z, t_curr);
-            if (t_curr > max_distance) {
-                break;
-            }
-            t_axis.z += t_delta.z;
-            sub.z += step_sign.z;
-            p.z += step_p.z;
-            sub_n = vec3<i32>(0, 0, -step_sign.z);
-            if (sub.z < 0 || sub.z >= FOLIAGE_SUB_RES) {
-                break;
-            }
+        let next = min(t_axis.x, min(t_axis.y, t_axis.z));
+        t_curr = max(next, t_curr);
+        if (t_curr > max_distance) {
+            break;
+        }
+        sub_n = crossing_normal(next, t_axis, dir > vec3<f32>(0.0));
+        if (!advance_foliage(&sub, &p, &t_axis, t_delta, step_p, sub_n, FOLIAGE_SUB_RES)) {
+            break;
         }
     }
 
@@ -978,7 +990,6 @@ fn canopy_extinction(absorption: vec3<f32>, opacity: f32) -> vec3<f32> {
 }
 
 
-/// March a shadow ray through a 4x4x4 porous foliage voxel, returning RGB
 /// Integrated optical depth through the solid part of one porous voxel.
 fn foliage_optical_depth(
     voxel: vec3<i32>,
@@ -1037,7 +1048,8 @@ fn foliage_optical_depth(
     var solid_dist = 0.0;
 
     for (var s = 0u; s < FOLIAGE_SHADOW_SUB_MAX_STEPS; s += 1u) {
-        let t_next = max(min(t_axis.x, min(t_axis.y, t_axis.z)), t_curr);
+        let next = min(t_axis.x, min(t_axis.y, t_axis.z));
+        let t_next = max(next, t_curr);
         let seg_end = min(t_next, max_distance);
         if (foliage_micro_solid_at(p, threshold)) {
             solid_dist += max(seg_end - t_curr, 0.0);
@@ -1051,27 +1063,9 @@ fn foliage_optical_depth(
         }
         t_curr = t_next;
 
-        if (t_axis.x <= t_axis.y && t_axis.x <= t_axis.z) {
-            t_axis.x += t_delta.x;
-            sub.x += step_sign.x;
-            p.x += step_p.x;
-            if (sub.x < 0 || sub.x >= FOLIAGE_SHADOW_SUB_RES) {
-                break;
-            }
-        } else if (t_axis.y <= t_axis.z) {
-            t_axis.y += t_delta.y;
-            sub.y += step_sign.y;
-            p.y += step_p.y;
-            if (sub.y < 0 || sub.y >= FOLIAGE_SHADOW_SUB_RES) {
-                break;
-            }
-        } else {
-            t_axis.z += t_delta.z;
-            sub.z += step_sign.z;
-            p.z += step_p.z;
-            if (sub.z < 0 || sub.z >= FOLIAGE_SHADOW_SUB_RES) {
-                break;
-            }
+        let normal = crossing_normal(next, t_axis, dir > vec3<f32>(0.0));
+        if (!advance_foliage(&sub, &p, &t_axis, t_delta, step_p, normal, FOLIAGE_SHADOW_SUB_RES)) {
+            break;
         }
     }
 

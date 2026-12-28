@@ -3145,7 +3145,9 @@ mod tests {
             client.held_movement.forward = true;
             client.held_movement.jump = jump;
             let mut previous = None;
-            for _ in 0..120 {
+            let mut landing = None;
+            let mut lifted = false;
+            for _ in 0..180 {
                 client.advance_player_body(1.0 / 60.0);
                 let body = client.player_body.unwrap();
                 let camera = client.camera.unwrap();
@@ -3160,16 +3162,25 @@ mod tests {
                     );
                 }
                 previous = Some(pos);
-                if body.is_on_ground() && body.voxel().x <= bank.x {
-                    break;
+                if let Some(floor) = landing {
+                    // Let go halfway up the next riser. Keeping the swim
+                    // key held cannot start another jump or arrest the fall.
+                    if pos.y > floor + 0.4 {
+                        lifted = true;
+                        client.held_movement.forward = false;
+                    }
+                } else if body.is_on_ground() && body.voxel().x <= bank.x {
+                    assert_eq!(body.voxel().y, bank.y + 1);
+                    landing = Some(pos.y);
                 }
             }
             let body = client.player_body.unwrap();
+            let floor = landing.expect("walked out onto the sand");
+            assert!(lifted && body.is_on_ground(), "jump={jump}: {body:?}");
             assert!(
-                body.is_on_ground() && body.voxel().x <= bank.x,
-                "jump={jump}: {body:?}"
+                (body.world_position_dvec3().y - floor).abs() < 0.001,
+                "{body:?}"
             );
-            assert_eq!(body.voxel().y, bank.y + 1);
         }
     }
 

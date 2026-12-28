@@ -726,8 +726,8 @@ def compute_affected_scope(
     crates_shards = []
     for label, packages, count in (
         ("crates", other, 2 if len(other) >= 4 else 1),
-        ("render", graphics, 4),
-        ("presentation", presentation, 4),
+        ("render", graphics, 6),
+        ("presentation", presentation, 2),
     ):
         commands = member_commands(packages)
         if not commands:

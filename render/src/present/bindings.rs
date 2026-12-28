@@ -64,6 +64,77 @@ fn bind<const N: usize>(
     })
 }
 
+// The two G-buffer phases alternate at a fixed allocation size. Compare
+// handles, not the active viewport or the bytes written into a buffer.
+// Callers of TemporalUpscaler can replace inputs without resizing.
+#[derive(Debug)]
+pub struct HistoryBindings<const N: usize> {
+    label: &'static str,
+    layout: wgpu::BindGroupLayout,
+    slots: [Option<BoundFrame<N>>; 2],
+}
+
+#[derive(Debug)]
+struct BoundFrame<const N: usize> {
+    views: [wgpu::TextureView; N],
+    buffer: wgpu::Buffer,
+    group: wgpu::BindGroup,
+}
+
+impl<const N: usize> HistoryBindings<N> {
+    pub(crate) const fn new(label: &'static str, layout: wgpu::BindGroupLayout) -> Self {
+        Self {
+            label,
+            layout,
+            slots: [None, None],
+        }
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.slots = [None, None];
+    }
+
+    pub(crate) fn get<'a, const M: usize>(
+        &mut self,
+        device: &wgpu::Device,
+        views: [&'a wgpu::TextureView; N],
+        buffer: &'a wgpu::Buffer,
+        entries: impl FnOnce(
+            [wgpu::BindingResource<'a>; N],
+            wgpu::BindingResource<'a>,
+        ) -> [(u32, wgpu::BindingResource<'a>); M],
+    ) -> &wgpu::BindGroup {
+        let index = self
+            .slots
+            .iter()
+            .position(|slot| {
+                slot.as_ref()
+                    .is_some_and(|s| s.views.each_ref() == views && &s.buffer == buffer)
+            })
+            .unwrap_or_else(|| {
+                // Recycle the older set only when the inputs change.
+                self.slots.swap(0, 1);
+                self.slots[0] = None;
+                0
+            });
+        &self.slots[index]
+            .get_or_insert_with(|| BoundFrame {
+                views: views.map(Clone::clone),
+                buffer: buffer.clone(),
+                group: bind(
+                    device,
+                    self.label,
+                    &self.layout,
+                    entries(
+                        views.map(wgpu::BindingResource::TextureView),
+                        buffer.as_entire_binding(),
+                    ),
+                ),
+            })
+            .group
+    }
+}
+
 impl ComputePresenter {
     pub(super) fn prepare_scene_bindings(&mut self, device: &wgpu::Device) {
         let buffers = [

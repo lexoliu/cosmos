@@ -83,6 +83,26 @@ fn publish_body(
     view.set_eye_offset(eye.x, eye.y, eye.z);
 }
 
+/// Keep the grid pose and view in the same gravity frame across prediction,
+/// server corrections and swim strokes.
+fn publish_remote<'a>(
+    session: &crate::ingame::InGameSession,
+    camera: &'a mut Option<CameraState>,
+) -> &'a mut CameraState {
+    let feet = session.player_position();
+    let view = camera.get_or_insert_with(|| CameraState::from_spawn(feet));
+    let up = glam::I64Vec3::from_array(session.active_planet().radial_up_step(feet)).as_vec3();
+    let previous = (view.frame * glam::Vec3::Y).round();
+    if previous != up {
+        // Each grid step preserves the tangent frame or crosses a cardinal face.
+        view.frame = (glam::Quat::from_rotation_arc(previous, up) * view.frame).normalize();
+    }
+    let eye = session.eye_offset();
+    view.set_position(feet);
+    view.set_eye_offset(eye.x, eye.y, eye.z);
+    view
+}
+
 fn apply_respawn(
     session: &mut crate::ingame::InGameSession,
     camera: &mut Option<CameraState>,
@@ -199,6 +219,7 @@ pub struct ClientRuntime {
     /// position is the server's.
     player_body: Option<PlayerBody>,
     held_movement: HeldMovement,
+    remote_stride: RemoteStride,
     held_flight: HeldFlightInput,
     primary_held: bool,
     jump_double_tap: DoubleTapDetector,
@@ -221,6 +242,50 @@ pub struct ClientRuntime {
     last_frame_started_at: Option<Instant>,
     smoothed_fps: f32,
     last_window_title: String,
+}
+
+/// Pace whole-metre inputs independently of OS repeat and display refresh.
+#[derive(Debug, Default)]
+struct RemoteStride {
+    remaining_m: f64,
+    lateral_share: f32,
+}
+
+impl RemoteStride {
+    fn advance(&mut self, intent: MoveIntent, dt: f32) -> Option<CameraMove> {
+        let travel = f64::from(cosmos::actors::player_profile().movement.speed) * f64::from(dt);
+        let axes = glam::Vec2::new(intent.right, intent.forward);
+        if axes == glam::Vec2::ZERO {
+            self.remaining_m = (self.remaining_m - travel).max(0.0);
+            self.lateral_share = 0.0;
+            return None;
+        }
+        // The first press responds immediately. Charge a full stride even
+        // against a wall, so a held direction retries after surfacing.
+        self.remaining_m =
+            f64::mul_add(travel, -f64::from(axes.length().min(1.0)), self.remaining_m);
+        if self.remaining_m >= 0.0 {
+            return None;
+        }
+        self.remaining_m += 1.0;
+        // The existing input stream carries one axis per step. Interleave
+        // diagonals in proportion to stick travel without doubling speed.
+        self.lateral_share += axes.x.abs() / (axes.x.abs() + axes.y.abs());
+        if self.lateral_share >= 1.0 {
+            self.lateral_share -= 1.0;
+            Some(if axes.x > 0.0 {
+                CameraMove::Right
+            } else {
+                CameraMove::Left
+            })
+        } else {
+            Some(if axes.y > 0.0 {
+                CameraMove::Forward
+            } else {
+                CameraMove::Backward
+            })
+        }
+    }
 }
 
 /// Movement keys held down right now.
@@ -506,7 +571,6 @@ enum InputAction {
     OpenChat,
     ToggleScriptEditor,
     TogglePauseMenu,
-    Move(CameraMove),
     SelectQuickbar(usize),
     ReturnToMenu,
     Exit,
@@ -544,6 +608,7 @@ impl ClientRuntime {
             world_tick_remainder: Duration::ZERO,
             player_body: None,
             held_movement: HeldMovement::default(),
+            remote_stride: RemoteStride::default(),
             held_flight: HeldFlightInput::default(),
             primary_held: false,
             jump_double_tap: DoubleTapDetector::default(),
@@ -805,25 +870,7 @@ impl ClientRuntime {
 
         let x = gamepad.value(Axis::LeftStickX);
         let y = gamepad.value(Axis::LeftStickY);
-        if !session.is_remote() {
-            self.held_movement.set_stick(x, y);
-            return;
-        }
-        // The network transports whole cardinal steps.
-        if self.frame_index.is_multiple_of(8) {
-            let movement = if y >= 0.6 {
-                CameraMove::Forward
-            } else if y <= -0.6 {
-                CameraMove::Backward
-            } else if x <= -0.6 {
-                CameraMove::Left
-            } else if x >= 0.6 {
-                CameraMove::Right
-            } else {
-                return;
-            };
-            self.move_remote_player(movement);
-        }
+        self.held_movement.set_stick(x, y);
     }
 
     fn apply_pause_menu_action(&mut self, event_loop: &ActiveEventLoop, action: PauseMenuAction) {
@@ -902,8 +949,7 @@ impl ClientRuntime {
         if self.pause_menu_visible
             && matches!(
                 action,
-                InputAction::Move(_)
-                    | InputAction::BreakTarget
+                InputAction::BreakTarget
                     | InputAction::InteractTarget
                     | InputAction::SelectQuickbar(_)
                     | InputAction::QuickbarNext
@@ -938,7 +984,6 @@ impl ClientRuntime {
                 }
             }
             InputAction::ToggleScriptEditor => self.toggle_script_editor(),
-            InputAction::Move(movement) => self.move_remote_player(movement),
             InputAction::SelectQuickbar(slot) => {
                 if let AppScreen::InGame(session) = &mut self.app.screen {
                     session.select_slot(slot);
@@ -992,27 +1037,6 @@ impl ClientRuntime {
                         .apply_probe(crate::ingame::InteractionProbeResult { hit: Some(target) });
                 }
             }
-        }
-    }
-
-    fn move_remote_player(&mut self, movement: CameraMove) {
-        // Remote only. A local session walks its continuous body from
-        // held-key state in `advance_player_body`; going through this
-        // path as well would fight it, snapping the player back onto
-        // the voxel lattice one cardinal step at a time.
-        if let AppScreen::InGame(session) = &mut self.app.screen {
-            if !session.is_remote() {
-                return;
-            }
-            let direction = self.camera.map_or_else(
-                || CameraState::from_spawn(session.player_position()).direction(movement),
-                |camera| camera.direction(movement),
-            );
-            let _ = session.move_player(direction);
-            self.render_bridge.sync_session(session);
-        }
-        if let (Some(camera), AppScreen::InGame(session)) = (&mut self.camera, &self.app.screen) {
-            camera.set_position(session.player_position());
         }
     }
 
@@ -1240,12 +1264,7 @@ impl ClientRuntime {
         }
         session.finalize_remote_frame();
         self.render_bridge.sync_session(session);
-        let position = session.player_position();
-        if let Some(camera) = &mut self.camera {
-            camera.set_position(position);
-        } else {
-            self.camera = Some(CameraState::from_spawn(position));
-        }
+        publish_remote(session, &mut self.camera);
         self.app.complete_remote_loading();
         self.scene_uploaded = true;
     }
@@ -1808,6 +1827,7 @@ impl ClientRuntime {
 
     fn clear_held_inputs(&mut self) {
         self.held_movement = HeldMovement::default();
+        self.remote_stride = RemoteStride::default();
         self.held_flight = HeldFlightInput::default();
         self.release_primary();
         self.jump_double_tap.reset();
@@ -1837,6 +1857,8 @@ impl ClientRuntime {
         if session.is_remote() {
             self.player_body = None;
             let intent = if inputs_locked
+                || self.hud_overlay.show_build_tools
+                || self.hud_overlay.show_achievements
                 || session.chat().is_open()
                 || session.input_focus() != InputFocus::PlayerMovement
             {
@@ -1844,7 +1866,16 @@ impl ClientRuntime {
             } else {
                 self.held_movement.intent(0.0)
             };
+            let previous = session.player_position();
             session.advance_remote_swim(intent, frame_seconds);
+            if let Some(movement) = self.remote_stride.advance(intent, frame_seconds) {
+                let direction = publish_remote(session, &mut self.camera).direction(movement);
+                session.move_player(direction);
+            }
+            if previous != session.player_position() {
+                publish_remote(session, &mut self.camera);
+                self.render_bridge.sync_session(session);
+            }
             return;
         }
         if session.input_focus() == InputFocus::FlightControl {
@@ -2216,15 +2247,10 @@ impl ClientRuntime {
         };
         gpu.presenter.set_delta_time_s(frame_dt);
         gpu.presenter.set_time_s(self.render_time_s);
-        if let (Some(camera), AppScreen::InGame(session)) = (&mut self.camera, &self.app.screen) {
-            // Local sessions get their camera from the player body, which has
-            // sub-voxel precision; only a remote session's position comes from
-            // the session itself.
-            if session.is_remote() {
-                camera.set_position(session.player_position());
-                let eye = session.eye_offset();
-                camera.set_eye_offset(eye.x, eye.y, eye.z);
-            }
+        if let AppScreen::InGame(session) = &self.app.screen
+            && session.is_remote()
+        {
+            publish_remote(session, &mut self.camera);
         }
         if let Some(camera) = self.camera {
             apply_camera(&mut gpu.presenter, camera)
@@ -2555,16 +2581,6 @@ fn resolve_in_game_key_action_with_controls(
         .matches_key(key)
     {
         return InputAction::ToggleScriptEditor;
-    }
-    for (binding_action, camera_move) in [
-        (BindingAction::MoveForward, CameraMove::Forward),
-        (BindingAction::MoveBackward, CameraMove::Backward),
-        (BindingAction::MoveLeft, CameraMove::Left),
-        (BindingAction::MoveRight, CameraMove::Right),
-    ] {
-        if controls.binding(binding_action).matches_key(key) {
-            return InputAction::Move(camera_move);
-        }
     }
     if let Key::Character(text) = key
         && text.len() == 1
@@ -3254,6 +3270,85 @@ mod tests {
         assert!(session.survival_environment().breathable_gas);
         assert_eq!(body.voxel().y, start.y + 4);
         assert!(body.voxel().z < start.z - 4);
+    }
+
+    #[test]
+    fn remote_bank_exit_keeps_held_input_and_the_view_in_the_surface_frame() {
+        use crate::app::{
+            AppScreen,
+            tests::{test_app, test_session},
+        };
+        use cosmos_core::{direction::Direction, identity::IdentityCode, voxel::Voxel};
+        use cosmos_net::ClientPacket;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let mut app = test_app(tmp.path());
+        let mut session = test_session(&app);
+        session.configure_as_remote_client(IdentityCode::from_bytes([3; 8]));
+        let planet = session.active_planet().clone();
+        let water = session.materials().id_of("water").unwrap();
+        let stone = Voxel::solid(session.materials().id_of("stone").unwrap());
+        app.screen = AppScreen::InGame(session);
+        let mut client = super::ClientRuntime::new(app);
+        for (up, rate) in Direction::all()
+            .into_iter()
+            .zip([30_u16, 60, 120, 30, 60, 120])
+        {
+            let AppScreen::InGame(session) = &mut client.app.screen else {
+                panic!()
+            };
+            let start = up.surface_offset(planet.center, 0, planet.radius, 0);
+            session.teleport_player_to(start);
+            let camera = super::publish_remote(session, &mut client.camera);
+            let direction = camera.direction(super::CameraMove::Forward);
+            let (x, y, z) = direction.offset();
+            let forward = glam::IVec3::new(x, y, z).as_vec3();
+            assert!(camera.view_axes().2.dot(forward) > 0.9);
+            assert_ne!(direction, up);
+            assert_ne!(direction, up.opposite());
+            let at = |d, h| up.surface_offset(direction.surface_offset(start, 0, d, 0), 0, h, 0);
+            for d in 0..=3 {
+                for h in -1..=4 {
+                    let voxel = if d == 0 && h <= 1 {
+                        Voxel::VACUUM.with_fluid(water, if h == 1 { 64 } else { u8::MAX })
+                    } else if d == 3 || (d != 0 && h <= 1) {
+                        stone
+                    } else {
+                        Voxel::VACUUM
+                    };
+                    session.world_mut().set_voxel_lazy(at(d, h), voxel);
+                }
+            }
+            client.held_movement.forward = true;
+            client.held_movement.jump = true;
+            for _ in 0..3 * rate {
+                client.advance_player_body(1.0 / f32::from(rate));
+            }
+            client.clear_held_inputs();
+            client.advance_player_body(1.0 / 60.0);
+            let AppScreen::InGame(session) = &mut client.app.screen else {
+                panic!()
+            };
+            assert_eq!(session.player_position(), at(2, 2), "{up:?}");
+            let camera = client.camera.unwrap();
+            assert_eq!(camera.position, session.player_position());
+            assert_eq!(camera.eye_offset, session.eye_offset().to_array());
+            let packets = session.drain_client_packets();
+            // One upward stroke plus 13.5 m of walking effort. The first
+            // step is immediate, even when the bank initially blocks it.
+            assert_eq!(packets.len(), 15, "{up:?}");
+            let moves = packets
+                .iter()
+                .map(|packet| {
+                    let ClientPacket::Input { direction, .. } = packet else {
+                        panic!()
+                    };
+                    *direction
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(moves.iter().filter(|&&dir| dir == up).count(), 1);
+            assert_eq!(moves.iter().filter(|&&dir| dir == direction).count(), 14);
+        }
     }
 
     #[test]

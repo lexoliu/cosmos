@@ -8,6 +8,7 @@
 // LUT for physically reddened sunset clouds. Steps are STBN-jittered.
 
 //!include "common/types.wgsl"
+//!include "common/radiance.wgsl"
 
 @group(0) @binding(0) var<uniform> params: Params;
 @group(0) @binding(1) var pos_depth_in: texture_2d<f32>;
@@ -39,14 +40,24 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
     let coord = vec2<i32>(gid.xy);
     let hdr = textureLoad(hdr_in, coord, 0);
-    var color = hdr.rgb;
+    var color = hdr;
     if (atmo.cloud_shell.w > 1e-4) {
         let depth = textureLoad(pos_depth_in, coord, 0).w;
         let view = view_ray(jittered_screen_uv(gid.xy));
-        let jitter = stbn_scalar(gid.xy, params.frame_index, 7u);
-        color = cloud_view(view, color, depth, clamp(params.cloud_steps, 16u, 64u), jitter);
+        // Stochastic extinction of the direct solar beam modulates every
+        // bloom octave. Integrate this small cone at fixed midpoints with
+        // the reference path's 128 steps. Other rays retain temporal jitter.
+        var ray = view;
+        var steps = clamp(params.cloud_steps, 16u, 64u);
+        var jitter = stbn_scalar(gid.xy, params.frame_index, 7u);
+        if (depth <= 0.0 && dot(view, sun_dir()) > CLOUD_SOLAR_COS) {
+            ray = solar_sample(view, sun_dir()).direction;
+            steps = 128u;
+            jitter = 0.5;
+        }
+        color = pack_scene(cloud_view(ray, scene_light(hdr), depth, steps, jitter));
     }
-    textureStore(hdr_out, coord, vec4<f32>(color, 1.0));
+    textureStore(hdr_out, coord, color);
 }
 
 // Shared directional illumination for secondary rays. The primary view

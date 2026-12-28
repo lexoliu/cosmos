@@ -164,48 +164,87 @@ fn froxel_depth_to_slice(depth_m: f32, count: u32) -> f32 {
     return (sqrt(norm) * f32(count - 1u) + 0.5) / f32(count);
 }
 
-// Integrate a limb-darkened solar disc over the projected square pixel.
-// A sub-pixel sun can straddle four pixels without covering their centres.
-fn solar_disc(view: vec3<f32>, sun: vec3<f32>, irradiance: vec3<f32>) -> vec3<f32> {
+// Zeroth and first moments of the limb-darkening law 0.4 + 0.6 mu,
+// integrated vertically in disc radii. Here mu² = extent² - y².
+fn solar_chord(y: f32, extent: f32) -> vec2<f32> {
+    let mu = sqrt(max(extent * extent - y * y, 0.0));
+    let limb = y * mu + extent * extent * asin(clamp(y / extent, -1.0, 1.0));
+    return vec2<f32>(0.4*y + 0.3*limb, 0.2*(y*y - mu*mu*mu));
+}
+
+struct SolarSample {
+    strength: f32,
+    direction: vec3<f32>,
+}
+
+// A subpixel sun can straddle four pixels without covering their centres.
+// Integrate the disc over the pixel and return the mean incoming direction
+// for extinction along the part of the pixel actually lit by the sun.
+fn solar_sample(view: vec3<f32>, sun: vec3<f32>) -> SolarSample {
     let pixel = tan(0.5 * radians(params.camera_fov_degrees)) / f32(params.height);
     let r = SUN_DISC_ANGULAR_RADIUS;
     let separation = view - sun;
-    let outside = r + 1.41421356 * pixel;
+    let outside = r + sqrt(2.0) * pixel;
+    let dark = SolarSample(0.0, view);
     if (dot(separation, separation) > outside * outside) {
-        return vec3<f32>(0.0);
+        return dark;
     }
+
+    // Project the pixel onto a plane through the sun, parallel to the
+    // screen. Its offsets p (in solar radii) lie on the disc wherever
+    // dot(p,p) - dot(p,s.xy)² <= 1. The ellipse matters at wide FOV.
+    // For secondary rays behind the camera use a local tangent plane.
     let basis = camera_basis();
-    let f = dot(view, basis[2]);
-    // Reflected and transmitted rays can point behind the camera. Project
-    // those onto a local tangent plane with the same pixel solid angle.
-    var half_width = pixel;
-    var p = vec2<f32>(length(separation), 0.0);
-    if (f > r) {
-        let d = view - sun * (f / dot(sun, basis[2]));
-        p = vec2<f32>(dot(d, basis[0]), dot(d, basis[1]));
-        half_width *= f;
+    let s = sun * basis;
+    let z = dot(view, basis[2]);
+    var half_width = pixel / r;
+    var p = vec2<f32>(length(separation) / r, 0.0);
+    var radius = vec2<f32>(1.0);
+    var shear = 0.0;
+    if (s.z > r && z > r) {
+        let offset = view * (s.z / z) - sun;
+        p = vec2<f32>(dot(offset, basis[0]), dot(offset, basis[1])) / r;
+        half_width *= s.z;
+        // Complete the square in y to find the centre and height
+        // of the chord for each given x.
+        let yy = 1.0 - s.y * s.y;
+        radius = vec2<f32>(sqrt(yy) / s.z, inverseSqrt(yy));
+        shear = s.x * s.y / yy;
     }
-    let lo = max(p - half_width, vec2<f32>(-r));
-    let hi = min(p + half_width, vec2<f32>(r));
-    if (any(hi <= lo)) {
-        return vec3<f32>(0.0);
+    let lo = max(p.x - half_width, -radius.x);
+    let hi = min(p.x + half_width, radius.x);
+    if (hi <= lo) {
+        return dark;
     }
-    // Integrate eight chords only for pixels touching the disc. Integrating
-    // in disc space keeps even a tiny sun visible. Mean limb factor = 0.8.
-    let dx = (hi.x - lo.x) * 0.125;
+    // Integrate eight chords only for pixels touching the disc.
+    let dx = (hi - lo) * 0.125;
     var flux = 0.0;
+    var moment = vec2<f32>(0.0);
     for (var i = 0u; i < 8u; i++) {
-        let x = lo.x + (f32(i) + 0.5) * dx;
-        let y = sqrt(max(r*r - x*x, 0.0));
-        let low = max(-y, lo.y);
-        let high = min(y, hi.y);
-        let mid = 0.5 * (low + high);
-        let mu = sqrt(max(y*y - mid*mid, 0.0)) / r;
-        let edge = (sqrt(max(y*y - low*low, 0.0)) + sqrt(max(y*y - high*high, 0.0))) / r;
-        flux += max(high - low, 0.0) * (0.4 + 0.1 * (4.0 * mu + edge));
+        let x = lo + (f32(i) + 0.5) * dx;
+        let u = x / radius.x;
+        let extent = sqrt(max(1.0 - u*u, 0.0));
+        let centre = x * shear;
+        let low = max(-extent, (p.y - centre - half_width) / radius.y);
+        let high = min(extent, (p.y - centre + half_width) / radius.y);
+        if (high > low) {
+            let m = solar_chord(high, extent) - solar_chord(low, extent);
+            flux += m.x;
+            moment += vec2<f32>(x * m.x, centre * m.x + radius.y * m.y);
+        }
     }
-    let mean = flux * dx / (4.0 * half_width * half_width);
-    return irradiance * (mean / (0.8 * SKY_PI * r*r));
+    if (flux <= 0.0) {
+        return dark;
+    }
+    // The mean limb factor across a complete disc is 0.8.
+    let mean = flux * radius.y * dx / (4.0 * half_width * half_width);
+    let offset = moment * (r / flux);
+    let incoming = normalize(sun + basis[0] * offset.x + basis[1] * offset.y);
+    return SolarSample(mean / (0.8 * SKY_PI * r*r), incoming);
+}
+
+fn solar_disc(view: vec3<f32>, sun: vec3<f32>, irradiance: vec3<f32>) -> vec3<f32> {
+    return irradiance * solar_sample(view, sun).strength;
 }
 
 fn sky_at(view_dir: vec3<f32>, up: vec3<f32>) -> vec3<f32> {

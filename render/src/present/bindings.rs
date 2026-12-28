@@ -51,7 +51,7 @@ pub(super) struct PostBindings {
     pub(super) composite: wgpu::BindGroup,
 }
 
-fn bind<const N: usize>(
+pub(super) fn bind<const N: usize>(
     device: &wgpu::Device,
     label: &str,
     layout: &wgpu::BindGroupLayout,

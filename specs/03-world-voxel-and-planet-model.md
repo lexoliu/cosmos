@@ -209,7 +209,7 @@ VoxelWorld {
 
 Operations: `get_chunk`, `get_chunk_mut`, `get_or_create_chunk`, `get_voxel(WorldPos)`, `set_voxel(WorldPos, Voxel)`, `remove_chunk`, `take_render_dirty()`, `take_storage_dirty()`.
 
-Setting a voxel sets the corresponding bit in the chunk's 512-bit `render_dirty` mask (enabling partial S64 subtree rebuilds and incremental GPU upload) and inserts the chunk into `storage_dirty`. When a chunk leaves the streaming radius, any `storage_dirty` state (including `ChunkBlockEntities` and `ChunkAgriData`) is flushed to `CHUNK_TABLE` in `redb` before eviction, and its backing `material` array returns to `ChunkPool` — modified or simulated chunks are never pinned permanently in RAM.
+Setting a voxel sets the corresponding bit in the chunk's 512-bit `render_dirty` mask (enabling partial S64 subtree rebuilds and incremental GPU upload) and inserts the chunk into `storage_dirty`. Before recycling a modified chunk's backing arrays in `ChunkPool`, retain a lossless packed snapshot in the world. A lookup restores that snapshot before considering procedural generation. The next terrain checkpoint includes changes outside the streaming radius together with resident edits and airborne fragments (spec 07).
 
 `VoxelWorld` is owned by exactly one thread — `cosmos-engine`'s authoritative game thread. All other consumers (render, audio, script, network, storage) read immutable snapshots delivered over bounded typed channels. There is no shared `RwLock`/`Mutex` over the world (see spec 07).
 
@@ -444,6 +444,6 @@ Certain blocks (processing blocks, containers, machines, signs) carry state beyo
 - `ChunkBlockEntities: FxHashMap<LocalPos, BlockEntity>`
 - `BlockEntity` covers stateful blocks: `Container(Inventory)`, `Processor(ScriptState)`, `Machine(MachineState)`, `Mechanical(MechanicalState)`, `MarketTerminal(MarketTerminalState)`, `Sign(String)`, or a small named-slot composition where one block hosts both a processor and a machine.
 - Only chunks with block entities allocate the map — the vast majority of chunks have none.
-- Block entity state is persisted alongside chunk data in `CHUNK_TABLE` (bitcode-serialised inside the compressed chunk record) and flushed before chunk eviction.
+- Block entity state is persisted alongside chunk data in `CHUNK_TABLE` (bitcode-serialised inside the compressed chunk record) and retained in the packed snapshot on eviction.
 
 This avoids bloating the per-voxel struct while providing extensible per-block state for industrial, scripting, and decoration systems.

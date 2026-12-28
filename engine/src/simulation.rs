@@ -9,6 +9,7 @@ use cosmos_core::coord::{ChunkCoord, WorldPos};
 use cosmos_core::crop::CropRegistry;
 use cosmos_core::material::MaterialRegistry;
 use cosmos_core::reaction::ReactionRegistry;
+use cosmos_core::voxel::{MaterialId, Voxel};
 use cosmos_industry::{
     AgricultureConfig, AgricultureContext, ChunkAgriData, PowerGridState, PowerStepStats,
     step_agriculture_with_context,
@@ -17,18 +18,19 @@ use cosmos_physics::{
     BodyRegistry, CollisionMaterial, GravityField as PhysicsGravityField, GravitySource,
     VoxelWorldMedium,
 };
-use cosmos_planet::{PlanetDef, generator::surface_sampler};
+use cosmos_planet::{PlanetDef, PlanetRegistry, VegetationRegistry, generator::surface_sampler};
 use cosmos_simulate::{
     ActiveChunks, BurningState, BurningStepConfig, ClausiusClapeyronTable, FluidStepConfig,
     GRAVITATIONAL_CONSTANT, GranularStepConfig, GravityField as SimGravityField,
     PrecipitationEvent, PrecipitationKind, SimKind, ThermalState, WeatherPlanetParams,
-    WeatherState, WeatherStepConfig, planetary_circulation_wind, step_burning_with_state,
-    step_chemistry_with_materials, step_fluid_with_wakes, step_granular_with_config,
-    step_phase_change_with_state, step_thermal_with_state, step_weather_world,
+    WeatherState, WeatherStepConfig, granular::step_granular_with_swaps,
+    planetary_circulation_wind, step_burning_with_state, step_chemistry_with_materials,
+    step_fluid_with_wakes, step_phase_change_with_state, step_thermal_with_state,
+    step_weather_world,
 };
 use cosmos_voxel::{L1_DIRTY_ALL, L1DirtyMask, VoxelWorld};
 use glam::DVec3;
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::config::{
     DEFAULT_SURFACE_GRAVITY_MPS2, PHYSICS_SUBSTEP_DT_SECONDS, PHYSICS_SUBSTEPS, SimulationConfig,
@@ -57,6 +59,10 @@ pub struct SimulationStepReport {
 pub struct AuthoritativeSimulation {
     /// Active multi-voxel dynamic rigid bodies (`cosmos-physics`).
     pub bodies: BodyRegistry,
+    /// Movable terrain and the ownership of player-built cells.
+    pub terrain: crate::terrain::TerrainDynamics,
+    // A fragment continues to fall on its own planet when an observer leaves it.
+    terrain_gravity: PhysicsGravityField,
     /// Active chunk schedule per simulation subsystem (`cosmos-simulate`).
     pub active_chunks: ActiveChunks,
     /// Sub-step thermal enthalpy/temperature state (`cosmos-simulate`).
@@ -103,6 +109,9 @@ impl AuthoritativeSimulation {
         materials: &MaterialRegistry,
         planet: &PlanetDef,
         biomes: &BiomeRegistry,
+        vegetation: &VegetationRegistry,
+        planets: &PlanetRegistry,
+        config: &SimulationConfig,
     ) -> Result<Self, EngineError> {
         let reactions = cosmos_compiled_assets::reactions();
         reactions
@@ -111,6 +120,8 @@ impl AuthoritativeSimulation {
         let clausius_clapeyron = ClausiusClapeyronTable::from_materials(materials);
         Ok(Self {
             bodies: BodyRegistry::new(),
+            terrain: crate::terrain::TerrainDynamics::new(materials, vegetation),
+            terrain_gravity: Self::gravity_field(planets.iter(), config),
             active_chunks: ActiveChunks::new(),
             thermal_state: ThermalState::new(),
             clausius_clapeyron,
@@ -161,12 +172,15 @@ impl AuthoritativeSimulation {
         surface_wind(&self.weather, planet, position)
     }
 
-    /// Wakes all local voxel simulation subsystems affected by a mutation inside `coord`.
-    pub fn activate_mutated_chunk(&mut self, coord: ChunkCoord) {
+    /// Wake the solvers affected by a mutation, including slopes at chunk seams.
+    pub fn activate_mutated_cell(&mut self, pos: WorldPos) {
+        let (coord, local) = pos.to_chunk_and_local();
         self.active_chunks.activate(SimKind::Thermal, coord);
         self.active_chunks.activate(SimKind::Fluid, coord);
-        self.active_chunks.activate(SimKind::Granular, coord);
+        self.active_chunks
+            .activate_with_boundary_neighbors(SimKind::Granular, coord, local);
         self.active_chunks.activate(SimKind::Burning, coord);
+        self.active_chunks.activate(SimKind::Chemistry, coord);
         self.active_chunks.activate(SimKind::Weather, coord);
         self.active_chunks
             .activate_neighbors_6(SimKind::Thermal, coord);
@@ -185,6 +199,7 @@ impl AuthoritativeSimulation {
             SimKind::Fluid,
             SimKind::Granular,
             SimKind::Burning,
+            SimKind::Chemistry,
             SimKind::Signal,
             SimKind::Agriculture,
             SimKind::Logistics,
@@ -233,14 +248,25 @@ impl AuthoritativeSimulation {
         planet: &PlanetDef,
         sim_cfg: &SimulationConfig,
     ) -> PhysicsGravityField {
+        Self::gravity_field(std::iter::once(planet), sim_cfg)
+    }
+
+    fn gravity_field<'a>(
+        planets: impl Iterator<Item = &'a PlanetDef>,
+        sim_cfg: &SimulationConfig,
+    ) -> PhysicsGravityField {
         let mut field = PhysicsGravityField::new();
-        let mass_kg = Self::effective_planet_mass_kg(planet, sim_cfg);
-        if mass_kg <= 0.0 {
-            return field;
+        for (id, planet) in (1..).zip(planets) {
+            let mass = Self::effective_planet_mass_kg(planet, sim_cfg);
+            if mass > 0.0 {
+                field.insert(GravitySource::new(
+                    id,
+                    world_pos_to_dvec3(planet.center),
+                    mass,
+                    i64_to_f64(planet.radius.max(1)),
+                ));
+            }
         }
-        let center = world_pos_to_dvec3(planet.center);
-        let radius_m = i64_to_f64(planet.radius.max(1));
-        field.insert(GravitySource::new(1, center, mass_kg, radius_m));
         field
     }
 
@@ -278,28 +304,165 @@ impl AuthoritativeSimulation {
         }
     }
 
+    /// Reactivate solvers adjacent to a changed cell, including chunk seams.
+    pub fn wake_voxel_simulation(
+        &mut self,
+        voxels: &VoxelWorld,
+        materials: &MaterialRegistry,
+        pos: WorldPos,
+        prev: Voxel,
+    ) {
+        use cosmos_core::direction::Direction;
+        use cosmos_core::material::Phase;
+
+        let next = voxels.get_voxel(pos);
+        let (coord, local) = pos.to_chunk_and_local();
+        let is_liquid_id = |id: MaterialId| {
+            materials
+                .get(id)
+                .is_some_and(|def| matches!(def.phase_at_293k, Phase::Liquid))
+        };
+        let is_granular_id = |id: MaterialId| materials.get(id).is_some_and(|def| def.granular);
+
+        let mut wake_fluid = is_liquid_id(prev.fluid_type)
+            || is_liquid_id(next.fluid_type)
+            || is_liquid_id(prev.material)
+            || is_liquid_id(next.material);
+        let mut wake_granular = is_granular_id(prev.material) || is_granular_id(next.material);
+
+        // Removing a solid block can unseal an adjacent liquid body or undermine granular sand/gravel.
+        if prev.material != 0 && next.material == 0 {
+            for dir in Direction::all() {
+                let n_pos = dir.surface_offset(pos, 0, 1, 0);
+                let neighbor = voxels.get_voxel(n_pos);
+                if (neighbor.fluid_level > 0 && is_liquid_id(neighbor.fluid_type))
+                    || is_liquid_id(neighbor.material)
+                {
+                    wake_fluid = true;
+                }
+                if is_granular_id(neighbor.material) {
+                    wake_granular = true;
+                }
+            }
+        }
+
+        if wake_fluid {
+            self.active_chunks
+                .activate_with_boundary_neighbors(SimKind::Fluid, coord, local);
+        }
+        if wake_granular {
+            self.active_chunks
+                .activate_with_boundary_neighbors(SimKind::Granular, coord, local);
+        }
+
+        let is_hot_or_phase_active = |voxel: Voxel| {
+            let has_matter = voxel.material != 0 || voxel.fluid_level > 0;
+            let temp = voxel.temperature_kelvin();
+            // Ordinary temperate terrain is near equilibrium. Only wake the
+            // thermal solver for freezing, heated or reactive material.
+            (has_matter && temp > 0.0 && (temp > 340.0 || temp < 260.0))
+                || [voxel.material, voxel.fluid_type]
+                    .into_iter()
+                    .any(|id| matches!(materials.name_of(id), Some("lava" | "fire" | "furnace")))
+        };
+        if is_hot_or_phase_active(prev) || is_hot_or_phase_active(next) {
+            self.active_chunks
+                .activate_with_boundary_neighbors(SimKind::Thermal, coord, local);
+            self.active_chunks
+                .activate_with_boundary_neighbors(SimKind::Chemistry, coord, local);
+            self.active_chunks
+                .activate_with_boundary_neighbors(SimKind::Burning, coord, local);
+        }
+    }
+
+    /// Re-evaluate support after a local, scripted or player terrain edit.
+    pub fn terrain_edited(
+        &mut self,
+        voxels: &mut VoxelWorld,
+        materials: &MaterialRegistry,
+        pos: WorldPos,
+        previous: Voxel,
+    ) {
+        self.wake_voxel_simulation(voxels, materials, pos, previous);
+        self.check_support(voxels, materials, pos, previous.material);
+    }
+
+    fn check_support(
+        &mut self,
+        voxels: &mut VoxelWorld,
+        materials: &MaterialRegistry,
+        pos: WorldPos,
+        previous: MaterialId,
+    ) {
+        if let Some(source) = self
+            .terrain_gravity
+            .dominant_source(world_pos_to_dvec3(pos) + DVec3::splat(0.5))
+        {
+            let start = self.terrain.changes().len();
+            self.terrain.edit(
+                voxels,
+                materials,
+                crate::terrain::floor(source.center),
+                pos,
+                previous,
+            );
+            self.wake_terrain(voxels, materials, start);
+        }
+    }
+
+    fn wake_terrain(&mut self, voxels: &VoxelWorld, materials: &MaterialRegistry, start: usize) {
+        for i in start..self.terrain.changes().len() {
+            let (pos, previous) = self.terrain.changes()[i];
+            let (coord, local) = pos.to_chunk_and_local();
+            self.thermal_state.clear_voxel(coord, local);
+            self.thermal_state.invalidate_chunk(coord);
+            // A distant part of a severed crown can unseal water across a
+            // chunk seam, outside the neighbourhood of the original cut.
+            self.wake_voxel_simulation(voxels, materials, pos, previous);
+            let cell = voxels.get_voxel(pos);
+            if cell.fluid_level > 0
+                && cosmos_simulate::fluid::is_gas_voxel(cell, cell.fluid_type, materials)
+            {
+                self.active_chunks
+                    .activate_with_boundary_neighbors(SimKind::Fluid, coord, local);
+            }
+        }
+    }
+
     /// Steps dynamic [`BodyRegistry`] integration and rotated-OBB + voxel collisions across
     /// 3 × 60 Hz substeps (`PHYSICS_SUBSTEPS`), returning the number of bodies stepped.
     pub fn step_physics(
         &mut self,
-        voxels: &VoxelWorld,
+        voxels: &mut VoxelWorld,
         materials: &MaterialRegistry,
         planet: &PlanetDef,
         sim_cfg: &SimulationConfig,
     ) -> usize {
-        let count = self.bodies.len();
+        self.terrain.begin_tick();
+        let count = self.bodies.len() + self.terrain.motion().bodies.len();
         if count == 0 {
             return 0;
         }
-        let physics_gravity = Self::physics_gravity_field(planet, sim_cfg);
-        let medium = VoxelWorldMedium::new(voxels, materials, DVec3::ZERO);
-        let material = CollisionMaterial::default();
-
+        let physics_gravity =
+            (!self.bodies.is_empty()).then(|| Self::physics_gravity_field(planet, sim_cfg));
+        let start = self.terrain.changes().len();
         for _substep in 0..PHYSICS_SUBSTEPS {
+            self.terrain.advance(
+                voxels,
+                materials,
+                &self.terrain_gravity,
+                PHYSICS_SUBSTEP_DT_SECONDS,
+            );
+            let Some(gravity) = &physics_gravity else {
+                continue;
+            };
+            let medium = VoxelWorldMedium::new(voxels, materials, DVec3::ZERO);
+            let material = CollisionMaterial::default();
             self.bodies
-                .integrate_all(PHYSICS_SUBSTEP_DT_SECONDS, &physics_gravity, Some(&medium));
+                .integrate_all(PHYSICS_SUBSTEP_DT_SECONDS, gravity, Some(&medium));
             let _ = self.bodies.step_collisions(Some(voxels), material);
         }
+        self.wake_terrain(voxels, materials, start);
         count
     }
 
@@ -386,6 +549,10 @@ impl AuthoritativeSimulation {
                 &self.clausius_clapeyron,
             );
             updates += phase.changed_voxels;
+            for (pos, solid) in self.thermal_state.take_melted() {
+                self.terrain.record_edit(pos, solid);
+                self.terrain_edited(voxels, materials, pos, solid);
+            }
             if stats.updated_voxels + stats.convective_exchanges + phase.changed_voxels > 0 {
                 mark_dirty_all(dirty_masks, &thermal_coords);
             } else {
@@ -427,29 +594,60 @@ impl AuthoritativeSimulation {
             }
         }
 
-        let granular_coords = sorted_active(&self.active_chunks, SimKind::Granular);
-        if !granular_coords.is_empty() {
-            let granular_cfg = GranularStepConfig {
-                gravity: sim_gravity,
-                world_seed,
-                tick,
-            };
-            let stats =
-                step_granular_with_config(voxels, &granular_coords, materials, granular_cfg);
-            let changed = stats.downward_swaps + stats.diagonal_swaps;
-            updates += changed;
-            if changed > 0 {
-                mark_dirty_all(dirty_masks, &granular_coords);
-            } else {
-                for &coord in &granular_coords {
-                    let _ =
-                        self.active_chunks
-                            .record_chunk_activity(SimKind::Granular, coord, false);
-                }
-            }
-        }
-
         updates
+            + self.step_grains(
+                voxels,
+                materials,
+                GranularStepConfig {
+                    gravity: sim_gravity,
+                    world_seed,
+                    tick,
+                },
+            )
+    }
+
+    fn step_grains(
+        &mut self,
+        voxels: &mut VoxelWorld,
+        materials: &MaterialRegistry,
+        granular_cfg: GranularStepConfig,
+    ) -> usize {
+        if self.active_chunks.iter(SimKind::Granular).next().is_none() {
+            return 0;
+        }
+        let start = self.terrain.changes().len();
+        let mut touched = FxHashSet::default();
+        let stats = step_granular_with_swaps(
+            voxels,
+            &self.active_chunks,
+            materials,
+            granular_cfg,
+            |from, to| {
+                if !self.terrain.swap(from, to) {
+                    return false;
+                }
+                let (a, src) = from.0.to_chunk_and_local();
+                let (b, dest) = to.0.to_chunk_and_local();
+                self.thermal_state.swap_voxels(a, src, b, dest);
+                touched.extend([a, b]);
+                true
+            },
+        );
+        for &coord in &touched {
+            self.thermal_state.invalidate_chunk(coord);
+        }
+        self.active_chunks
+            .record_tick_results(SimKind::Granular, &touched);
+        // Both endpoints go through VoxelWorld::set_voxel, which already
+        // marks just the two affected render leaves, including seam crossings.
+        // All accepted endpoints are disjoint. Re-evaluate the exchanged
+        // cells after the proposals settle, excluding any new detachments.
+        let end = self.terrain.changes().len();
+        for i in start..end {
+            let (pos, previous) = self.terrain.changes()[i];
+            self.terrain_edited(voxels, materials, pos, previous);
+        }
+        stats.downward_swaps + stats.diagonal_swaps
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -480,13 +678,37 @@ impl AuthoritativeSimulation {
                 Some(&self.weather),
                 burning_cfg,
             );
-            let changed = stats.ignited_neighbors + stats.consumed_voxels;
+            let changed =
+                stats.active_burning_voxels + stats.ignited_neighbors + stats.consumed_voxels;
             updates += changed;
-            let chem =
-                step_chemistry_with_materials(voxels, &burning_coords, &self.reactions, materials);
-            updates += chem.applied_reactions;
-            if changed + chem.applied_reactions > 0 {
+            for (pos, fuel) in self.burning_state.take_consumed() {
+                self.terrain.record_edit(pos, fuel);
+                self.terrain_edited(voxels, materials, pos, fuel);
+            }
+            if changed > 0 {
                 mark_dirty_all(dirty_masks, &burning_coords);
+                for &coord in &burning_coords {
+                    self.active_chunks.activate(SimKind::Chemistry, coord);
+                }
+            } else {
+                for &coord in &burning_coords {
+                    self.active_chunks
+                        .record_chunk_activity(SimKind::Burning, coord, false);
+                }
+            }
+        }
+
+        let reactive = sorted_active(&self.active_chunks, SimKind::Chemistry);
+        if !reactive.is_empty() {
+            let chem = step_chemistry_with_materials(voxels, &reactive, &self.reactions, materials);
+            updates += chem.applied_reactions;
+            if chem.applied_reactions > 0 {
+                mark_dirty_all(dirty_masks, &reactive);
+            } else {
+                for &coord in &reactive {
+                    self.active_chunks
+                        .record_chunk_activity(SimKind::Chemistry, coord, false);
+                }
             }
         }
 
@@ -641,6 +863,6 @@ const fn i64_to_f64(value: i64) -> f64 {
     value as f64
 }
 
-const fn world_pos_to_dvec3(pos: WorldPos) -> DVec3 {
+pub(crate) const fn world_pos_to_dvec3(pos: WorldPos) -> DVec3 {
     DVec3::new(i64_to_f64(pos.x), i64_to_f64(pos.y), i64_to_f64(pos.z))
 }

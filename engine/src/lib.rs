@@ -26,6 +26,7 @@ pub mod power_net;
 pub mod protocol;
 pub mod runtime;
 pub mod simulation;
+pub mod terrain;
 pub mod voice;
 pub mod world_state;
 

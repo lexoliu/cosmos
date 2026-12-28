@@ -6,6 +6,7 @@ use std::sync::Arc;
 
 use bitcode::{Decode, Encode};
 use cosmos_core::coord::{ChunkCoord, WorldPos};
+use cosmos_core::terrain::{FallingBody, FallingTerrain};
 use cosmos_core::voxel::{MaterialId, Voxel};
 use cosmos_industry::{GeneratorState, MachineState, PowerConsumer};
 use cosmos_net::{PlayerId, SubscribeRegion, VoxelChange};
@@ -447,6 +448,8 @@ pub struct RenderSnapshot {
     pub unloaded_chunks: Arc<[ChunkCoord]>,
     /// Dynamic rigid body transforms.
     pub bodies: Arc<[BodyTransformSnapshot]>,
+    /// Complete airborne terrain, sharing local cells across ticks.
+    pub falling: Arc<[FallingBody]>,
     /// Registered player poses.
     pub players: Arc<[PlayerSnapshot]>,
     /// Authoritative weather snapshot.
@@ -572,6 +575,8 @@ pub struct ClientBroadcast {
     pub unloaded_chunks: Vec<ChunkCoord>,
     /// Dynamic rigid body transforms visible to this client.
     pub body_transforms: Arc<[BodyTransformSnapshot]>,
+    /// Fragments intersecting the subscribed chunk region.
+    pub falling: Vec<FallingBody>,
     /// Active player poses.
     pub players: Arc<[PlayerSnapshot]>,
     /// Optional 1 Hz time synchronization payload.
@@ -631,6 +636,12 @@ pub struct PersistenceBatch {
     pub tick: u64,
     /// Copy-on-write dirty chunk snapshots to compress and checkpoint.
     pub dirty_chunks: Vec<(ChunkCoord, Arc<ChunkData>)>,
+    /// Run-length encoded edits shared with the streaming cache.
+    pub unloaded: Vec<(ChunkCoord, Arc<cosmos_voxel::packed::PackedChunk>)>,
+    /// Motion and block ownership at the same tick as the terrain.
+    pub falling: FallingTerrain,
+    /// Player-placed cells still in the terrain.
+    pub placed: Vec<WorldPos>,
     /// Append-only WAL events recorded since the last batch.
     pub wal_events: Vec<EngineWalEvent>,
     /// Updated script records to persist.

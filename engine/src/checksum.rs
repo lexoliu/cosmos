@@ -10,9 +10,10 @@ use cosmos_industry::{ChunkAgriData, GeneratorKind, PowerGridState, SignalNetwor
 use cosmos_net::PlayerId;
 use cosmos_physics::BodyRegistry;
 use cosmos_simulate::WeatherState;
-use cosmos_voxel::{ChunkData, VoxelWorld, encode_block_entities};
+use cosmos_voxel::{VoxelWorld, packed::PackedChunk};
 use glam::{DQuat, DVec3, Vec3};
 use serde::{Deserialize, Serialize};
+use std::sync::Arc;
 
 /// Deterministic 32-byte `blake3` digest of authoritative world state at a specific tick.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize, Encode, Decode)]
@@ -77,8 +78,12 @@ pub struct WorldDigestInputs<'a, S> {
     pub world_seed: u64,
     /// Authoritative voxel world.
     pub voxels: &'a VoxelWorld,
+    /// Edited terrain outside the current streaming window.
+    pub unloaded: &'a HashMap<ChunkCoord, Arc<PackedChunk>, S>,
     /// Authoritative dynamic body registry.
     pub bodies: &'a BodyRegistry,
+    /// Detached terrain and the player-built cells still in the grid.
+    pub terrain: &'a crate::terrain::TerrainDynamics,
     /// Authoritative player snapshots.
     pub players: &'a [PlayerDigestInput<'a>],
     /// Authoritative CPU weather field.
@@ -108,21 +113,27 @@ pub fn compute_world_digest<S: BuildHasher>(inputs: &WorldDigestInputs<'_, S>) -
     let agriculture = inputs.agriculture;
 
     let mut hasher = blake3::Hasher::new();
-    hasher.update(b"cosmos-engine-world-v1");
+    hasher.update(b"cosmos-engine-world-v2");
     hasher.update(&world_seed.to_le_bytes());
     hasher.update(&tick.to_le_bytes());
 
     // 1. Voxel chunks sorted by (x, y, z).
     let mut chunk_coords: Vec<ChunkCoord> = voxels.iter_chunks().map(|(&coord, _)| coord).collect();
+    chunk_coords.extend(inputs.unloaded.keys().copied());
     chunk_coords.sort_unstable_by_key(|c| (c.x, c.y, c.z));
     hasher.update(&(chunk_coords.len() as u64).to_le_bytes());
     for coord in chunk_coords {
+        hash_chunk_coord(&mut hasher, coord);
         if let Some(chunk) = voxels.get_chunk(coord) {
-            hash_chunk(&mut hasher, chunk);
+            hash_chunk(&mut hasher, &PackedChunk::from(chunk));
+        } else {
+            hash_chunk(&mut hasher, &inputs.unloaded[&coord]);
         }
     }
 
     // 2. Dynamic physics bodies sorted by body id.
+    hasher.update(&bitcode::encode(inputs.terrain.motion()));
+    hasher.update(&bitcode::encode(&inputs.terrain.placed_positions()));
     let mut body_ids: Vec<u64> = bodies.iter().map(|(&id, _)| id).collect();
     body_ids.sort_unstable();
     hasher.update(&(body_ids.len() as u64).to_le_bytes());
@@ -139,7 +150,8 @@ pub fn compute_world_digest<S: BuildHasher>(inputs: &WorldDigestInputs<'_, S>) -
             hasher.update(&(body_coords.len() as u64).to_le_bytes());
             for coord in body_coords {
                 if let Some(chunk) = body.chunks.get(&coord) {
-                    hash_chunk(&mut hasher, chunk);
+                    hash_chunk_coord(&mut hasher, coord);
+                    hash_chunk(&mut hasher, &PackedChunk::from(chunk));
                 }
             }
         }
@@ -301,53 +313,12 @@ fn hash_agriculture<S: BuildHasher>(
     }
 }
 
-fn hash_chunk(hasher: &mut blake3::Hasher, chunk: &ChunkData) {
-    hash_chunk_coord(hasher, chunk.coord());
-    for &material in chunk.material.as_slice() {
-        hasher.update(&material.to_le_bytes());
-    }
-    match chunk.ext.as_deref() {
-        None => {
-            hasher.update(&[0]);
-        }
-        Some(ext) => {
-            hasher.update(&[1]);
-            for &fluid_type in &ext.fluid_type {
-                hasher.update(&fluid_type.to_le_bytes());
-            }
-            hasher.update(&ext.fluid_level);
-            for &temp in &ext.temperature {
-                hasher.update(&temp.to_le_bytes());
-            }
-            for &pressure in &ext.pressure {
-                hasher.update(&pressure.to_le_bytes());
-            }
-        }
-    }
-
-    // Hash sparse latent-heat remainders in deterministic sorted LocalPos order.
-    let latent = chunk.latent_heat_entries();
-    hasher.update(&(latent.len() as u64).to_le_bytes());
-    for (local, joules) in latent {
-        hasher.update(&[local.x, local.y, local.z]);
-        hash_f32(hasher, joules);
-    }
-
-    // Hash sparse block entities deterministically.
-    match chunk.block_entities() {
-        None => {
-            hasher.update(&[0]);
-        }
-        Some(entities) if entities.is_empty() => {
-            hasher.update(&[0]);
-        }
-        Some(entities) => {
-            hasher.update(&[1]);
-            let encoded = encode_block_entities(entities);
-            hasher.update(&(encoded.len() as u64).to_le_bytes());
-            hasher.update(&encoded);
-        }
-    }
+// Runs preserve the physical slabs, and sparse entries are sorted by LocalPos.
+// A change in residency alone must not change a terrain contribution.
+fn hash_chunk(hasher: &mut blake3::Hasher, chunk: &PackedChunk) {
+    let encoded = bitcode::encode(chunk);
+    hasher.update(&(encoded.len() as u64).to_le_bytes());
+    hasher.update(&encoded);
 }
 
 fn hash_chunk_coord(hasher: &mut blake3::Hasher, coord: ChunkCoord) {

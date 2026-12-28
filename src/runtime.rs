@@ -1230,6 +1230,10 @@ impl ClientRuntime {
         let AppScreen::InGame(session) = &mut self.app.screen else {
             panic!("remote frame requires in-game session");
         };
+        if frame.tick.0 != session.world_tick() {
+            self.world_tick_remainder = Duration::ZERO;
+            self.world_tick_clock = None;
+        }
         session.set_world_tick(frame.tick.0);
         for routed in frame.into_routed_packets() {
             session.apply_server_packet(&routed.packet);
@@ -2045,6 +2049,12 @@ impl ClientRuntime {
             + now
                 .saturating_duration_since(last)
                 .min(MAX_WORLD_TICK_CATCH_UP);
+        if matches!(&self.app.screen, AppScreen::InGame(session) if session.is_remote()) {
+            // No second local timeline: interpolate once between server poses
+            // and hold at the endpoint until a new authoritative tick arrives.
+            self.world_tick_remainder = elapsed.min(WORLD_TICK_INTERVAL);
+            return;
+        }
         let ticks = u32::try_from(elapsed.as_nanos() / WORLD_TICK_INTERVAL.as_nanos())
             .expect("world tick backlog is bounded by MAX_WORLD_TICK_CATCH_UP");
         self.world_tick_remainder = elapsed.checked_sub(WORLD_TICK_INTERVAL * ticks).unwrap();
@@ -2059,11 +2069,7 @@ impl ClientRuntime {
             session.tick_world();
         }
         apply_respawn(session, &mut self.camera, &mut self.player_body);
-        // Drain unconsumed outbound server packets in local singleplayer so
-        // `pending_packets` never grows unboundedly over long sessions.
-        if !session.is_remote() {
-            let _ = session.drain_packets();
-        }
+        session.discard_packets();
         // Unconditional: the world's dirty set decides whether there is any
         // work, and it catches voxel edits from agriculture, machines and
         // scripts that `tick_world`'s return value never reported.
@@ -2111,7 +2117,7 @@ impl ClientRuntime {
             .clamp(0.0, MAX_WORLD_TICK_CATCH_UP.as_secs_f32());
         self.sync_cursor_grab();
         self.advance_player_body(frame_seconds);
-        self.advance_mining_and_falling_blocks(frame_seconds);
+        self.advance_mining(frame_seconds);
         self.stream_chunks_around_player();
         self.advance_world_simulation(frame_started_at);
         if let Some(thumbnail_ctx) = self
@@ -2304,7 +2310,7 @@ impl ClientRuntime {
         impostors
     }
 
-    fn advance_mining_and_falling_blocks(&mut self, frame_seconds: f32) {
+    fn advance_mining(&mut self, frame_seconds: f32) {
         if self.is_local_singleplayer_paused() {
             return;
         }
@@ -2331,10 +2337,6 @@ impl ClientRuntime {
             self.primary_held = false;
             session.reset_mining();
         }
-        let falling_stats = session.step_falling_blocks(frame_seconds);
-        if falling_stats.landed_count > 0 {
-            self.render_bridge.sync_session(session);
-        }
     }
 
     fn sync_creatures_and_scene_arena(&mut self, in_game: bool, frame_dt: f32) {
@@ -2345,33 +2347,23 @@ impl ClientRuntime {
             for burst in session.take_break_effects() {
                 gpu.presenter.queue_particle_emitter(burst);
             }
-            self.render_bridge.sync_creatures(
-                &mut gpu.presenter,
-                &gpu.device,
-                &gpu.queue,
-                frame_dt,
-            );
-            let falling_snapshots = session.falling_block_snapshots();
+            // Stage all instances before the presenter builds the camera-relative
+            // BVH once for the view, including its interaction probe.
+            self.render_bridge
+                .sync_creatures(&mut gpu.presenter, frame_dt);
             self.render_bridge.sync_falling_blocks(
                 &mut gpu.presenter,
-                &gpu.device,
-                &gpu.queue,
-                &falling_snapshots,
+                session.falling_blocks(),
+                self.world_tick_remainder
+                    .div_duration_f64(WORLD_TICK_INTERVAL),
             );
             let ship_bodies = session.live_ship_bodies();
-            self.ship_render_bridge.sync_ships(
-                &mut gpu.presenter,
-                &gpu.device,
-                &gpu.queue,
-                &ship_bodies,
-            );
-        } else {
-            self.render_bridge
-                .clear_creatures(&mut gpu.presenter, &gpu.device, &gpu.queue);
-            self.render_bridge
-                .clear_falling_blocks(&mut gpu.presenter, &gpu.device, &gpu.queue);
             self.ship_render_bridge
-                .clear(&mut gpu.presenter, &gpu.device, &gpu.queue);
+                .sync_ships_to_sink(&mut gpu.presenter, &ship_bodies);
+        } else {
+            self.render_bridge.clear_creatures(&mut gpu.presenter);
+            self.render_bridge.clear_falling_blocks(&mut gpu.presenter);
+            self.ship_render_bridge.clear_from_sink(&mut gpu.presenter);
         }
         // The scene buffer is megabytes; re-sending it every frame was pure
         // bus traffic. The bridge stamps a generation on each change and
@@ -3271,7 +3263,7 @@ mod tests {
         app.screen = AppScreen::InGame(session);
         let mut client = super::ClientRuntime::new(app);
         client.handle_mouse_press(MouseButton::Left, false);
-        client.advance_mining_and_falling_blocks(1.0 / 60.0);
+        client.advance_mining(1.0 / 60.0);
         let AppScreen::InGame(session) = &client.app.screen else {
             panic!()
         };
@@ -3279,7 +3271,7 @@ mod tests {
         let before = session.inventory().count_material(session.items(), wood);
         assert!(timer.progress_fraction() > 0.0);
         client.release_primary();
-        client.advance_mining_and_falling_blocks(timer.required_seconds);
+        client.advance_mining(timer.required_seconds);
         let AppScreen::InGame(session) = &client.app.screen else {
             panic!()
         };
@@ -3293,7 +3285,7 @@ mod tests {
                 panic!()
             };
             session.apply_probe(probe());
-            client.advance_mining_and_falling_blocks(frame.as_secs_f32());
+            client.advance_mining(frame.as_secs_f32());
         }
         let AppScreen::InGame(session) = &mut client.app.screen else {
             panic!()

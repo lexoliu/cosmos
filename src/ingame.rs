@@ -74,7 +74,6 @@ use crate::actors::{
     ActorId, BodyPartState, CreatureActorState, MachineActorState, PlayerActorState,
     PlayerBodyParts, RobotActorState, RobotMode, step_actor_towards,
 };
-use crate::falling_blocks::{FallingBlockSnapshot, FallingBlockSystem, FallingStepStats};
 use crate::game_mode::GameMode;
 use crate::interaction::{
     AchievementToastViewModel, Blueprint, BlueprintVoxel, BrushShape, BuildBrush, ChatCommand,
@@ -83,6 +82,7 @@ use crate::interaction::{
 use crate::scripting::{
     ScriptEditorState, ScriptMessageKind, ScriptProcessorState, compile_wasm_program,
 };
+use cosmos_core::terrain::{FallingBody, FallingTerrain};
 
 /// Number of slots in the player's quickbar.
 pub const QUICKBAR_SIZE: usize = HOTBAR_SIZE;
@@ -411,7 +411,6 @@ pub struct InGameSession {
     next_script_id: u64,
     achievements: AchievementRegistry,
     progress: PlayerAchievements,
-    placed_voxels: FxHashSet<WorldPos>,
     quickbar: [usize; QUICKBAR_SIZE],
     quickbar_index: usize,
     inventory: Inventory,
@@ -441,7 +440,6 @@ pub struct InGameSession {
     machine_panel: Option<MachinePanelState>,
     crafting_station: Option<CraftingStationState>,
     mining: MiningSession,
-    falling_blocks: FallingBlockSystem,
     power_bindings: PowerMaterialBindings,
     machine_work_accums: FxHashMap<WorldPos, f32>,
     ships: Vec<LiveShip>,
@@ -839,8 +837,16 @@ impl InGameSession {
         let crops = cosmos_compiled_assets::crops();
         let script_validator = ScriptValidator::new().expect("create local script validator");
         let script_runtime = ScriptRuntime::new(script_validator.engine().clone());
-        let simulation = AuthoritativeSimulation::new(&materials, &active_planet, world.biomes())
-            .expect("init authoritative simulation");
+        let sim_config = SimulationConfig::default();
+        let simulation = AuthoritativeSimulation::new(
+            &materials,
+            &active_planet,
+            world.biomes(),
+            world.vegetation(),
+            world.planets(),
+            &sim_config,
+        )
+        .expect("init authoritative simulation");
         let power_bindings = Self::default_power_bindings(&materials);
         let equipment = Self::starter_equipment_loadout(&items);
         let world_tick = crate::world_time::new_world_tick(&active_planet);
@@ -848,7 +854,7 @@ impl InGameSession {
             fauna: HabitatBehaviour::new(&world),
             world,
             simulation,
-            sim_config: SimulationConfig::default(),
+            sim_config,
             active_planet,
             planets: cosmos_compiled_assets::planets(),
             game_mode,
@@ -878,7 +884,6 @@ impl InGameSession {
             next_script_id: 1,
             achievements,
             progress: PlayerAchievements::new(),
-            placed_voxels: FxHashSet::default(),
             quickbar,
             quickbar_index: 0,
             inventory,
@@ -907,7 +912,6 @@ impl InGameSession {
             machine_panel: None,
             crafting_station: None,
             mining: MiningSession::default(),
-            falling_blocks: FallingBlockSystem::new(),
             power_bindings,
             machine_work_accums: FxHashMap::default(),
             ships: Vec::new(),
@@ -1501,23 +1505,10 @@ impl InGameSession {
         true
     }
 
-    /// Returns read-only access to airborne continuous falling granular blocks.
+    /// Immutable fragments from the last local physics tick or remote snapshot.
     #[must_use]
-    pub const fn falling_blocks(&self) -> &FallingBlockSystem {
-        &self.falling_blocks
-    }
-
-    /// Advances airborne continuous falling granular blocks by `dt_seconds` and settles
-    /// blocks that land on solid or liquid support back into `VoxelWorld`.
-    pub fn step_falling_blocks(&mut self, dt_seconds: f32) -> FallingStepStats {
-        self.falling_blocks
-            .step(self.world.voxels_mut(), &self.materials, dt_seconds)
-    }
-
-    /// Collects render snapshots for all currently airborne falling granular blocks.
-    #[must_use]
-    pub fn falling_block_snapshots(&self) -> Vec<FallingBlockSnapshot> {
-        self.falling_blocks.snapshots()
+    pub fn falling_blocks(&self) -> &[FallingBody] {
+        &self.simulation.terrain.motion().bodies
     }
 
     /// Returns an immutable snapshot of the authoritative electrical power grid.
@@ -1705,7 +1696,7 @@ impl InGameSession {
             let _ = self
                 .world
                 .set_voxel_lazy(pos, cosmos_core::voxel::Voxel::VACUUM);
-            self.placed_voxels.remove(&pos);
+            self.simulation.terrain.placed.remove(&pos);
             self.close_machine_panel_at(pos);
             self.close_crafting_station_at(pos);
             self.machine_blocks.remove(&pos);
@@ -1800,7 +1791,7 @@ impl InGameSession {
                     AnchorCriteria::default(),
                 ) {
                     for (pos, material) in placed {
-                        self.placed_voxels.insert(pos);
+                        self.simulation.terrain.placed.insert(pos);
                         self.pending_packets.push(ServerPacket::VoxelChange(
                             cosmos_net::VoxelChange { pos, material },
                         ));
@@ -2429,9 +2420,7 @@ impl InGameSession {
     /// Returns a deterministically sorted list of player-placed voxel coordinates.
     #[must_use]
     pub fn snapshot_placed_voxels(&self) -> Vec<WorldPos> {
-        let mut positions = self.placed_voxels.iter().copied().collect::<Vec<_>>();
-        positions.sort_unstable_by_key(|pos| (pos.x, pos.y, pos.z));
-        positions
+        self.simulation.terrain.placed_positions()
     }
 
     /// Restores player position, inventory, survival meters, body parts, and achievements.
@@ -2484,7 +2473,7 @@ impl InGameSession {
 
     /// Restores the tracked set of player-placed voxel coordinates.
     pub fn restore_placed_voxels(&mut self, positions: &[WorldPos]) {
-        self.placed_voxels = positions.iter().copied().collect();
+        self.simulation.terrain.placed = positions.iter().copied().collect();
     }
 
     /// Serializes all active creatures into persistence [`CreatureRecord`] entries.
@@ -3483,15 +3472,6 @@ impl InGameSession {
             self.mechanical_blocks.remove(&pos);
             self.machine_work_accums.remove(&pos);
             self.simulation.power_grid.remove_node(pos);
-            // Immediately detach unsupported granular columns above `pos` into smooth
-            // 60+ FPS continuous SI-gravity falling dynamic bodies.
-            let gravity_m_s2 = self.local_gravity_magnitude_at(world_pos_center_dvec3(pos));
-            let _ = self.falling_blocks.spawn_column_above(
-                self.world.voxels_mut(),
-                &self.materials,
-                pos,
-                gravity_m_s2,
-            );
             self.collect_material(material, 1);
             self.publish_voxel_change(pos);
             removed_count = removed_count.saturating_add(1);
@@ -3604,7 +3584,7 @@ impl InGameSession {
         }
         self.world_tick = self.world_tick.wrapping_add(1);
         let bodies_stepped = self.simulation.step_physics(
-            self.world.voxels(),
+            self.world.voxels_mut(),
             &self.materials,
             &self.active_planet,
             &self.sim_config,
@@ -3748,8 +3728,19 @@ impl InGameSession {
         self.toasts.drain(..).collect()
     }
 
+    /// Release local edits without copying static cells or poses into a packet.
+    pub fn discard_packets(&mut self) {
+        self.pending_packets.clear();
+        self.simulation.terrain.discard_update();
+    }
+
     /// Drains and returns all outbound authoritative server packets queued this tick.
     pub fn drain_packets(&mut self) -> Vec<ServerPacket> {
+        if !self.is_remote()
+            && let Some(update) = self.simulation.terrain.take_update(self.world.voxels())
+        {
+            self.pending_packets.push(ServerPacket::Terrain(update));
+        }
         std::mem::take(&mut self.pending_packets)
     }
 
@@ -3785,42 +3776,31 @@ impl InGameSession {
         } else if previous.material != material {
             self.clear_remote_block_state(pos);
         }
-        let voxel = if material == 0 && self.creature_id_at(pos).is_some() {
+        let voxel = if self
+            .creature_at(pos)
+            .is_some_and(|(_, marker)| material == 0 || marker == material)
+        {
+            // A creature marker shares the fluid already occupying this cell.
             let mut cell = previous;
-            cell.material = 0;
+            cell.material = material;
             cell
         } else if material == 0 {
             cosmos_core::voxel::Voxel::VACUUM
-        } else if self.materials.get(material).is_some_and(|def| {
-            matches!(
-                def.phase_at_293k,
-                cosmos_core::material::Phase::Liquid
-                    | cosmos_core::material::Phase::Gas
-                    | cosmos_core::material::Phase::Plasma
-            )
-        }) {
-            cosmos_core::voxel::Voxel::new(
-                0,
-                material,
-                u8::MAX,
-                previous
-                    .temperature_kelvin()
-                    .max(cosmos_core::voxel::DEFAULT_TEMPERATURE_KELVIN),
-                previous.pressure_pascal(),
-            )
+        } else if let Some(placed) = self.world.planets().placement_voxel(
+            self.world.biomes(),
+            &self.materials,
+            pos,
+            material,
+            previous,
+        ) {
+            placed
         } else {
-            cosmos_core::voxel::Voxel::new(
-                material,
-                previous.fluid_type,
-                previous.fluid_level,
-                previous
-                    .temperature_kelvin()
-                    .max(cosmos_core::voxel::DEFAULT_TEMPERATURE_KELVIN),
-                previous.pressure_pascal(),
-            )
+            tracing::error!(?pos, material, "received unknown placement material");
+            return;
         };
         let _ = self.world.set_voxel_lazy(pos, voxel);
-        self.wake_voxel_simulation(pos, previous, voxel);
+        self.simulation
+            .wake_voxel_simulation(self.world.voxels(), &self.materials, pos, previous);
         if material == processor_material {
             self.ensure_processor_block(pos);
         } else if self.machines.get_by_material(material).is_some() {
@@ -4084,6 +4064,11 @@ impl InGameSession {
             ServerPacket::CreatureSpawn(spawn) => self.apply_remote_creature_spawn(spawn),
             ServerPacket::CreatureUpdate(update) => self.apply_remote_creature_update(update),
             ServerPacket::CreatureDeath(death) => self.apply_remote_creature_death(death),
+            ServerPacket::Terrain(update) => {
+                self.simulation
+                    .terrain
+                    .apply_update(self.world.voxels_mut(), update);
+            }
             ServerPacket::VoxelChange(change) => {
                 self.apply_remote_voxel_change(change.pos, change.material);
             }
@@ -4606,7 +4591,8 @@ impl InGameSession {
         self.crafting_station = None;
         self.script_editor = None;
         self.mining.reset();
-        self.falling_blocks.clear();
+        self.simulation.terrain.restore(FallingTerrain::default());
+        self.simulation.terrain.placed.clear();
         self.ships.clear();
         self.boarding = BoardingState::OnFoot;
         self.target = None;
@@ -4802,8 +4788,14 @@ impl InGameSession {
             }));
     }
 
+    fn terrain_edited(&mut self, pos: WorldPos, previous: cosmos_core::voxel::Voxel) {
+        self.simulation
+            .terrain_edited(self.world.voxels_mut(), &self.materials, pos, previous);
+    }
+
     fn remove_world_actor_or_voxel(&mut self, pos: WorldPos) -> Option<MaterialId> {
         if let Some(robot_id) = self.robot_id_at(pos) {
+            let previous = self.world.get_voxel_lazy(pos);
             let robot = self
                 .robots
                 .remove(&robot_id)
@@ -4811,7 +4803,11 @@ impl InGameSession {
             let _ = self
                 .world
                 .set_voxel_lazy(robot.pose().position, cosmos_core::voxel::Voxel::VACUUM);
-            self.placed_voxels.remove(&robot.pose().position);
+            self.simulation
+                .terrain
+                .placed
+                .remove(&robot.pose().position);
+            self.terrain_edited(pos, previous);
             return Some(robot.material);
         }
         let previous = self.world.get_voxel_lazy(pos);
@@ -4821,88 +4817,10 @@ impl InGameSession {
             self.remove_processor_block(pos);
         }
         if removed.is_some() {
-            self.placed_voxels.remove(&pos);
-            let updated = self.world.get_voxel_lazy(pos);
-            self.wake_voxel_simulation(pos, previous, updated);
+            self.simulation.terrain.placed.remove(&pos);
+            self.terrain_edited(pos, previous);
         }
         removed
-    }
-
-    fn wake_voxel_simulation(
-        &mut self,
-        pos: WorldPos,
-        prev: cosmos_core::voxel::Voxel,
-        next: cosmos_core::voxel::Voxel,
-    ) {
-        use cosmos_core::material::Phase;
-        use cosmos_simulate::SimKind;
-
-        let (coord, local) = pos.to_chunk_and_local();
-        let is_liquid_id = |id: MaterialId| {
-            self.materials
-                .get(id)
-                .is_some_and(|def| matches!(def.phase_at_293k, Phase::Liquid))
-        };
-        let is_granular_id =
-            |id: MaterialId| self.materials.get(id).is_some_and(|def| def.granular);
-
-        let mut wake_fluid = is_liquid_id(prev.fluid_type)
-            || is_liquid_id(next.fluid_type)
-            || is_liquid_id(prev.material)
-            || is_liquid_id(next.material);
-        let mut wake_granular = is_granular_id(prev.material) || is_granular_id(next.material);
-
-        // Removing a solid block can unseal an adjacent liquid body or undermine granular sand/gravel.
-        if prev.material != 0 && next.material == 0 {
-            for dir in Direction::all() {
-                let (dx, dy, dz) = dir.offset();
-                let n_pos = WorldPos {
-                    x: pos.x + i64::from(dx),
-                    y: pos.y + i64::from(dy),
-                    z: pos.z + i64::from(dz),
-                };
-                let neighbor = self.world.voxels().get_voxel(n_pos);
-                if (neighbor.fluid_level > 0 && is_liquid_id(neighbor.fluid_type))
-                    || is_liquid_id(neighbor.material)
-                {
-                    wake_fluid = true;
-                }
-                if is_granular_id(neighbor.material) {
-                    wake_granular = true;
-                }
-            }
-        }
-
-        if wake_fluid {
-            self.simulation
-                .active_chunks
-                .activate_with_boundary_neighbors(SimKind::Fluid, coord, local);
-        }
-        if wake_granular {
-            self.simulation
-                .active_chunks
-                .activate_with_boundary_neighbors(SimKind::Granular, coord, local);
-        }
-
-        let is_hot_or_phase_active = |voxel: cosmos_core::voxel::Voxel| {
-            let has_matter = voxel.material != 0 || voxel.fluid_level > 0;
-            let temp = voxel.temperature_kelvin();
-            (has_matter && temp > 0.0 && (temp > 340.0 || temp < 260.0))
-                || [voxel.material, voxel.fluid_type].into_iter().any(|id| {
-                    matches!(
-                        self.materials.name_of(id),
-                        Some("lava" | "fire" | "furnace")
-                    )
-                })
-        };
-        if is_hot_or_phase_active(prev) || is_hot_or_phase_active(next) {
-            self.simulation
-                .active_chunks
-                .activate_with_boundary_neighbors(SimKind::Thermal, coord, local);
-            self.simulation
-                .active_chunks
-                .activate_with_boundary_neighbors(SimKind::Chemistry, coord, local);
-        }
     }
 
     fn build_target_positions(&self, origin: WorldPos, facing: Direction) -> Vec<WorldPos> {
@@ -4929,12 +4847,16 @@ impl InGameSession {
         placements
             .into_iter()
             .filter(|(pos, _)| can_interact_with(&self.player, *pos))
-            .filter(|(pos, _)| self.world.get_voxel_lazy(*pos).material == 0)
+            .filter(|(pos, _)| {
+                !self.simulation.terrain.occupies(*pos)
+                    && self.world.get_voxel_lazy(*pos).material == 0
+            })
             .collect()
     }
 
     fn can_break_placed_voxel(&self, pos: WorldPos) -> bool {
-        !matches!(self.game_mode, GameMode::Adventure) || self.placed_voxels.contains(&pos)
+        !matches!(self.game_mode, GameMode::Adventure)
+            || self.simulation.terrain.placed.contains(&pos)
     }
 
     fn target_break_action_kind(
@@ -5048,6 +4970,7 @@ impl InGameSession {
             .into_iter()
             .any(|pos| {
                 can_interact_with(&self.player, pos)
+                    && !self.simulation.terrain.occupies(pos)
                     && self.world.voxels().get_voxel(pos).material == 0
             })
     }
@@ -5095,15 +5018,13 @@ impl InGameSession {
         if material == self.robot_material() {
             let placed = self.deploy_robot(pos);
             if placed {
-                self.placed_voxels.insert(pos);
+                self.simulation.terrain.placed.insert(pos);
             }
             return (placed, false);
         }
         let previous = self.world.get_voxel_lazy(pos);
         let built_shelter = place_voxel_for_player(&mut self.world, &self.materials, pos, material);
-        let placed = self.world.get_voxel_lazy(pos);
-        self.wake_voxel_simulation(pos, previous, placed);
-        self.placed_voxels.insert(pos);
+        self.simulation.terrain.placed.insert(pos);
         if material == self.processor_material() {
             let state = self.default_processor_state(pos, material);
             self.machine_blocks.insert(pos, state.machine.clone());
@@ -5134,20 +5055,7 @@ impl InGameSession {
         if Some(material) == self.materials.id_of("campfire") {
             let _ = self.ignite_campfire(pos);
         }
-        if self.materials.get(material).is_some_and(|def| def.granular) {
-            let below = WorldPos {
-                x: pos.x,
-                y: pos.y.saturating_sub(1),
-                z: pos.z,
-            };
-            let gravity_m_s2 = self.local_gravity_magnitude_at(world_pos_center_dvec3(pos));
-            let _ = self.falling_blocks.spawn_column_above(
-                self.world.voxels_mut(),
-                &self.materials,
-                below,
-                gravity_m_s2,
-            );
-        }
+        self.terrain_edited(pos, previous);
         self.pending_packets
             .push(ServerPacket::VoxelChange(cosmos_net::VoxelChange {
                 pos,
@@ -5434,7 +5342,8 @@ impl InGameSession {
         }
         let heated = current.with_temperature_kelvin(900.0);
         let _ = self.world.set_voxel_lazy(pos, heated);
-        self.wake_voxel_simulation(pos, current, heated);
+        self.simulation
+            .wake_voxel_simulation(self.world.voxels(), &self.materials, pos, current);
         self.apply_event("light_campfire", 1);
         self.push_system_message("Campfire lit (900 K)");
         true
@@ -5829,14 +5738,17 @@ impl InGameSession {
     ) -> Result<(), String> {
         match *effect {
             ScriptEffect::PlaceVoxel { offset, material } => {
+                if self.materials.get(material).is_none() {
+                    return Err(format!("script placed unknown material {material}"));
+                }
                 let target = Self::offset_world_pos(processor_pos, offset);
-                if self.world.get_voxel_lazy(target).material != 0 {
+                let previous = self.world.get_voxel_lazy(target);
+                if self.simulation.terrain.occupies(target) || previous.material != 0 {
                     return Err(format!("script place target {target:?} is occupied"));
                 }
-                let _ = self
-                    .world
-                    .set_voxel_lazy(target, cosmos_core::voxel::Voxel::solid(material));
-                self.placed_voxels.insert(target);
+                let _ = place_voxel_for_player(&mut self.world, &self.materials, target, material);
+                self.simulation.terrain.placed.insert(target);
+                self.terrain_edited(target, previous);
                 self.pending_packets
                     .push(ServerPacket::VoxelChange(cosmos_net::VoxelChange {
                         pos: target,
@@ -5939,7 +5851,7 @@ impl InGameSession {
                 .map_err(|error| {
                     format!("script agri.harvest target {target:?} failed: {error}")
                 })?;
-                self.placed_voxels.remove(&target);
+                self.simulation.terrain.placed.remove(&target);
                 Ok(())
             }
             ScriptEffect::AgriculturePlant {
@@ -5955,7 +5867,7 @@ impl InGameSession {
                     seed_material,
                 )
                 .map_err(|error| format!("script agri.plant target {target:?} failed: {error}"))?;
-                self.placed_voxels.insert(target);
+                self.simulation.terrain.placed.insert(target);
                 Ok(())
             }
             ScriptEffect::AgricultureFertilize { offset } => {
@@ -6750,6 +6662,7 @@ impl InGameSession {
         };
         let material = robot.material;
         let origin = robot.pose().position;
+        let previous = self.world.get_voxel_lazy(origin);
         let player_pos = self.player_position();
         let moved = if let Some(next) = move_materialized_actor(
             &mut robot,
@@ -6759,8 +6672,9 @@ impl InGameSession {
             target,
             player_pos,
         ) {
-            self.placed_voxels.remove(&origin);
-            self.placed_voxels.insert(next);
+            self.simulation.terrain.placed.remove(&origin);
+            self.simulation.terrain.placed.insert(next);
+            self.terrain_edited(origin, previous);
             robot.traveled_voxels += 1;
             self.apply_event("robot_move_voxel", 1);
             true
@@ -6784,8 +6698,11 @@ impl InGameSession {
             if snapshot.cargo_empty() {
                 if let Some(ore_pos) = self.nearest_ore_voxel(robot_pos, 16) {
                     if can_interact_with(&snapshot, ore_pos) {
+                        let previous = self.world.get_voxel_lazy(ore_pos);
                         let material = remove_voxel_for_player(&mut self.world, ore_pos)
                             .expect("ore voxel should still exist while robot harvests");
+                        self.simulation.terrain.placed.remove(&ore_pos);
+                        self.terrain_edited(ore_pos, previous);
                         let item = self
                             .items
                             .item_for_material(material)
@@ -7238,6 +7155,218 @@ mod tests {
             achievements(),
         );
         (active_planet, session)
+    }
+
+    async fn check_eviction(
+        dir: &std::path::Path,
+        evicted: cosmos_engine::PersistenceBatch,
+        session: &InGameSession,
+        tip: cosmos_core::coord::WorldPos,
+    ) {
+        let database =
+            cosmos_storage::StorageDatabase::open(crate::save::world_database_path(dir)).unwrap();
+        let (tx, rx) = tokio::sync::mpsc::channel(1);
+        tx.try_send(evicted).unwrap();
+        drop(tx);
+        cosmos_engine::run_persistence_worker(rx, database.clone())
+            .await
+            .unwrap();
+        let (coord, pos) = tip.to_chunk_and_local();
+        let grid = database.load_chunk_bundle(coord).unwrap().unwrap().chunk;
+        assert_eq!(grid.material[pos.to_index()], 0);
+        assert_eq!(database.world_tick().unwrap(), session.world_tick());
+        assert_eq!(
+            database.load_falling_terrain().unwrap().bodies,
+            session.falling_blocks()
+        );
+    }
+
+    #[tokio::test]
+    async fn evicted_crown_survives_a_save_in_flight_and_a_second_save_after_landing() {
+        use std::time::Duration;
+
+        use crate::save::{load_singleplayer_snapshot, save_singleplayer_session};
+        use crate::streaming::ChunkStreamer;
+        use cosmos_core::coord::ChunkCoord;
+        use cosmos_core::voxel::Voxel;
+
+        let (planet, mut session) = survival_session();
+        let feet = session.player_position();
+        let at = |h| planet.habitat_offset(feet, 2, h, 0);
+        let oak = session.world().vegetation().get_by_name("oak").unwrap();
+        let wood = Voxel::solid(oak.trunk_material);
+        let tip = Voxel::solid(oak.leaf_material).with_temperature_kelvin(288.);
+        let stone = Voxel::solid(session.materials.id_of("stone").unwrap());
+        for (h, cell) in [(0, stone), (1, wood), (2, wood), (3, wood), (4, tip)] {
+            session.world_mut().set_voxel_lazy(at(h), cell);
+        }
+        session
+            .world_mut()
+            .voxels_mut()
+            .set_latent_heat_j(at(4), 123.);
+        session.apply_probe(InteractionProbeResult {
+            hit: Some(InteractionTarget {
+                hit: at(2),
+                place: planet.habitat_offset(feet, 1, 2, 0),
+                face: Direction::NegX,
+                material: wood.material,
+            }),
+        });
+        assert!(session.break_target());
+        session.tick_world();
+        assert_eq!(session.falling_blocks().len(), 1);
+        let crown = session.falling_blocks()[0].clone();
+        assert_eq!(crown.cells.len(), 2);
+        assert_ne!(crown.pose.velocity_m_s, [0.; 3]);
+
+        let home = at(2).to_chunk_and_local().0;
+        let away = ChunkCoord {
+            x: home.x + 12,
+            ..home
+        };
+        let streamer = || {
+            ChunkStreamer::new(
+                planet.clone(),
+                compiled_assets::biomes(),
+                compiled_assets::vegetation(),
+                compiled_assets::pois(),
+                SpawnArea::new(1, 1),
+            )
+        };
+        let leave = |session: &mut InGameSession| {
+            assert!(streamer().update(session.world_mut(), away));
+            assert!(session.world().voxels().get_chunk(home).is_none());
+            assert!(session.world().unloaded_chunks().contains_key(&home));
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let save_and_load = |session: &InGameSession| {
+            save_singleplayer_session(dir.path(), session, Duration::from_secs(1)).unwrap();
+            let saved = load_singleplayer_snapshot(dir.path()).unwrap().unwrap();
+            let (_, mut loaded) = survival_session();
+            saved.restore_world(loaded.world_mut()).unwrap();
+            saved.restore_session(&mut loaded);
+            loaded
+        };
+
+        let (changed, batch) = streamer().update_with_checkpoint(&mut session, away);
+        assert!(changed);
+        let evicted = batch.expect("evict the modified tree");
+        check_eviction(dir.path(), evicted, &session, at(3)).await;
+        let mut loaded = save_and_load(&session);
+        assert_eq!(loaded.falling_blocks(), &[crown]);
+        leave(&mut loaded);
+        // A fresh streamer has never seen this tree. Physics can ask for a
+        // cell before any background generation job has arrived.
+        assert_eq!(loaded.world_mut().get_voxel_lazy(at(1)), wood);
+        streamer().update(loaded.world_mut(), home);
+        for h in 2..=4 {
+            assert_eq!(loaded.world_mut().get_voxel_lazy(at(h)).material, 0);
+        }
+        for _ in 0..20 {
+            loaded.tick_world();
+            if loaded.falling_blocks().is_empty() {
+                break;
+            }
+        }
+        assert_eq!(loaded.falling_blocks(), []);
+        leave(&mut loaded);
+        let landed = save_and_load(&loaded);
+        assert_eq!(landed.falling_blocks(), []);
+        let world = landed.world().voxels();
+        assert_eq!(world.get_voxel(at(1)), wood);
+        assert_eq!(world.get_voxel(at(2)), wood);
+        assert_eq!(world.get_voxel(at(3)), tip);
+        assert!((world.latent_heat_j(at(3)) - 123.).abs() < f32::EPSILON);
+        assert_eq!(world.get_voxel(at(4)).material, 0);
+    }
+
+    #[test]
+    fn singleplayer_and_restarted_server_continue_the_same_fall() {
+        use crate::save::{
+            load_singleplayer_snapshot, save_singleplayer_session, world_database_path,
+        };
+        use cosmos_core::voxel::Voxel;
+        use cosmos_net::ServerFrame;
+        use cosmos_server::{Server, ServerConfig};
+
+        let (planet, mut session) = survival_session();
+        let feet = session.player_position();
+        let at = |height| planet.habitat_offset(feet, 2, height, 0);
+        let stone = session.materials.id_of("stone").unwrap();
+        let sand = session.materials.id_of("sand").unwrap();
+        let grain = Voxel::solid(sand)
+            .with_temperature_kelvin(276.)
+            .with_pressure_pascal(5_000.);
+        for (height, voxel) in [
+            (-1, Voxel::solid(stone)),
+            (0, Voxel::VACUUM),
+            (1, Voxel::solid(stone)),
+            (2, grain),
+        ] {
+            session.world_mut().set_voxel_lazy(at(height), voxel);
+        }
+        session.simulation.terrain.placed.insert(at(2));
+        session.apply_probe(InteractionProbeResult {
+            hit: Some(InteractionTarget {
+                hit: at(1),
+                place: planet.habitat_offset(feet, 1, 1, 0),
+                face: Direction::NegX,
+                material: stone,
+            }),
+        });
+        assert!(session.break_target());
+        session.tick_world();
+        assert_eq!(session.falling_blocks().len(), 1);
+        let airborne = &session.falling_blocks()[0];
+        assert_eq!(airborne.cells[0].voxel, grain);
+        assert!(airborne.cells[0].placed);
+        assert_ne!(airborne.pose.velocity_m_s, [0.; 3]);
+        let dir = tempfile::tempdir().unwrap();
+        save_singleplayer_session(dir.path(), &session, std::time::Duration::from_secs(1)).unwrap();
+        let saved = load_singleplayer_snapshot(dir.path()).unwrap().unwrap();
+        assert_eq!(saved.falling.bodies, session.falling_blocks());
+        let (_, mut restored) = survival_session();
+        saved.restore_world(restored.world_mut()).unwrap();
+        saved.restore_session(&mut restored);
+        assert_eq!(restored.world_tick(), session.world_tick());
+        assert_eq!(restored.falling_blocks(), session.falling_blocks());
+        assert_eq!(restored.world().voxels().get_voxel(at(2)).material, 0);
+        let mut server = Server::with_config(world_database_path(dir.path()), ServerConfig::new(1));
+        assert_eq!(server.simulation().terrain.motion(), &saved.falling);
+
+        let mut landings = 0;
+        for _ in 0..20 {
+            session.tick_world();
+            restored.tick_world();
+            let frame = ServerFrame::decode(&server.tick_frame().encode()).unwrap();
+            assert_eq!(frame.tick, Tick(session.world_tick()));
+            for packet in &frame.voxel_ops {
+                if let ServerPacket::Terrain(update) = packet {
+                    assert_eq!(update.spawned, [] as [cosmos_core::terrain::FallingBody; 0]);
+                    landings += update.settled.len();
+                    if !update.settled.is_empty() {
+                        let landing = update.edits.iter().find(|cell| cell.pos == at(0)).unwrap();
+                        assert_eq!(landing.voxel, grain);
+                        assert!(landing.placed);
+                    }
+                }
+            }
+            let motion = session.simulation().terrain.motion();
+            assert_eq!(server.simulation().terrain.motion(), motion);
+            assert_eq!(restored.simulation().terrain.motion(), motion);
+            if motion.bodies.is_empty() {
+                break;
+            }
+        }
+        assert_eq!(landings, 1);
+        for game in [&session, &restored] {
+            assert_eq!(game.world().voxels().get_voxel(at(0)), grain);
+            assert!(game.simulation.terrain.placed.contains(&at(0)));
+            for h in [1, 2] {
+                assert_eq!(game.world().voxels().get_voxel(at(h)).material, 0);
+                assert!(!game.simulation.terrain.placed.contains(&at(h)));
+            }
+        }
     }
 
     #[test]
@@ -10669,6 +10798,29 @@ mod tests {
         session.apply_remote_voxel_change(target_pos, 0);
         session.apply_remote_voxel_change(target_pos, 0);
         assert_eq!(session.take_break_effects().len(), 1);
+    }
+
+    #[test]
+    fn remote_placements_preserve_the_local_temperature_and_replace_the_medium() {
+        use cosmos_core::voxel::Voxel;
+        let (_, mut session) = survival_session();
+        session.configure_as_remote_client(IdentityCode::from_bytes([4; 8]));
+        let pos = offset(session.player_position(), 2, 1, 0);
+        let water = session.materials.id_of("water").unwrap();
+        let stone = session.materials.id_of("stone").unwrap();
+        let cold = Voxel::new(0, water, 40, 278., 90_000.);
+        session.world_mut().set_voxel_lazy(pos, cold);
+
+        session.apply_remote_voxel_change(pos, water);
+        assert_eq!(
+            session.world().voxels().get_voxel(pos),
+            cold.with_fluid(water, u8::MAX)
+        );
+        session.apply_remote_voxel_change(pos, stone);
+        assert_eq!(
+            session.world().voxels().get_voxel(pos),
+            Voxel::new(stone, 0, 0, 278., 90_000.)
+        );
     }
 
     #[test]

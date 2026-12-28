@@ -6,7 +6,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use anyhow::Context;
 use cosmos_storage::{
     ChatRecord, ChunkRecord, CreatureRecord, DirtyChunk, MachineRecord, PlayerPubkey, ScriptRecord,
-    StorageDatabase, decode_chunk_bundle, encode_chunk_bundle,
+    StorageDatabase, decode_chunk_bundle, encode_chunk_bundle, encode_packed_chunk,
 };
 use serde::{Deserialize, Serialize};
 use zip::ZipArchive;
@@ -73,6 +73,10 @@ struct StoredBlueprint {
 /// Complete snapshot of persisted singleplayer state used to resume a session.
 #[derive(Debug, Clone)]
 pub struct ResumeSnapshot {
+    /// World clock saved with the terrain and its moving fragments.
+    pub world_tick: u64,
+    /// Detached grains and crowns at this tick.
+    pub falling: cosmos_core::terrain::FallingTerrain,
     /// Saved player state record.
     pub player: cosmos_storage::PlayerRecord,
     /// Saved chunk records.
@@ -498,10 +502,6 @@ pub fn import_save_slot(archive_path: &Path) -> anyhow::Result<PathBuf> {
 /// # Errors
 ///
 /// Returns an error if opening the save database, writing records, or updating metadata fails.
-///
-/// # Panics
-///
-/// Panics if encoding a loaded world chunk fails.
 pub fn save_singleplayer_session(
     save_dir: &Path,
     session: &InGameSession,
@@ -512,17 +512,29 @@ pub fn save_singleplayer_session(
     let database_path = world_database_path(save_dir);
     let storage = StorageDatabase::open(&database_path)
         .with_context(|| format!("open save database {}", database_path.display()))?;
-    let chunks = session
-        .world()
+    let world = session.world();
+    let resident = world
         .voxels()
         .iter_chunks()
-        .map(|(_, chunk)| DirtyChunk {
-            record: encode_chunk_bundle(chunk, None).expect("encode loaded chunk"),
-        })
-        .collect::<Vec<_>>();
-    storage.write_chunk_batch(&chunks)?;
+        .map(|(_, chunk)| encode_chunk_bundle(chunk, None));
+    let unloaded = world
+        .unloaded_chunks()
+        .iter()
+        .filter(|(coord, _)| world.voxels().get_chunk(**coord).is_none())
+        .map(|(&coord, chunk)| encode_packed_chunk(coord, std::sync::Arc::clone(chunk), None));
+    let chunks = resident
+        .chain(unloaded)
+        .map(|record| record.map(|record| DirtyChunk { record }))
+        .collect::<Result<Vec<_>, _>>()
+        .context("encode saved terrain")?;
+    storage.write_terrain(
+        session.world_tick(),
+        &chunks,
+        &session.snapshot_placed_voxels(),
+        session.simulation().terrain.motion(),
+        0,
+    )?;
     storage.write_player(LOCAL_PLAYER_PUBKEY, &session.snapshot_player_record())?;
-    storage.replace_placed_voxels(&session.snapshot_placed_voxels())?;
     storage.replace_creatures(&session.snapshot_creature_records())?;
     storage.replace_machines(&session.snapshot_machine_records())?;
     storage.replace_scripts(&session.snapshot_script_records())?;
@@ -565,6 +577,8 @@ pub fn load_singleplayer_snapshot(save_dir: &Path) -> anyhow::Result<Option<Resu
         return Ok(None);
     };
     Ok(Some(ResumeSnapshot {
+        world_tick: storage.world_tick()?,
+        falling: storage.load_falling_terrain()?,
         player,
         chunks: storage.load_chunks()?,
         placed_voxels: storage.load_placed_voxels()?,
@@ -588,13 +602,18 @@ impl ResumeSnapshot {
     pub fn restore_world(&self, world: &mut cosmos_planet::GameWorld) -> anyhow::Result<()> {
         for record in &self.chunks {
             let bundle = decode_chunk_bundle(record).context("decode saved chunk")?;
-            world.insert_generated_chunk(bundle.chunk);
+            world.insert_saved_chunk(bundle.chunk);
         }
         Ok(())
     }
 
     /// Restores player, placed voxels, chat, creatures, machines, and scripts into `session`.
     pub fn restore_session(&self, session: &mut InGameSession) {
+        session.set_world_tick(self.world_tick);
+        session
+            .simulation_mut()
+            .terrain
+            .restore(self.falling.clone());
         session.restore_player_record(self.player.clone());
         session.restore_placed_voxels(&self.placed_voxels);
         session.restore_chat_records(&self.chat);
@@ -1388,7 +1407,10 @@ mod tests {
                     if *pos == target_pos && *material == 5
             )
         }));
-        assert_eq!(restored.world().voxels().get_voxel(target_pos).material, 5);
+        let poured = restored.world().voxels().get_voxel(target_pos);
+        assert_eq!(poured.material, 0);
+        assert_eq!(poured.fluid_type, materials.id_of("water").unwrap());
+        assert_eq!(poured.fluid_level, u8::MAX);
     }
 
     #[test]

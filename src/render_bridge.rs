@@ -12,7 +12,8 @@ use cosmos_render::{
 use cosmos_voxel::{ChunkData, VoxelWorld};
 use rustc_hash::{FxHashMap, FxHashSet};
 
-use cosmos::falling_blocks::{FallingBlockRenderer, FallingBlockSnapshot};
+use cosmos::falling_blocks::FallingBlockRenderer;
+use cosmos_core::terrain::FallingBody;
 
 use crate::creature_render::CreatureDynamicRenderer;
 use crate::ingame::{
@@ -377,19 +378,11 @@ impl RenderBridge {
     }
 
     /// Interpolate joints and refresh motion vectors between simulation ticks.
-    pub fn sync_creatures(
-        &mut self,
-        presenter: &mut ComputePresenter,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        dt_seconds: f32,
-    ) {
+    pub fn sync_creatures(&mut self, presenter: &mut ComputePresenter, dt_seconds: f32) {
         self.creatures.sync_to_presenter(
             &self.snapshots,
             dt_seconds,
             presenter,
-            device,
-            queue,
             crate::creature_render::Terrain {
                 scene: self.arena.view(),
                 palette: &self.phases.palette,
@@ -399,41 +392,26 @@ impl RenderBridge {
     }
 
     /// Removes all creature dynamic bodies and clears marker masks when exiting a session.
-    pub fn clear_creatures(
-        &mut self,
-        presenter: &mut ComputePresenter,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-    ) {
+    pub fn clear_creatures(&mut self, presenter: &mut ComputePresenter) {
         self.snapshots.clear();
         self.hidden_creature_positions.clear();
         self.hidden_creature_indices.clear();
-        self.creatures.clear(presenter, device, queue);
+        self.creatures.clear(presenter);
     }
 
-    /// Synchronizes airborne falling granular blocks into `1x1x1` GPU dynamic bodies
-    /// at their continuous SI world positions.
-    #[allow(dead_code, reason = "called by Wave 2 runtime integration")]
+    /// Present the latest fixed-step poses without touching authoritative motion.
     pub fn sync_falling_blocks(
         &mut self,
         presenter: &mut ComputePresenter,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        entities: &[FallingBlockSnapshot],
+        entities: &[FallingBody],
+        phase: f64,
     ) {
-        self.falling_blocks
-            .sync_to_presenter(entities, presenter, device, queue);
+        self.falling_blocks.sync_to_sink(entities, phase, presenter);
     }
 
     /// Removes all falling-block dynamic bodies when exiting an active session.
-    #[allow(dead_code, reason = "called by Wave 2 runtime integration")]
-    pub fn clear_falling_blocks(
-        &mut self,
-        presenter: &mut ComputePresenter,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-    ) {
-        self.falling_blocks.clear(presenter, device, queue);
+    pub fn clear_falling_blocks(&mut self, presenter: &mut ComputePresenter) {
+        self.falling_blocks.clear(presenter);
     }
 
     /// Mark the presenter's GPU scene arena out of sync (e.g. after clearing it

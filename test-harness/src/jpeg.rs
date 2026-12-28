@@ -219,14 +219,22 @@ pub async fn render_present_shader_to_frame(
     // client.
     presenter.upload_material_palette(&gpu.device, &gpu.queue, &build_material_palette(&materials));
 
-    // Eye adaptation is temporal: the exposure buffer lerps toward the target
-    // by a fraction each frame. A single-frame capture is therefore a picture
-    // of a transient, and its brightness depends on how far one lerp happens to
-    // get — useless as a regression baseline. Settle first, then capture.
-    for _ in 0..ADAPTATION_SETTLE_FRAMES {
-        let _ = presenter.render_to_rgb(&gpu.device, &gpu.queue, preset.as_u32());
-    }
+    settle_exposure(&gpu, &mut presenter, preset.as_u32());
     Ok(presenter.render_to_rgb(&gpu.device, &gpu.queue, preset.as_u32()))
+}
+
+fn settle_exposure(gpu: &HeadlessGpu, presenter: &mut ComputePresenter, preset: u32) {
+    for _ in 0..ADAPTATION_SETTLE_FRAMES {
+        // Submit each frame so the next uniform update follows its consumer.
+        // Only the final image needs a copy and a CPU wait.
+        let mut encoder = gpu
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("settle exposure"),
+            });
+        presenter.encode_compute_only(&gpu.device, &gpu.queue, &mut encoder, preset);
+        gpu.queue.submit([encoder.finish()]);
+    }
 }
 
 /// Renders the default [`FrameRequest`] for `preset` and writes a JPEG to `out_path`.

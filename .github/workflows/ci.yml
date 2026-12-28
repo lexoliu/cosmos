@@ -163,20 +163,20 @@ jobs:
         uses: ./.github/actions/reclaim-runner-disk
       - name: Install Linux runtime and headless Vulkan packages
         if: matrix.needs_alsa_udev || matrix.needs_vulkan
-        env:
-          NEEDS_ALSA_UDEV: ${{ matrix.needs_alsa_udev }}
-          NEEDS_VULKAN: ${{ matrix.needs_vulkan }}
-        run: |
-          set -euo pipefail
-          pkgs=()
-          if [ "${NEEDS_ALSA_UDEV}" = "true" ]; then
-            pkgs+=(libasound2-dev libudev-dev)
-          fi
-          if [ "${NEEDS_VULKAN}" = "true" ]; then
-            pkgs+=(mesa-vulkan-drivers libvulkan1)
-          fi
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends "${pkgs[@]}"
+        id: runtime
+        uses: ./.github/actions/linux-runtime
+        with:
+          audio: ${{ matrix.needs_alsa_udev }}
+          vulkan: ${{ matrix.needs_vulkan }}
+      - name: Reuse Mesa's compiled shaders
+        if: matrix.needs_vulkan
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: ${{ runner.temp }}/mesa-shaders
+          # Mesa validates individual shader keys. Keep unchanged pipelines
+          # available across shader edits, but not across driver updates.
+          key: mesa-shaders-${{ steps.runtime.outputs.driver }}-${{ hashFiles('assets/shaders/**/*.wgsl', 'Cargo.lock') }}
+          restore-keys: mesa-shaders-${{ steps.runtime.outputs.driver }}-
       - uses: dtolnay/rust-toolchain@stable
       - uses: taiki-e/install-action@nextest
       - uses: water-rs/stow@main
@@ -187,6 +187,7 @@ jobs:
         env:
           NEXTEST_CMDS: ${{ toJson(matrix.commands) }}
           NEXTEST_PROFILE: lavapipe
+          MESA_SHADER_CACHE_DIR: ${{ runner.temp }}/mesa-shaders
           # Nextest already runs one process per available CPU. Keep
           # Lavapipe from creating another full worker pool in each one.
           LP_NUM_THREADS: "1"
@@ -237,20 +238,10 @@ jobs:
         uses: ./.github/actions/reclaim-runner-disk
       - name: Install Linux runtime and headless Vulkan packages
         if: needs.scope.outputs.client_needs_alsa_udev == 'true' || needs.scope.outputs.client_needs_vulkan == 'true'
-        env:
-          NEEDS_ALSA_UDEV: ${{ needs.scope.outputs.client_needs_alsa_udev }}
-          NEEDS_VULKAN: ${{ needs.scope.outputs.client_needs_vulkan }}
-        run: |
-          set -euo pipefail
-          pkgs=()
-          if [ "${NEEDS_ALSA_UDEV}" = "true" ]; then
-            pkgs+=(libasound2-dev libudev-dev)
-          fi
-          if [ "${NEEDS_VULKAN}" = "true" ]; then
-            pkgs+=(mesa-vulkan-drivers libvulkan1)
-          fi
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends "${pkgs[@]}"
+        uses: ./.github/actions/linux-runtime
+        with:
+          audio: ${{ needs.scope.outputs.client_needs_alsa_udev }}
+          vulkan: ${{ needs.scope.outputs.client_needs_vulkan }}
       - uses: dtolnay/rust-toolchain@stable
       - uses: taiki-e/install-action@nextest
       - uses: water-rs/stow@main

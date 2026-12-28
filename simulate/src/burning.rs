@@ -94,6 +94,7 @@ impl Default for BurningStepConfig {
 pub struct BurningState {
     burned_mass_kg: FxHashMap<WorldPos, f64>,
     pending_co2_mol: FxHashMap<WorldPos, f64>,
+    consumed: Vec<(WorldPos, Voxel)>,
 }
 
 impl BurningState {
@@ -113,6 +114,12 @@ impl BurningState {
     #[must_use]
     pub fn pending_co2_mol(&self, pos: WorldPos) -> f64 {
         self.pending_co2_mol.get(&pos).copied().unwrap_or(0.0)
+    }
+
+    /// Take this step's ash conversions in resolution order. The old voxel
+    /// identifies the load-bearing material removed from each position.
+    pub fn take_consumed(&mut self) -> Vec<(WorldPos, Voxel)> {
+        std::mem::take(&mut self.consumed)
     }
 
     /// Removes all tracked combustion entries belonging to an evicted chunk.
@@ -166,6 +173,7 @@ pub fn step_burning_with_state(
     wind: Option<&WeatherState>,
     config: BurningStepConfig,
 ) -> BurningStepStats {
+    state.consumed.clear();
     if active.is_empty() || config.dt_seconds <= 0.0 {
         return BurningStepStats::default();
     }
@@ -605,6 +613,7 @@ fn convert_to_ash(
     ash_id: Option<MaterialId>,
     state: &mut BurningState,
 ) {
+    state.consumed.push((pos, burning));
     burning.material = ash_id.unwrap_or(VACUUM_MATERIAL_ID);
     burning.fluid_type = VACUUM_MATERIAL_ID;
     burning.fluid_level = 0;
@@ -856,6 +865,14 @@ optical = { albedo = [0.45, 0.3, 0.15], roughness = 0.9, metallic = 0.0, emissio
             config,
         );
         assert_eq!(stats.consumed_voxels, 1);
+        let consumed = burn_state.take_consumed();
+        assert_eq!(consumed.len(), 1);
+        assert_eq!(consumed[0].0, pos);
+        assert_eq!(consumed[0].1.material, tinder);
+        assert_eq!(
+            burn_state.take_consumed(),
+            [] as [(cosmos_core::coord::WorldPos, cosmos_core::voxel::Voxel); 0]
+        );
         assert!(stats.o2_levels_consumed > 0);
         assert!(stats.co2_levels_emitted > 0);
         assert_eq!(world.get_voxel(pos).material, ash);

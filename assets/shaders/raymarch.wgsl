@@ -103,6 +103,10 @@ fn body_displacement_at(world_hit_pos: vec3<f32>) -> vec3<f32> {
     return vec3<f32>(0.0, 0.0, 0.0);
 }
 
+fn leaf_displacement(voxel: vec3<i32>, prev_t: f32) -> vec3<f32> {
+    return foliage_wind_offset_at(voxel, params.time_s) - foliage_wind_offset_at(voxel, prev_t);
+}
+
 @compute @workgroup_size(8, 8, 1)
 fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (gid.x == 0u && gid.y == 0u) {
@@ -148,21 +152,28 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             var body_disp = vec3<f32>(0.0, 0.0, 0.0);
             if (hit.body_index != SCENE_NO_BODY) {
                 body_disp = dynamic_body_world_displacement(hit.body_index, surf_rel_curr);
-            } else if (material_is_porous_foliage(hit.material) && params.time_s > 0.0 && params.wind_strength > 1e-4) {
+            }
+            if (material_is_porous_foliage(hit.material) && params.time_s > 0.0 && params.wind_strength > 1e-4) {
                 let prev_t = max(params.time_s - params.delta_time_s, 0.0);
-                body_disp = foliage_wind_offset_at(hit.voxel, params.time_s)
-                    - foliage_wind_offset_at(hit.voxel, prev_t);
-            } else if (material_surface_class(hit.material) == 3u && params.wind_strength > 0.0
+                if (hit.body_index == SCENE_NO_BODY) {
+                    body_disp = leaf_displacement(hit.voxel, prev_t);
+                } else {
+                    let body = dynamic_bodies[hit.body_index];
+                    if (body.payload_meta.w != 0u) {
+                        let rest = terrain_source(body) + hit.voxel;
+                        body_disp += quat_rotate(body.prev_rotation, leaf_displacement(rest, prev_t));
+                    }
+                }
+            } else if (hit.body_index == SCENE_NO_BODY && material_surface_class(hit.material) == 3u && params.wind_strength > 0.0
                        && params.time_s > 0.0 && hit.distance < MEADOW_RANGE) {
                 let up = growth_frame(voxel_radial(hit.voxel))[1];
                 let h = blade_height(dot(origin + surf_rel_curr, up));
                 if (h > 0.0 && dot(world_normal, up) > 0.5) {
                     let prev_t = max(params.time_s - params.delta_time_s, 0.0);
-                    let delta = foliage_wind_offset_at(hit.voxel, params.time_s)
-                        - foliage_wind_offset_at(hit.voxel, prev_t);
+                    let delta = leaf_displacement(hit.voxel, prev_t);
                     body_disp = (delta - up * dot(up, delta)) * meadow_flex(h);
                 }
-            } else {
+            } else if (hit.body_index == SCENE_NO_BODY) {
                 body_disp = body_displacement_at(origin + surf_rel_curr);
             }
             // Express the previous-frame surface position relative to the

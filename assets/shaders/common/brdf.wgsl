@@ -46,7 +46,13 @@ fn bounce_color(hit: RayHit, pos: vec3<f32>, n: vec3<f32>) -> vec3<f32> {
     if (hit.body_index != SCENE_NO_BODY) {
         let body = dynamic_bodies[hit.body_index];
         let local = quat_rotate(body.inv_rotation, pos - scene_camera_origin() - body.pos_rel_radius.xyz);
-        let color = filtered_albedo(material, local, quat_rotate(body.inv_rotation, n));
+        let face = quat_rotate(body.inv_rotation, n);
+        if (body.payload_meta.w != 0u) {
+            let source = terrain_source(body);
+            let basis = growth_frame(voxel_radial(source + hit.voxel));
+            return filtered_albedo(material, (vec3<f32>(surface_voxel(source)) + local) * basis, face * basis);
+        }
+        let color = filtered_albedo(material, local, face);
         return coat_color(material, color, body.grid_dims_flags.w);
     }
     let basis = growth_frame(voxel_radial(hit.voxel));

@@ -82,6 +82,7 @@ ServerPacket {
         part_health: [f32; BodyPart::COUNT],   // ordered by `BodyPart::iter()` — never an unordered Vec
     },
     VoxelChange,
+    Terrain { edits, spawned, moved, settled },
     PlayerJoined / PlayerLeft,
     ChatBroadcast { sender_name: String, content: String },
     ScriptOutput { pos: WorldPos, text: String },
@@ -99,13 +100,15 @@ ServerPacket {
 }
 ```
 
+Protocol version 2 carries moving terrain over the reliable ordered voxel stream. A join or detachment sends each shape once with its id, full cells, centre of mass and motion. Subsequent ticks send poses. A landing retires the id together with the final grid writes. Client input is unchanged.
+
 ## Transport model (QUIC streams + RFC 9221 Datagrams)
 
 The project uses **Quinn** (QUIC) mapped cleanly onto native QUIC primitives so chunk transfers, control events, and real-time voice/positions never head-of-line-block one another:
 
 | Channel | QUIC Primitive | Delivery | Use cases |
 |---|---|---|---|
-| **Control & Events** | Single bidirectional stream (`Stream 0`) | Reliable, ordered | Handshake, chat, voxel edit commands, script commands, achievements, 1 Hz `TimeSync`, coalesced reliable tick events (`VoxelChange`, `CreatureSpawn`, `CreatureDeath`) |
+| **Control & Events** | Single bidirectional stream (`Stream 0`) | Reliable, ordered | Handshake, chat, voxel edit commands, script commands, achievements, 1 Hz `TimeSync`, coalesced reliable tick events (`VoxelChange`, `Terrain`, `CreatureSpawn`, `CreatureDeath`) |
 | **Chunk Streaming** | One server→client unidirectional stream **per chunk** | Reliable across stream, unordered between chunks | Distance-prioritised `ChunkData` payloads (RLE pre-pass + `lz4_flex`) |
 | **Real-time State & Voice** | **RFC 9221 QUIC Unreliable Datagrams** | Unreliable, zero head-of-line blocking, MTU-sized | High-rate `EntityUpdate` / `CreatureUpdate` poses and 20 ms `VoiceFrame` Opus packets |
 
@@ -194,8 +197,10 @@ The storage crate (`cosmos-storage`) provides a redb-backed persistence layer.
 
 | Table | Key | Value | Purpose |
 |---|---|---|---|
-| `META_TABLE` | `&str` (`"schema_version"`, `"world_tick"`, `"next_chat_seq"`, `"next_event_seq"`) | `[u8; 8]` (LE `u32`/`u64`) | Database schema version and monotonic global counters. Written atomically with checkpoints. |
+| `META_TABLE` | `&str` (`"schema_version"`, `"world_tick"`, `"next_chat_seq"`, `"next_event_seq"`, `"last_falling_id"`) | `[u8; 8]` (LE `u32`/`u64`) | Database schema version and monotonic global counters. Written atomically with checkpoints. |
 | `CHUNK_TABLE` | `[u8; 12]` (`ChunkCoord`: 3 × `i32` LE) | `Vec<u8>` (RLE + `zstd`-compressed `ChunkRecord`) | `ChunkData`, `ChunkExtData`, `latent_heat_j`, `ChunkBlockEntities`, and `ChunkAgriData`. |
+| `PLACED_VOXEL_TABLE` | `[u8; 24]` (world position) | Presence flag | Player-placed cells on the static grid. |
+| `FALLING_TABLE` | `u64` (body id) | bitcode `FallingBody` | Local cells with full voxel state, latent heat and placement, source origin, centre of mass, previous and current position, and velocity. |
 | `SCRIPT_TABLE` | `[u8; 24]` (`WorldPos`: 3 × `i64` LE) | `Vec<u8>` (bitcode `ScriptRecord`) | Installed `ComputeChip`, UTF-8 `editor_buffer`, executable `ScriptProgram` (`Python` source or `Wasm` component bytes), and `running` state. |
 | `CHAT_TABLE` | `u64` (monotonic sequence ID from `next_chat_seq`) | `Vec<u8>` (bitcode `ChatRecord`) | Chat history (carrying `unix_ms`, sender pubkey, text); concurrent messages in the same millisecond never collide. |
 | `CREATURE_TABLE` | `u64` (`creature_id`) | `Vec<u8>` (bitcode `CreatureState`) | Frozen/persisted multi-voxel creature pose, body-part health, needs, and behaviour state. |
@@ -216,6 +221,8 @@ ScriptRecord {
 Native Wasmtime AOT artifacts are **never** stored inside `world.redb` or exported save archives (see spec 08).
 
 ### Save schema versioning
+
+Version 4 checkpoints the world tick, dirty chunks, placement flags, moving bodies and last assigned body id in a single transaction. Migration from version 3 creates an empty motion table and starts the id counter at zero. An invalid record is a load error.
 
 Every database carries `META_TABLE["schema_version"]` (`u32`), bumped whenever a persisted layout changes.
 
@@ -239,7 +246,8 @@ There is no schema-rollback path: once a save is upgraded, it is upgraded.
 The primary world state lives in memory (`VoxelWorld`). redb serves as a **checkpoint store**, not the runtime data source:
 
 - During active play, all reads/writes go to the in-memory `VoxelWorld` — zero disk IO on the hot path.
-- Dirty chunks are sent via `tokio::sync::mpsc` channel to a dedicated IO task.
+- The storage batch shares immutable resident snapshots and packed snapshots of unloaded edits. The latter store material, fluid, temperature and pressure runs plus sparse latent heat and block entities. Only the current version of a coordinate enters a checkpoint. If the writer is busy, keep pending changes until it accepts them.
+- A lookup, including an edit ahead of the streamer, restores a packed chunk into pooled arrays. Checksum input uses the same coordinate order and physical fields regardless of residency.
 - The IO task batch-receives and writes to redb inside `spawn_blocking` (redb is synchronous API).
 - Batch strategy: every 5 seconds or 100 accumulated dirty chunks, whichever comes first.
 - **RLE pre-pass**: before zstd compression, voxel material arrays are run-length encoded. Adjacent voxels overwhelmingly share the same material (solid rock, air, ocean); RLE exploits this spatial coherence so that uniform chunks compress to a handful of bytes. The RLE output is then fed to zstd for final compression. The same pre-pass is applied before lz4 for network transfer.

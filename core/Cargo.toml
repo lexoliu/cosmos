@@ -10,7 +10,7 @@ thiserror.workspace = true
 bitcode.workspace = true
 blake3.workspace = true
 rand_pcg.workspace = true
-serde.workspace = true
+serde = { workspace = true, features = ["rc"] }
 toml.workspace = true
 bytemuck.workspace = true
 encase.workspace = true

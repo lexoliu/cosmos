@@ -291,7 +291,9 @@ impl EngineRuntime {
         let (net_tx, net_rx) = flume::bounded::<ClientBroadcast>(capacities.net_broadcasts);
         let (event_tx, event_rx) = flume::bounded::<EngineEvent>(capacities.events);
         let (persistence_tx, persistence_rx) =
-            mpsc::channel::<PersistenceBatch>(capacities.persistence_batches);
+            // Reserve one slot for the final checkpoint. Normal ticks coalesce
+            // into the world's dirty set while the writer catches up.
+            mpsc::channel::<PersistenceBatch>(capacities.persistence_batches + 1);
 
         let render_drop_rx = render_rx.clone();
         let audio_drop_rx = audio_rx.clone();
@@ -314,6 +316,9 @@ impl EngineRuntime {
             .spawn(move || {
                 let mut world = match EngineWorld::new(config) {
                     Ok(world) => {
+                        thread_inner
+                            .current_tick
+                            .store(world.tick(), Ordering::Release);
                         let _ = init_tx.send(Ok(()));
                         world
                     }
@@ -458,7 +463,7 @@ fn run_manual_loop(
             EngineCommand::StepOnce { .. } => {
                 queued.push(cmd);
                 let batch = std::mem::take(&mut queued);
-                let outputs = world.step_tick(batch);
+                let outputs = world.step_with_capacity(batch, sinks.persistence_tx.capacity() > 1);
                 let shutdown = outputs.shutdown_requested;
                 sinks.publish(outputs);
                 if shutdown {
@@ -468,7 +473,7 @@ fn run_manual_loop(
             EngineCommand::Shutdown => {
                 queued.push(cmd);
                 let batch = std::mem::take(&mut queued);
-                let outputs = world.step_tick(batch);
+                let outputs = world.step_with_capacity(batch, sinks.persistence_tx.capacity() > 1);
                 sinks.publish(outputs);
                 break;
             }
@@ -533,7 +538,7 @@ fn run_fixed_rate_loop(
         }
 
         let batch = std::mem::take(&mut queued);
-        let outputs = world.step_tick(batch);
+        let outputs = world.step_with_capacity(batch, sinks.persistence_tx.capacity() > 1);
         let shutdown = shutdown_now || outputs.shutdown_requested;
         sinks.publish(outputs);
         if shutdown {

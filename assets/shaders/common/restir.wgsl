@@ -311,10 +311,7 @@ fn restir_emissive_transmittance(
     let dir = segment / dist;
     let tr = trace_segment_transmittance(source, dir, dist);
     if (with_bodies && any(tr > vec3<f32>(0.0))) {
-        let flags = DYNAMIC_BODY_FLAG_ACTIVE | DYNAMIC_BODY_FLAG_CAST_SHADOWS;
-        if (trace_dynamic_bodies(source, dir, dist, flags, true).hit) {
-            return vec3<f32>(0.0);
-        }
+        return tr * dynamic_transmittance(source, dir, dist, false);
     }
     return tr;
 }

@@ -1563,7 +1563,8 @@ fn evaluate_procedural_surface_ex(
 // At an elbow prefer a continuation tangent to the visible face. An
 // exposed end shows growth rings only when the grain cannot turn into
 // another limb or a terminal spray of leaves.
-fn wood_frame(voxel: vec3<i32>, material: u32, radial: mat3x3<f32>, face: vec3<f32>) -> mat3x3<f32> {
+fn wood_frame(voxel: vec3<i32>, material: u32, radial: mat3x3<f32>, face: vec3<f32>,
+              body_index: u32) -> mat3x3<f32> {
     var cache = empty_chunk_cache();
     var best = 0u;
     var frame = radial;
@@ -1571,8 +1572,17 @@ fn wood_frame(voxel: vec3<i32>, material: u32, radial: mat3x3<f32>, face: vec3<f
     for (var i = 0u; i < 3u; i++) {
         let axis = radial[(i + 1u) % 3u];
         let step = vec3<i32>(axis);
-        let a = sample_scene_cached(voxel + step, &cache).material;
-        let b = sample_scene_cached(voxel - step, &cache).material;
+        var a: u32;
+        var b: u32;
+        if (body_index == SCENE_NO_BODY) {
+            a = sample_scene_cached(voxel + step, &cache).material;
+            b = sample_scene_cached(voxel - step, &cache).material;
+        } else {
+            let body = dynamic_bodies[body_index];
+            let local = voxel - terrain_source(body);
+            a = sample_dynamic_body_voxel(body, local + step).material;
+            b = sample_dynamic_body_voxel(body, local - step).material;
+        }
         let count = u32(a == material) + u32(b == material);
         let tangent = dot(axis, face) == 0.0;
         if (count == 2u && tangent) {
@@ -1698,25 +1708,36 @@ fn animal_surface(body: DynamicBodyGpu, material: u32, pos: vec3<f32>, face: vec
 fn evaluate_hit(material: u32, pos_rel: vec3<f32>, geometric: vec3<f32>, v: vec3<f32>,
                 distance: f32, body_index: u32, submerged: bool) -> ProceduralSurface {
     var surface: ProceduralSurface;
-    if (body_index == SCENE_NO_BODY) {
+    let terrain = body_index == SCENE_NO_BODY || dynamic_bodies[body_index].payload_meta.w != 0u;
+    if (terrain) {
         let frac = vec3<f32>(params.camera_frac_x, params.camera_frac_y, params.camera_frac_z);
-        let relative = pos_rel + frac;
+        var relative = pos_rel + frac;
+        var origin = scene_camera_voxel();
+        var face = geometric;
+        var view = v;
+        if (body_index != SCENE_NO_BODY) {
+            let body = dynamic_bodies[body_index];
+            relative = quat_rotate(body.inv_rotation, pos_rel - body.pos_rel_radius.xyz);
+            face = quat_rotate(body.inv_rotation, geometric);
+            view = quat_rotate(body.inv_rotation, v);
+            origin = terrain_source(body);
+        }
         // Move a millimetre inside the hit face before choosing the owner.
-        let cell = floor(relative - geometric * 0.001);
-        let voxel = scene_camera_voxel() + vec3<i32>(cell);
+        let cell = floor(relative - face * 0.001);
+        let voxel = origin + vec3<i32>(cell);
         let r = voxel_radial(voxel);
         var basis = growth_frame(r);
         if (material_is_wood_bark(material) && distance < 64.0) {
-            basis = wood_frame(voxel, material, basis, geometric);
+            basis = wood_frame(voxel, material, basis, face, body_index);
         }
-        let pos = surface_origin() + pos_rel;
+        let pos = vec3<f32>(surface_voxel(voxel)) + (relative - cell);
         var sample_pos = pos;
         var bend = vec2<f32>(0.0);
         let kind = material_surface_class(material);
         if (material_is_porous_foliage(material)) {
             sample_pos = vec3<f32>(surface_voxel(voxel) & vec3<i32>(511)) + (relative - cell)
                 - foliage_wind_offset_at(voxel, params.time_s);
-        } else if (kind == 3u && dot(geometric, basis[1]) > 0.5
+        } else if (kind == 3u && dot(face, basis[1]) > 0.5
                    && params.wind_strength > 1e-4 && params.time_s > 0.0 && distance < 32.0) {
             let sway = wind_displacement(pos, normalize(r), params.time_s);
             bend = (sway * basis).xz;
@@ -1726,23 +1747,30 @@ fn evaluate_hit(material: u32, pos_rel: vec3<f32>, geometric: vec3<f32>, v: vec3
             if (submerged) {
                 wet = 1.0;
             } else if (distance < 64.0) {
-                let local = (relative - cell - 0.5) * basis;
-                wet = sediment_saturation(voxel, vec3<i32>(geometric), basis, local, kind)
+                // Wetness is a property of the current shoreline, not the source grid.
+                let point = pos_rel + frac;
+                let owner = floor(point - geometric * 0.001);
+                let local = (point - owner - 0.5) * basis;
+                wet = sediment_saturation(scene_camera_voxel() + vec3<i32>(owner),
+                    vec3<i32>(geometric), basis, local, kind)
                     * (1.0 - smoothstep(48.0, 64.0, distance));
             }
         }
         surface = evaluate_procedural_surface_ex(material, wet, bend, sample_pos * basis,
-            geometric * basis, v * basis, distance);
+            face * basis, view * basis, distance);
         if (wet > 0.0) {
             surface.albedo = mix(surface.albedo, saturated_albedo(surface.albedo), wet);
             // A thin air-water film bridges pore relief on a damp bank.
             // Fully immersed grains have no second interface above them.
             if (!submerged) {
                 surface.roughness = mix(surface.roughness, 0.32, wet);
-                surface.normal = normalize(mix(surface.normal, geometric * basis, 0.55 * wet));
+                surface.normal = normalize(mix(surface.normal, face * basis, 0.55 * wet));
             }
         }
         surface.normal = basis * surface.normal;
+        if (body_index != SCENE_NO_BODY) {
+            surface.normal = quat_rotate(dynamic_bodies[body_index].rotation, surface.normal);
+        }
     } else {
         let body = dynamic_bodies[body_index];
         let pos = quat_rotate(body.inv_rotation, pos_rel - body.pos_rel_radius.xyz);

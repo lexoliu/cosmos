@@ -14,7 +14,7 @@ cosmos-planet = { path = "../planet" }
 cosmos-script = { path = "../script" }
 cosmos-simulate = { path = "../simulate" }
 cosmos-storage = { path = "../storage" }
-cosmos-voxel = { path = "../voxel" }
+cosmos-voxel = { path = "../voxel", features = ["archive"] }
 
 bitcode.workspace = true
 blake3.workspace = true

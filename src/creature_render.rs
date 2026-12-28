@@ -406,15 +406,12 @@ impl CreatureDynamicRenderer {
         }
     }
 
-    /// Synchronizes live creature snapshots into `presenter`'s dynamic body scene and flushes
-    /// updated GPU descriptors + BVH buffers.
+    /// Stage joint transforms for the presenter's next view update.
     pub fn sync_to_presenter(
         &mut self,
         snapshots: &[CreatureRenderSnapshot],
         dt_seconds: f32,
         presenter: &mut ComputePresenter,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
         terrain: Terrain<'_>,
     ) {
         let mut seen: FxHashSet<ActorId> = FxHashSet::default();
@@ -505,7 +502,6 @@ impl CreatureDynamicRenderer {
         }
 
         self.remove_absent(&seen, presenter);
-        let _ = presenter.flush_dynamic_bodies(device, queue);
     }
 
     fn remove_absent(&mut self, seen: &FxHashSet<ActorId>, presenter: &mut ComputePresenter) {
@@ -519,19 +515,13 @@ impl CreatureDynamicRenderer {
     }
 
     /// Removes all creature dynamic bodies from `presenter` (e.g. when returning to the menu).
-    pub fn clear(
-        &mut self,
-        presenter: &mut ComputePresenter,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-    ) {
+    pub fn clear(&mut self, presenter: &mut ComputePresenter) {
         if self.active.is_empty() {
             return;
         }
         for id in self.active.drain().map(|(id, _)| id) {
             remove_parts(presenter, id);
         }
-        let _ = presenter.flush_dynamic_bodies(device, queue);
     }
 
     fn model_for_species(&mut self, species_name: &str) -> &Arc<SpeciesVoxelModel> {

@@ -125,9 +125,13 @@ where `ν_ref = 1.0e-4 m²/s` and `C_flow = 0.5` are dimensionless/kinematic sca
 
 ## Granular material
 
-Simulates sand, gravel, and other particulate materials.
+Removing support detaches the exposed column of sand, gravel or other granular solids. Each grain becomes a moving body. The engine integrates it under the dominant local gravity source in three 1/60 s substeps per world tick. Buoyancy and drag use the surrounding medium. A swept contact test visits the cells crossed during the substep and preserves momentum at a missing chunk until that chunk loads.
+
+Airborne cells belong exclusively to their body. Deposition transfers the complete voxels, latent heat and player placement flags to the grid together, displacing fluid into available space. Reject a placement that would intersect a moving cell. Rendering interpolates the two tick positions without advancing physics.
 
 ### Parallelism vs bottom-up traversal
+
+A local edit wakes only potential source cells sharing its faces and edges, including across chunk boundaries. Each accepted slide propagates activity around both exchanged cells. Missing terrain cannot receive a grain.
 
 A bottom-to-top sweep prevents double-movement within a single tick, but it conflicts with rayon parallelisation. The granular pass therefore uses a **two-stage scheme** per tick:
 

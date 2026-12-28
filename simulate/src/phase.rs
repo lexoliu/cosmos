@@ -189,6 +189,7 @@ pub fn step_phase_change_with_state(
     materials: &MaterialRegistry,
     cc_table: &ClausiusClapeyronTable,
 ) -> PhaseChangeStats {
+    state.melted.clear();
     if active.is_empty() {
         return PhaseChangeStats::default();
     }
@@ -391,6 +392,7 @@ fn step_solid_phase(
     }
 
     // Complete Solid -> Liquid melting transition, conserving mass and enthalpy.
+    state.melted.push((ctx.world_pos, *voxel));
     let rem_e = new_latent - required;
     let t_new = (ctx.t_melt + rem_e / ctx.cap).max(0.0);
     voxel.material = 0;

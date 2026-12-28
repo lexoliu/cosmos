@@ -3,10 +3,11 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use cosmos_core::coord::{ChunkCoord, WorldPos};
+use cosmos_core::terrain::{FallingBody, FallingTerrain};
 use cosmos_core::voxel::Voxel;
 use cosmos_voxel::VoxelWorld;
 use redb::{Database, ReadableDatabase, ReadableTable, ReadableTableMetadata, WriteTransaction};
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
 
@@ -14,10 +15,10 @@ use crate::codec::{DecodedChunkBundle, decode_chunk_bundle};
 use crate::error::{SchemaError, StorageError};
 use crate::facade::{DirtyChunk, StorageCommand, StorageFacade};
 use crate::migrations::{
-    CHAT_TABLE, CHUNK_TABLE, CREATURE_TABLE, EVENT_TABLE, MACHINE_TABLE, META_CHECKPOINT_EVENT_SEQ,
-    META_NEXT_CHAT_SEQ, META_NEXT_EVENT_SEQ, META_TABLE, META_WORLD_TICK, PLACED_VOXEL_TABLE,
-    PLAYER_TABLE, SCRIPT_TABLE, initialize_fresh_schema, read_meta_u64, read_schema_version,
-    validate_or_migrate,
+    CHAT_TABLE, CHUNK_TABLE, CREATURE_TABLE, EVENT_TABLE, FALLING_TABLE, MACHINE_TABLE,
+    META_CHECKPOINT_EVENT_SEQ, META_LAST_FALLING_ID, META_NEXT_CHAT_SEQ, META_NEXT_EVENT_SEQ,
+    META_TABLE, META_WORLD_TICK, PLACED_VOXEL_TABLE, PLAYER_TABLE, SCRIPT_TABLE,
+    initialize_fresh_schema, read_meta_u64, read_schema_version, validate_or_migrate,
 };
 use crate::record::{
     CHUNK_KEY_LEN, ChatRecord, ChunkAgriRecord, ChunkRecord, CreatureRecord, MachineRecord,
@@ -57,6 +58,8 @@ pub struct RecoveredWorld {
     pub world_tick: u64,
     /// Recovered voxel chunks (including `latent_heat_j` and `ChunkBlockEntities`).
     pub world: VoxelWorld,
+    /// Airborne shapes at the same checkpoint as the recovered chunks.
+    pub falling: FallingTerrain,
     /// Recovered sparse per-chunk agriculture overlays.
     pub agri: FxHashMap<ChunkCoord, ChunkAgriRecord>,
     /// Number of WAL events replayed on top of the chunk checkpoint.
@@ -137,8 +140,35 @@ impl RecoveredWorld {
     /// Computes the deterministic `blake3` digest of the recovered world state.
     #[must_use]
     pub fn world_hash(&self) -> blake3::Hash {
-        world_blake3_hash(self.world_tick, &self.world, &self.agri)
+        let grid = world_blake3_hash(self.world_tick, &self.world, &self.agri);
+        let mut hash = blake3::Hasher::new();
+        hash.update(grid.as_bytes());
+        hash.update(&bitcode::encode(&self.falling));
+        hash.finalize()
     }
+}
+
+fn write_chunks(write: &WriteTransaction, chunks: &[DirtyChunk]) -> Result<(), StorageError> {
+    let mut table = write.open_table(CHUNK_TABLE)?;
+    for chunk in chunks {
+        let key = chunk_coord_key(chunk.record.coord);
+        table.insert(key, chunk.record.compressed_chunk.as_slice())?;
+    }
+    Ok(())
+}
+
+fn write_placed(write: &WriteTransaction, positions: &[WorldPos]) -> Result<(), StorageError> {
+    let mut table = write.open_table(PLACED_VOXEL_TABLE)?;
+    let mut new = positions
+        .iter()
+        .copied()
+        .map(world_pos_key)
+        .collect::<FxHashSet<_>>();
+    table.retain(|key, _| new.remove(&key))?;
+    for key in new {
+        table.insert(key, [1u8].as_slice())?;
+    }
+    Ok(())
 }
 
 /// Handle to the `redb` database with schema validation, migrations, and WAL operations.
@@ -252,15 +282,87 @@ impl StorageDatabase {
             return Ok(());
         }
         let write = self.db.begin_write()?;
-        {
-            let mut table = write.open_table(CHUNK_TABLE)?;
-            for chunk in chunks {
-                let key = chunk_coord_key(chunk.record.coord);
-                table.insert(key, chunk.record.compressed_chunk.as_slice())?;
-            }
-        }
+        write_chunks(&write, chunks)?;
         write.commit()?;
         Ok(())
+    }
+
+    /// Commit voxel edits, ownership and detached solids together. Motion
+    /// changes even on ticks on which no voxel crosses a cell boundary.
+    /// `covered_events` counts new events represented by this checkpoint.
+    /// Advance their sequence in this transaction without first serializing
+    /// and inserting records that would be pruned before commit.
+    ///
+    /// # Errors
+    /// Returns an error if any part of the transaction fails.
+    pub fn write_terrain(
+        &self,
+        world_tick: u64,
+        chunks: &[DirtyChunk],
+        placed: &[WorldPos],
+        falling: &FallingTerrain,
+        covered_events: usize,
+    ) -> Result<(), StorageError> {
+        let write = self.db.begin_write()?;
+        write_chunks(&write, chunks)?;
+        write_placed(&write, placed)?;
+        write.open_table(META_TABLE)?.insert(
+            META_LAST_FALLING_ID,
+            falling.last_id.to_le_bytes().as_slice(),
+        )?;
+        {
+            let mut table = write.open_table(FALLING_TABLE)?;
+            table.retain(|id, _| {
+                falling
+                    .bodies
+                    .binary_search_by_key(&id, |b| b.pose.id)
+                    .is_ok()
+            })?;
+            for body in &falling.bodies {
+                table.insert(body.pose.id, bitcode::encode(body).as_slice())?;
+            }
+        }
+        mark_checkpoint(&write, world_tick, covered_events)?;
+        write.commit()?;
+        Ok(())
+    }
+
+    /// Load detached solids. Only the absence of a record means an old save.
+    ///
+    /// # Errors
+    /// Returns an error on invalid motion or a database read failure.
+    pub fn load_falling_terrain(&self) -> Result<FallingTerrain, StorageError> {
+        let read = self.db.begin_read()?;
+        let meta = read.open_table(META_TABLE)?;
+        let table = read.open_table(FALLING_TABLE)?;
+        let mut falling = FallingTerrain {
+            last_id: read_meta_u64(&meta, META_LAST_FALLING_ID)?,
+            bodies: Vec::new(),
+        };
+        for row in table.iter()? {
+            let (key, raw) = row?;
+            let body: FallingBody = bitcode::decode(raw.value())?;
+            let pose = body.pose;
+            if pose.id == 0
+                || pose.id != key.value()
+                || pose.id > falling.last_id
+                || !pose
+                    .position_m
+                    .into_iter()
+                    .chain(pose.previous_position_m)
+                    .chain(pose.velocity_m_s)
+                    .chain(body.center_of_mass_m)
+                    .all(f64::is_finite)
+                || !valid_shape(&body)
+            {
+                return Err(StorageError::Serialization(format!(
+                    "invalid falling body {}",
+                    pose.id
+                )));
+            }
+            falling.bodies.push(body);
+        }
+        Ok(falling)
     }
 
     /// Atomically persists a chunk checkpoint at `world_tick`, updates `META_WORLD_TICK`,
@@ -274,24 +376,8 @@ impl StorageDatabase {
         chunks: &[DirtyChunk],
     ) -> Result<(), StorageError> {
         let write = self.db.begin_write()?;
-        {
-            let mut chunk_table = write.open_table(CHUNK_TABLE)?;
-            for chunk in chunks {
-                let key = chunk_coord_key(chunk.record.coord);
-                chunk_table.insert(key, chunk.record.compressed_chunk.as_slice())?;
-            }
-        }
-        let next_event_seq = {
-            let mut meta = write.open_table(META_TABLE)?;
-            let next_event_seq = read_meta_u64(&meta, META_NEXT_EVENT_SEQ)?;
-            meta.insert(META_WORLD_TICK, world_tick.to_le_bytes().as_slice())?;
-            meta.insert(
-                META_CHECKPOINT_EVENT_SEQ,
-                next_event_seq.to_le_bytes().as_slice(),
-            )?;
-            next_event_seq
-        };
-        prune_events_before(&write, next_event_seq)?;
+        write_chunks(&write, chunks)?;
+        mark_checkpoint(&write, world_tick, 0)?;
         write.commit()?;
         Ok(())
     }
@@ -464,23 +550,7 @@ impl StorageDatabase {
     /// Returns [`StorageError`] if the write transaction fails.
     pub fn replace_placed_voxels(&self, positions: &[WorldPos]) -> Result<(), StorageError> {
         let write = self.db.begin_write()?;
-        {
-            let mut table = write.open_table(PLACED_VOXEL_TABLE)?;
-            let mut existing = Vec::new();
-            for entry in table.iter()? {
-                let (key, _) = entry?;
-                existing.push(key.value());
-            }
-            for key in existing {
-                if positions.iter().any(|&pos| world_pos_key(pos) == key) {
-                    continue;
-                }
-                table.remove(key)?;
-            }
-            for &pos in positions {
-                table.insert(world_pos_key(pos), [1u8].as_slice())?;
-            }
-        }
+        write_placed(&write, positions)?;
         write.commit()?;
         Ok(())
     }
@@ -702,6 +772,7 @@ impl StorageDatabase {
         let world_tick = self.world_tick()?;
         let records = self.load_chunks()?;
         let mut recovered = RecoveredWorld {
+            falling: self.load_falling_terrain()?,
             world_tick,
             ..RecoveredWorld::default()
         };
@@ -796,6 +867,23 @@ fn append_chat_in_tx(
     Ok(seq)
 }
 
+fn valid_shape(body: &FallingBody) -> bool {
+    // A body is packed relative to its component-wise minimum. Two
+    // entries for one cell would overwrite one another on landing.
+    let mut occupied = FxHashSet::default();
+    let mut minimum = [i64::MAX; 3];
+    for cell in body.cells.iter() {
+        let p = cell.pos;
+        if !occupied.insert(p) || cell.voxel.material == 0 || !cell.latent_heat_j.is_finite() {
+            return false;
+        }
+        for (low, offset) in minimum.iter_mut().zip([p.x, p.y, p.z]) {
+            *low = (*low).min(offset);
+        }
+    }
+    minimum == [0; 3]
+}
+
 fn append_events_in_tx(
     write: &WriteTransaction,
     events: &[WorldEvent],
@@ -814,6 +902,29 @@ fn append_events_in_tx(
         meta.insert(META_NEXT_EVENT_SEQ, seq.to_le_bytes().as_slice())?;
     }
     Ok(seq)
+}
+
+fn mark_checkpoint(
+    write: &WriteTransaction,
+    world_tick: u64,
+    covered_events: usize,
+) -> Result<(), StorageError> {
+    let next_event_seq = {
+        let mut meta = write.open_table(META_TABLE)?;
+        let next_event_seq = read_meta_u64(&meta, META_NEXT_EVENT_SEQ)?
+            .checked_add(covered_events as u64)
+            .ok_or_else(|| StorageError::Serialization("event sequence exhausted".to_owned()))?;
+        if covered_events != 0 {
+            meta.insert(META_NEXT_EVENT_SEQ, next_event_seq.to_le_bytes().as_slice())?;
+        }
+        meta.insert(META_WORLD_TICK, world_tick.to_le_bytes().as_slice())?;
+        meta.insert(
+            META_CHECKPOINT_EVENT_SEQ,
+            next_event_seq.to_le_bytes().as_slice(),
+        )?;
+        next_event_seq
+    };
+    prune_events_before(write, next_event_seq)
 }
 
 fn prune_events_before(write: &WriteTransaction, up_to_seq: u64) -> Result<(), StorageError> {
@@ -899,27 +1010,9 @@ fn execute_blocking_flush(
     }
 
     for (world_tick, ckpt_chunks) in &immediate.checkpoints {
-        {
-            let mut chunk_table = write.open_table(CHUNK_TABLE)?;
-            for chunk in ckpt_chunks {
-                chunk_table.insert(
-                    chunk_coord_key(chunk.record.coord),
-                    chunk.record.compressed_chunk.as_slice(),
-                )?;
-                count += 1;
-            }
-        }
-        let next_event_seq = {
-            let mut meta = write.open_table(META_TABLE)?;
-            let next_event_seq = read_meta_u64(&meta, META_NEXT_EVENT_SEQ)?;
-            meta.insert(META_WORLD_TICK, world_tick.to_le_bytes().as_slice())?;
-            meta.insert(
-                META_CHECKPOINT_EVENT_SEQ,
-                next_event_seq.to_le_bytes().as_slice(),
-            )?;
-            next_event_seq
-        };
-        prune_events_before(&write, next_event_seq)?;
+        write_chunks(&write, ckpt_chunks)?;
+        count += ckpt_chunks.len();
+        mark_checkpoint(&write, *world_tick, 0)?;
         count += 1;
     }
 

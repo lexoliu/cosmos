@@ -229,7 +229,8 @@ impl Default for StreamingConfig {
 /// Persistence batching policy for dirty chunks and WAL events.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PersistenceConfig {
-    /// Optional on-disk `redb` database path when spawning an integrated persistence worker.
+    /// Restore this terrain checkpoint before spawning. The persistence
+    /// consumer writes subsequent checkpoints to the same database.
     pub database_path: Option<PathBuf>,
     /// Batch size and flush cadence policy.
     pub batch_policy: StorageBatchPolicy,

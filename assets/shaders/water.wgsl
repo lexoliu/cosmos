@@ -13,12 +13,14 @@
 //!include "common/types.wgsl"
 
 override SUBMERGED: bool = false;
+// One slot per lane at the sampling floor. A second bank holds the
+// diagonal paths only when the frame can request them.
+override PATH_SLOTS: u32 = 64u;
 
 @group(0) @binding(0) var<uniform> params: Params;
 //!include "common/scene.wgsl"
 @group(0) @binding(2) var pos_depth_in: texture_2d<f32>;
 @group(0) @binding(3) var normal_material_in: texture_2d<u32>;
-@group(0) @binding(4) var hdr_in: texture_2d<f32>;
 @group(0) @binding(5) var hdr_out: texture_storage_2d<rgba16float, write>;
 @group(0) @binding(6) var<uniform> atmo: AtmosphereParams;
 @group(0) @binding(7) var transmittance_lut: texture_2d<f32>;
@@ -76,6 +78,7 @@ fn shade_water_bed(
     beam: WaterBeam,
     sun_vis: vec4<f32>,
     surface: Surface,
+    primary: bool,
 ) -> vec3<f32> {
     let d = max(hit.distance, 0.0);
     let volume = water_segment(d, ray_dir, r_hat, beam, access);
@@ -99,6 +102,11 @@ fn shade_water_bed(
         direct = brdf * beam.irradiance * sun_vis.rgb * (n_dot_l * gain);
     }
 
+    // The shade resolve adds local lights and GI on primary solids.
+    // Only paths reached through another interface need the sky estimate.
+    if (primary) {
+        return (direct + emission) * volume.transmission + volume.scatter;
+    }
     // Projected solid angle of the sky hemisphere for this face. A vertical
     // ledge sees half sky and half diffusely reflecting bed. Approximate the
     // adjacent sediment by the local footprint, including its albedo twice.
@@ -206,7 +214,7 @@ fn shade_submerged(hit: RayHit, origin: vec3<f32>, view: vec3<f32>,
                                   current.body_index, true);
         surface = Surface(sample.albedo, sample.roughness, sample.normal);
     }
-    return radiance + weight * shade_water_bed(current, point, dir, up, visibility, beam, transmission, surface);
+    return radiance + weight * shade_water_bed(current, point, dir, up, visibility, beam, transmission, surface, false);
 }
 
 // All submerged paths start at the same eye. Trace these two rays
@@ -234,13 +242,7 @@ struct WaterLight {
     kind: u32,
     wave: vec3<f32>,
 }
-var<workgroup> tile_light: array<WaterLight, 64>;
-
-// Stay within half a liquid level along the geometric normal and within
-// a quarter of a metre in the plane, including at grazing angles.
-fn same_water_plane(delta: vec3<f32>, face: vec3<f32>) -> bool {
-    return abs(dot(delta, face)) < 0.5 / 255.0 && dot(delta, delta) < 0.0625;
-}
+var<workgroup> tile_light: array<WaterLight, PATH_SLOTS>;
 
 struct SampleGroup {
     pixel: vec2<u32>,
@@ -261,9 +263,28 @@ fn primary_path(q: SampleGroup) -> bool {
     return q.cohort == 0u || (q.paired && q.cohort == 1u);
 }
 
-fn compatible(other: WaterLight, pos: vec3<f32>, face: vec3<f32>, kind: u32) -> bool {
-    return other.kind == kind && all(other.face == encode_normal(face)) &&
-        same_water_plane(other.surface - pos, face);
+fn compatible(q: SampleGroup, other: WaterLight, pos: vec3<f32>, face: vec3<f32>, kind: u32) -> bool {
+    if (other.kind != kind || any(other.face != encode_normal(face))) {
+        return false;
+    }
+    let delta = other.surface - pos;
+    // Stay strictly within half a liquid level along the geometric normal.
+    if (abs(dot(delta, face)) >= 0.5 / 255.0) {
+        return false;
+    }
+    let separation2 = dot(delta, delta);
+    if (separation2 < 0.25 * 0.25) {
+        return true;
+    }
+    if (q.rows != 3u || separation2 >= 1.0) {
+        return false;
+    }
+    // Distant sheets can project the diagonal of a 2×3 group onto
+    // more than a quarter metre. Project its sqrt(1² + 2²) pixel span
+    // onto the face, still limiting reuse to less than one voxel.
+    let radius = pixel_radius_m(abs(dot(pos, forward_dir())));
+    let cosine = dot(normalize(pos), face);
+    return separation2 * cosine * cosine < 4.0 * 5.0 * radius * radius;
 }
 
 fn reuse_path(q: SampleGroup, pos: vec3<f32>, face: vec3<f32>, kind: u32) -> bool {
@@ -274,7 +295,7 @@ fn reuse_path(q: SampleGroup, pos: vec3<f32>, face: vec3<f32>, kind: u32) -> boo
         q.leader.x >= params.width || q.leader.y >= params.height) {
         return false;
     }
-    return compatible(tile_light[q.thread], pos, face, kind);
+    return compatible(q, tile_light[q.thread], pos, face, kind);
 }
 
 fn publish_path(q: SampleGroup, pos: vec3<f32>, face: vec3<f32>, kind: u32,
@@ -398,7 +419,7 @@ fn submerged_radiance(q: SampleGroup, origin: vec3<f32>, nm: vec4<u32>) -> vec3<
     }
     let surface = unpack_surface(textureLoad(surface_in, q.pixel, 0).xy);
     let sunlight = vec4<f32>(light.visibility, light.bed_distance);
-    return shade_water_bed(hit, origin, view, r_hat, cam_light, beam, sunlight, surface);
+    return shade_water_bed(hit, origin, view, r_hat, cam_light, beam, sunlight, surface, true);
 }
 
 fn trace_surface(pos: vec3<f32>, face: vec3<f32>, view: vec3<f32>, r_hat: vec3<f32>,
@@ -448,10 +469,10 @@ fn filtered_light(q: SampleGroup, pos: vec3<f32>, face: vec3<f32>, kind: u32,
         if (any(tap < vec2<i32>(0)) || any(tap >= vec2<i32>(16, i32(height)))) {
             continue;
         }
-        let group = u32(tap.x & 1) ^ (q.phase & 1u);
+        let group = select(0u, u32(tap.x & 1) ^ (q.phase & 1u), PATH_SLOTS > 32u);
         let index = u32((tap.y / i32(q.rows)) * 8 + (tap.x >> 1)) + 32u * group;
         let other = tile_light[index];
-        if (compatible(other, pos, face, kind)) {
+        if (compatible(q, other, pos, face, kind)) {
             // Suppress rays that cross a wave crest. Use the resolved GGX
             // width to measure the normal difference in slope space.
             let slope = other.wave - surface.normal;
@@ -511,8 +532,8 @@ fn surface_radiance(q: SampleGroup, normal_material: vec4<u32>) -> vec3<f32> {
 
 // Trace a connected sequence of panes, water and air gaps, integrating
 // the length inside each medium. Reflection in air is resolved by the
-// GGX pass. A submerged eye has no opaque lighting pass, so trace both
-// outgoing lobes there. Total internal reflection always stays inside.
+// GGX pass. Underwater, trace both lobes from the boundary. Total
+// internal reflection always stays inside the incident medium.
 fn trace_crystal(pd: vec4<f32>, geometric: vec3<f32>, entry_face: vec3<f32>, first: u32,
                  entry: u32, up: vec3<f32>, fresnel: f32) -> WaterLight {
     let origin = camera_origin();
@@ -620,7 +641,7 @@ fn trace_crystal(pd: vec4<f32>, geometric: vec3<f32>, entry_face: vec3<f32>, fir
             let background = Surface(finish.albedo, finish.roughness, finish.normal);
             if (water) {
                 let vis = bed_visibility(hit, start, dir, beam);
-                radiance += weight * shade_water_bed(hit, start, dir, up, access, beam, vis, background);
+                radiance += weight * shade_water_bed(hit, start, dir, up, access, beam, vis, background, false);
             } else {
                 radiance += weight * exterior_radiance(hit, pos, dir, background, medium_ior(medium));
             }
@@ -681,7 +702,8 @@ fn resolve_crystal(q: SampleGroup, nm: vec4<u32>, defer_boundary: bool) {
         let volume = water_segment(pd.w, view, up, refracted_sun(up, sun_dir()), eye_light);
         color = volume.scatter + volume.transmission * mix(through, light.reflected, f);
     } else {
-        color = textureLoad(hdr_in, q.pixel, 0).rgb + (1.0 - f) * through;
+        // The front reflection is evaluated independently by the GGX pass.
+        color = (1.0 - f) * through;
     }
     textureStore(hdr_out, q.pixel, vec4<f32>(half_radiance(color), 1.0));
 }
@@ -712,7 +734,7 @@ fn pair_tile(tile: vec2<u32>, capillary: bool) -> bool {
 fn wait_for_leaders(cohort: u32) {
     // Finish the leading ray and optional diagonal before their
     // neighbours read them, regardless of the tile's sample density.
-    if (cohort == 1u || (cohort == 2u && params.water_pair_fraction > 0.0)) {
+    if (cohort == 1u || (cohort == 2u && PATH_SLOTS > 32u && params.water_pair_fraction > 0.0)) {
         workgroupBarrier();
     }
 }
@@ -774,7 +796,7 @@ fn main(
 ) {
     let origin = camera_origin();
     let camera_underwater = SUBMERGED;
-    let paired = pair_tile(tile.xy, !camera_underwater);
+    let paired = PATH_SLOTS > 32u && pair_tile(tile.xy, !camera_underwater);
     for (var cohort = 0u; cohort < 4u; cohort++) {
         wait_for_leaders(cohort);
         let q = tile_sample(tile.xy, thread, cohort, paired, 2u);
@@ -792,8 +814,6 @@ fn main(
         } else if (is_liquid_water(unpack_gbuffer_material(nm.w))) {
             let color = surface_radiance(q, nm);
             textureStore(hdr_out, coord, vec4<f32>(half_radiance(color), 1.0));
-        } else {
-            textureStore(hdr_out, coord, textureLoad(hdr_in, coord, 0));
         }
     }
 }

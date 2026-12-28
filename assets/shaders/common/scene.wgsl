@@ -272,7 +272,13 @@ fn sample_chunk_lod(offset: u32, local: vec3<i32>, min_lod: u32) -> SceneSample 
 
     let leaf_index = i32(((lx & 15u) >> 2u) | (((ly & 15u) >> 2u) << 2u) | (((lz & 15u) >> 2u) << 4u));
     if (!test_bit64(branch_mask, leaf_index)) {
-        return SceneSample(0u, SCENE_LEAF_AXIS, 1.0);
+        // A 2x2x2 block of leaves fits in one 32-bit half of the mask.
+        // Its offsets are 0,1,4,5,16,17,20,21. The high bits of X and
+        // Y select the block and the high bit of Z selects the word.
+        let bits = select(branch_mask.x, branch_mask.y, leaf_index >= 32);
+        let block = 0x00330033u << (u32(leaf_index) & 10u);
+        let span = select(SCENE_LEAF_AXIS, SCENE_LEAF_AXIS * 2, (bits & block) == 0u);
+        return SceneSample(0u, span, 1.0);
     }
     let leaf_base = scene_words[branch_addr + 2u];
     let leaf_rank = rank64(branch_mask, leaf_index);
@@ -1678,6 +1684,9 @@ fn trace_scene_solid(origin: vec3<f32>, dir: vec3<f32>, max_distance: f32, throu
 
 // Use the same optical depth for local emitters, the sun and sky.
 fn shadow_extinction(material: u32, opacity: f32, canopy_scale: f32) -> vec3<f32> {
+    if (is_liquid_water(material)) {
+        return water_extinction();
+    }
     if (is_crystal(material)) {
         return crystal_extinction(material);
     }

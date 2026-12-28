@@ -11,9 +11,8 @@
 //   - `mode == 1u` (Spatial Neighbour Resampling + Final Visibility + Resolve):
 //     Resamples `restir.spatial_taps` (3 Standard / 5 High) surface-consistent
 //     neighbours with O(K) unbiased Pairwise MIS, verifies final visibility with
-//     an S64 shadow ray, persists the reservoir for next frame, and resolves
-//     combined Cook-Torrance GGX direct illumination from both directional sun
-//     (with soft solar disc visibility) and emissive voxels into `di_out`.
+//     an S64 shadow ray, and resolves direct illumination from the solar
+//     disc and emissive voxels into `di_out`.
 
 //!include "common/types.wgsl"
 
@@ -89,7 +88,7 @@ fn load_surface_fast(coord: vec2<i32>) -> SurfaceSample {
     }
     let nm = textureLoad(normal_material_in, coord, 0);
     let material = unpack_gbuffer_material(nm.w);
-    if (is_liquid_water(material)) {
+    if (material == 0u || is_liquid_water(material)) {
         return SurfaceSample(
             false,
             vec3<f32>(0.0),
@@ -110,7 +109,7 @@ fn load_surface_fast(coord: vec2<i32>) -> SurfaceSample {
     let metallic = material_metallic_of(material);
     let albedo = material_albedo_of(material);
     let roughness = material_roughness_of(material);
-    let f0 = material_f0(material);
+    let f0 = primary_f0(material, albedo);
     return SurfaceSample(
         true,
         surf_pos,
@@ -224,7 +223,7 @@ fn run_initial_temporal(gid: vec2<u32>, coord: vec2<i32>) -> bool {
         // contribution is below perceptual threshold. Dark/shadowed surfaces
         // keep the exact 5e-4 threshold so caves and dark chambers stay exact.
         var vis_thresh = 5e-4;
-        if (light_table.directional_count > 0u
+        if ((params.scene_flags & SCENE_SUBMERGED) == 0u && light_table.directional_count > 0u
             && dot(s.geom_n, light_table.sun_dir_radius.xyz) > 0.05
             && any(textureLoad(shadow_in, coord, 0).rgb > vec3<f32>(0.05)))
         {
@@ -238,7 +237,7 @@ fn run_initial_temporal(gid: vec2<u32>, coord: vec2<i32>) -> bool {
             let light = light_table.lights[chosen_idx];
             let geom = restir_emissive_geometry(s.surf_pos, s.geom_n, light);
             let tr = restir_emissive_transmittance(
-                s.surf_pos, s.geom_n, geom, light.radiance_half_extent.w, rnd0.zw, false,
+                s.surf_pos, s.geom_n, geom, light, rnd0.zwx, false,
             );
             if (all(tr == vec3<f32>(0.0))) {
                 curr.weight = 0.0;
@@ -251,7 +250,7 @@ fn run_initial_temporal(gid: vec2<u32>, coord: vec2<i32>) -> bool {
     //    the previous frame's 32x32 tile had zero active emissive lighting.
     let tile_coord = vec2<i32>(i32(gid.x >> 5u), i32(gid.y >> 5u));
     let prev_tile_active = textureLoad(di_active_tiles_in, tile_coord, 0).x != 0u;
-    if (params.history_valid != 0u
+    if ((params.scene_flags & SCENE_LIGHTING_HISTORY) != 0u
         && restir.light_table_changed == 0u
         && (curr.weight > 0.0 || prev_tile_active))
     {
@@ -344,23 +343,7 @@ fn cache_surface(coord: vec2<i32>, pd: vec4<f32>, nm: vec4<u32>, geom_n: vec3<f3
     return proc;
 }
 
-// A submerged primary ray has no air-side light reservoirs. Only real
-// solids consume the surface cache. An exit interface has material zero.
-@compute @workgroup_size(8, 8, 1)
-fn submerged_material(@builtin(global_invocation_id) gid: vec3<u32>) {
-    if (gid.x >= params.width || gid.y >= params.height) {
-        return;
-    }
-    let coord = vec2<i32>(gid.xy);
-    let pd = textureLoad(pos_depth_in, coord, 0);
-    let nm = textureLoad(normal_material_in, coord, 0);
-    if (pd.w > 0.0 && unpack_gbuffer_material(nm.w) != 0u) {
-        _ = cache_surface(coord, pd, nm, restir_safe_normal(nm.xyz), normalize(-pd.xyz));
-    }
-}
-
 fn run_spatial_and_resolve(gid: vec2<u32>, coord: vec2<i32>) {
-    let out_idx = reservoir_index(coord);
     let pd = textureLoad(pos_depth_in, coord, 0);
     if (pd.w <= 0.0) {
         textureStore(di_out, coord, vec4<f32>(0.0));
@@ -383,7 +366,7 @@ fn run_spatial_and_resolve(gid: vec2<u32>, coord: vec2<i32>) {
             && restir_emissives_in_hemisphere(surf_pos, geom_n);
     var lit = vec3<f32>(0.0);
     var has_sun = false;
-    if (light_table.directional_count > 0u) {
+    if ((params.scene_flags & SCENE_SUBMERGED) == 0u && light_table.directional_count > 0u) {
         let l_sun = light_table.sun_dir_radius.xyz;
         // Perturbed procedural normals can deviate slightly from `geom_n`, so keep
         // a small grazing margin before skipping completely shadowed faces.
@@ -402,7 +385,7 @@ fn run_spatial_and_resolve(gid: vec2<u32>, coord: vec2<i32>) {
     }
     let s = SurfaceSample(true, surf_pos, geom_n, proc.normal, v, proc.albedo,
         surface_diffuse(nm.w, proc.albedo, material_metallic_of(material)), proc.roughness,
-        surface_f0(material, proc.albedo), pd.w);
+        primary_f0(material, proc.albedo), pd.w);
 
     // 1. Directional sun/celestial direct illumination from unified light table
     //    modulated by the soft solar disc visibility mask (`shadow.wgsl`).
@@ -431,7 +414,7 @@ fn run_spatial_and_resolve(gid: vec2<u32>, coord: vec2<i32>) {
         return;
     }
 
-    let r_c = reservoirs_in[out_idx];
+    let r_c = reservoirs_in[reservoir_index(coord)];
     let rnd_sp = stbn_sample4(gid, params.frame_index, 6u);
     let rnd_vis = stbn_sample4(gid, params.frame_index, 7u);
     let taps = max(restir.spatial_taps, 1u);
@@ -516,10 +499,8 @@ fn run_spatial_and_resolve(gid: vec2<u32>, coord: vec2<i32>) {
         }
 
         final_r = restir_empty_di_reservoir();
-        final_r.m = min(r_c.m, max_m);
         if (chosen_idx != RESTIR_INVALID_LIGHT && chosen_pdf > 0.0 && w_sum > 0.0) {
             final_r.light_index = chosen_idx;
-            final_r.target_pdf = chosen_pdf;
             final_r.weight = (w_sum / f32(valid_neighbors)) / chosen_pdf;
         }
     }
@@ -533,7 +514,7 @@ fn run_spatial_and_resolve(gid: vec2<u32>, coord: vec2<i32>) {
         let light = light_table.lights[final_r.light_index];
         let geom = restir_emissive_geometry(s.surf_pos, s.geom_n, light);
         let tr = restir_emissive_transmittance(
-            s.surf_pos, s.geom_n, geom, light.radiance_half_extent.w, rnd_vis.xy, true,
+            s.surf_pos, s.geom_n, geom, light, rnd_vis.xyz, true,
         );
         if (any(tr > vec3<f32>(0.0))) {
             let contrib = restir_eval_emissive_radiance(
@@ -546,12 +527,9 @@ fn run_spatial_and_resolve(gid: vec2<u32>, coord: vec2<i32>) {
                 light,
             );
             emissive_direct = tr * contrib * final_r.weight;
-        } else {
-            final_r.weight = 0.0;
         }
     }
 
-    reservoirs_out[out_idx] = final_r;
     textureStore(di_out, coord, vec4<f32>(sun_direct + emissive_direct, 1.0));
 }
 

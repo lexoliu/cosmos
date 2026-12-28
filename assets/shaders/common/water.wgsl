@@ -1,15 +1,6 @@
-const IOR_AIR: f32 = 1.0;
-const IOR_WATER: f32 = 1.333;
 /// Physical refractive indices of liquid water across R (656 nm), G (532 nm),
 /// and B (450 nm) for chromatic dispersion along the Snell's window critical rim.
 const IOR_WATER_RGB: vec3<f32> = vec3<f32>(1.331, 1.335, 1.343);
-/// Beer-Lambert spectral absorption coefficient (m^-1): red attenuates rapidly
-/// while blue-green penetrates metres deeper.
-const WATER_ABSORPTION: vec3<f32> = vec3<f32>(0.38, 0.13, 0.055);
-// Clear coastal water, 50 m scattering mean free path at 532 nm.
-// The particulate power law b(lambda) = b(532) * 532/lambda uses
-// the same three wavelengths as dispersion above.
-const WATER_SCATTERING = (0.02 * 532.0) / vec3<f32>(656.0, 532.0, 450.0);
 /// Local planetary radial up vector `r_hat` at `world_pos`.
 fn radial_up_at(world_pos: vec3<f32>) -> vec3<f32> {
     let delta = (world_pos - camera_origin()) - atmo.planet_center_radius.xyz;
@@ -205,14 +196,6 @@ fn caustic_gain(world_pos: vec3<f32>, up: vec3<f32>, beam: vec3<f32>, travel: f3
     return mix(1.0, 1.0 / max(area, 0.33), exp(-travel * 0.075));
 }
 
-fn water_absorption_coeff() -> vec3<f32> {
-    let mat_abs = material_absorption_of(params.water_material_id);
-    if (dot(mat_abs, mat_abs) > 1e-6) {
-        return mat_abs;
-    }
-    return WATER_ABSORPTION;
-}
-
 // Direct solar radiance is absent from the reflected sky lobe. Resolve
 // its narrow specular peak separately, including at the first reference hit.
 fn water_glint(surface: WaterInterface, view: vec3<f32>, sun: vec3<f32>, visibility: vec3<f32>) -> vec3<f32> {
@@ -227,10 +210,6 @@ fn water_glint(surface: WaterInterface, view: vec3<f32>, sun: vec3<f32>, visibil
     let f = fresnel_dielectric_exact(dot(sun, half_vec), IOR_AIR, IOR_WATER);
     let glint = D_GGX(n_dot_h, surface.roughness) * visibility_smith(n_dot_l, n_dot_v, surface.roughness);
     return params.solar * visibility * (f * glint * n_dot_l);
-}
-
-fn water_extinction() -> vec3<f32> {
-    return water_absorption_coeff() + WATER_SCATTERING;
 }
 
 struct WaterBeam {

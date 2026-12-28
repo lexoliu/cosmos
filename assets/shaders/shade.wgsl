@@ -8,6 +8,7 @@
 // subsurface scattering (`sss_in`), seamless 3D triplanar procedural surface
 // detail + POM (`procedural_tex.wgsl`), and HDR surface emission.
 
+//!include "common/radiance.wgsl"
 //!include "common/types.wgsl"
 
 @group(0) @binding(0) var<uniform> params: Params;
@@ -21,6 +22,7 @@
 @group(0) @binding(8) var sss_in: texture_2d<f32>;
 @group(0) @binding(9) var half_nd_in: texture_2d<f32>;
 @group(0) @binding(10) var surface_in: texture_2d<u32>;
+@group(0) @binding(11) var transport_in: texture_2d<f32>;
 
 //!include "common/camera.wgsl"
 //!include "common/material.wgsl"
@@ -108,18 +110,18 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
     let coord = vec2<i32>(i32(gid.x), i32(gid.y));
     let pos_depth = textureLoad(pos_depth_in, coord, 0);
-    if (pos_depth.w <= 0.0) {
-        // Sky pixel — leave transparent for the atmosphere pass to fill in.
-        textureStore(hdr_out, coord, vec4<f32>(0.0, 0.0, 0.0, 0.0));
-        return;
-    }
-
+    let submerged = (params.scene_flags & SCENE_SUBMERGED) != 0u;
     let normal_material = textureLoad(normal_material_in, coord, 0);
     let material = unpack_gbuffer_material(normal_material.w);
-    if (is_liquid_water(material)) {
-        // Liquid water is fully shaded by `water.wgsl` (Fresnel reflection,
-        // Snell seabed refraction, caustics, and Beer-Lambert absorption).
-        textureStore(hdr_out, coord, vec4<f32>(0.0, 0.0, 0.0, 1.0));
+    // A medium exit includes the complete reflected and transmitted
+    // paths. At the underwater range limit the eye sees only scatter.
+    if ((submerged && (pos_depth.w <= 0.0 || material == 0u || crystal_boundary(normal_material.w)))
+        || is_liquid_water(material)) {
+        textureStore(hdr_out, coord, textureLoad(transport_in, coord, 0));
+        return;
+    }
+    if (pos_depth.w <= 0.0) {
+        textureStore(hdr_out, coord, vec4<f32>(0.0));
         return;
     }
     let geometric = safe_decode_normal(normal_material.xyz);
@@ -136,7 +138,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let albedo = surface.color;
     let roughness = surface.roughness;
     let n_dot_v = max(dot(surface.normal, v), 1e-4);
-    let f0 = surface_f0(material, albedo);
+    let f0 = primary_f0(material, albedo);
     let diffuse_albedo = surface_diffuse(normal_material.w, albedo, metallic) * (1.0 - fresnel_avg(f0));
 
     // Direct illumination resolved by ReSTIR DI (both sun/celestial lights and
@@ -147,14 +149,23 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 
     // Unified half-resolution bilateral upsample for GI, specular reflections,
     // and subsurface scattering (reads 8 B/texel `half_nd_in` once per tap).
-    let need_reflect = traces_reflection(metallic, roughness);
-    let need_sss = material_subsurface_of(material) > 0.01 && !crystal_boundary(normal_material.w);
+    let need_reflect = !submerged && traces_reflection(metallic, roughness);
+    let need_sss = !submerged && material_subsurface_of(material) > 0.01 && !crystal_boundary(normal_material.w);
     let half_lit = upsample_half_lighting(coord, pos_depth.w, geometric, abs(dot(geometric, v)), need_reflect, need_sss);
 
     // Half-resolution ReSTIR GI (denoised) — zero fake unoccluded sky ambient so
     // sealed underground caves with zero emitters remain genuinely dark.
     let gi_irradiance = half_lit.gi;
     let gi = diffuse_albedo * gi_irradiance * ao;
+    if (submerged) {
+        // Only the local light at the bed still needs to traverse the
+        // eye segment. Water already integrated the refracted sun, the
+        // bed's emission and the in-scattered radiance along that ray.
+        let beam = textureLoad(transport_in, coord, 0).rgb;
+        let local = (direct + gi) * exp(-water_extinction() * pos_depth.w);
+        textureStore(hdr_out, coord, vec4<f32>(half_radiance(beam + local), 1.0));
+        return;
+    }
 
     // GGX VNDF + Kulla-Conty specular reflections (already Fresnel-weighted,
     // energy-compensated, and gated to `metallic > 0 || roughness < 0.5` inside
@@ -167,9 +178,9 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 
     let emission = albedo * material_emission_of(material);
 
-    textureStore(
-        hdr_out,
-        coord,
-        vec4<f32>(direct + gi + reflection + sss + emission, 1.0),
-    );
+    var color = direct + gi + reflection + sss + emission;
+    if (crystal_boundary(normal_material.w)) {
+        color += textureLoad(transport_in, coord, 0).rgb;
+    }
+    textureStore(hdr_out, coord, vec4<f32>(half_radiance(color), 1.0));
 }

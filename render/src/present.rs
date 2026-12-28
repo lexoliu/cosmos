@@ -136,6 +136,7 @@ impl Params {
     const SELECTION: u32 = 1;
     const DYNAMIC_BODIES: u32 = 2;
     const SUBMERGED: u32 = 4;
+    const LIGHTING_HISTORY: u32 = 8;
 
     pub(crate) fn for_reference(
         width: u32,
@@ -347,6 +348,12 @@ struct LightingReadback<'a> {
     extent: wgpu::Extent3d,
 }
 
+impl LightingReadback<'_> {
+    fn encode(self, encoder: &mut wgpu::CommandEncoder) {
+        encoder.copy_texture_to_buffer(self.source.as_image_copy(), self.target, self.extent);
+    }
+}
+
 /// Per-pass GPU timestamp recorder used only by [`ComputePresenter::profile_pass_timings`].
 struct PassTimestampRecorder {
     query_set: wgpu::QuerySet,
@@ -436,6 +443,106 @@ impl PassTimestampRecorder {
     }
 }
 
+// Adjacent dispatches share one encoder pass. Leave boundaries between
+// independent ray workloads so the driver can schedule them concurrently.
+// The profiler needs a separate timestamp pair around each dispatch.
+trait GraphEncoder {
+    fn batch<'a>(
+        &'a mut self,
+        encoder: &'a mut wgpu::CommandEncoder,
+        label: &str,
+    ) -> impl GraphPass + 'a;
+}
+
+struct Batched;
+
+impl GraphEncoder for Batched {
+    fn batch<'a>(
+        &'a mut self,
+        encoder: &'a mut wgpu::CommandEncoder,
+        label: &str,
+    ) -> impl GraphPass + 'a {
+        encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+            label: Some(label),
+            timestamp_writes: None,
+        })
+    }
+}
+
+impl GraphEncoder for PassTimestampRecorder {
+    fn batch<'a>(
+        &'a mut self,
+        encoder: &'a mut wgpu::CommandEncoder,
+        _label: &str,
+    ) -> impl GraphPass + 'a {
+        ProfiledPass {
+            encoder,
+            recorder: self,
+        }
+    }
+}
+
+trait GraphPass {
+    fn dispatch(
+        &mut self,
+        label: &str,
+        pipeline: &wgpu::ComputePipeline,
+        bindings: &wgpu::BindGroup,
+        groups: (u32, u32),
+    );
+
+    fn tiles(
+        &mut self,
+        label: &str,
+        pipeline: &wgpu::ComputePipeline,
+        bindings: &wgpu::BindGroup,
+        extent: (u32, u32),
+    ) {
+        self.dispatch(
+            label,
+            pipeline,
+            bindings,
+            (extent.0.div_ceil(8), extent.1.div_ceil(8)),
+        );
+    }
+}
+
+impl GraphPass for wgpu::ComputePass<'_> {
+    fn dispatch(
+        &mut self,
+        _label: &str,
+        pipeline: &wgpu::ComputePipeline,
+        bindings: &wgpu::BindGroup,
+        groups: (u32, u32),
+    ) {
+        self.set_pipeline(pipeline);
+        self.set_bind_group(0, bindings, &[]);
+        self.dispatch_workgroups(groups.0, groups.1, 1);
+    }
+}
+
+struct ProfiledPass<'a> {
+    encoder: &'a mut wgpu::CommandEncoder,
+    recorder: &'a mut PassTimestampRecorder,
+}
+
+impl GraphPass for ProfiledPass<'_> {
+    fn dispatch(
+        &mut self,
+        label: &str,
+        pipeline: &wgpu::ComputePipeline,
+        bindings: &wgpu::BindGroup,
+        groups: (u32, u32),
+    ) {
+        self.encoder
+            .begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some(label),
+                timestamp_writes: self.recorder.next_writes(label),
+            })
+            .dispatch(label, pipeline, bindings, groups);
+    }
+}
+
 /// Active DRS sub-viewport dimensions derived from `(render_width, render_height)`.
 #[derive(Debug, Clone, Copy)]
 struct ActiveSubExtents {
@@ -501,10 +608,10 @@ struct GraphTextures {
     di_active_tiles_zero: wgpu::Buffer,
     di_active_tiles_bytes_per_row: u32,
     di_active_tiles_dims: (u32, u32),
+    // Persist temporal samples. Spatial reuse resolves straight to radiance
+    // so that neighbouring samples never feed back into the next frame.
     di_reservoirs: [wgpu::Buffer; 2],
-    di_reservoirs_temp: wgpu::Buffer,
     gi_reservoirs: [wgpu::Buffer; 2],
-    gi_reservoirs_temp: wgpu::Buffer,
     hdr_scratch_view: wgpu::TextureView,
     hdr_scene_view: wgpu::TextureView,
     underwater_light: wgpu::Buffer,
@@ -677,7 +784,6 @@ impl GraphTextures {
             make_res_buf("graph di reservoirs a", di_res_bytes),
             make_res_buf("graph di reservoirs b", di_res_bytes),
         ];
-        let di_reservoirs_temp = make_res_buf("graph di reservoirs temp", di_res_bytes);
         let (hdr_scratch, hdr_scratch_view) = make(
             "graph hdr_scratch",
             wgpu::TextureFormat::Rgba16Float,
@@ -698,7 +804,6 @@ impl GraphTextures {
             make_res_buf("graph gi reservoirs a", gi_res_bytes),
             make_res_buf("graph gi reservoirs b", gi_res_bytes),
         ];
-        let gi_reservoirs_temp = make_res_buf("graph gi reservoirs temp", gi_res_bytes);
         let mut mip_dims = [(1u32, 1u32); MAX_BLOOM_MIPS];
         mip_dims[0] = (mip0_w, mip0_h);
         for i in 1..MAX_BLOOM_MIPS {
@@ -842,9 +947,7 @@ impl GraphTextures {
             di_active_tiles_bytes_per_row,
             di_active_tiles_dims: (di_tiles_w, di_tiles_h),
             di_reservoirs,
-            di_reservoirs_temp,
             gi_reservoirs,
-            gi_reservoirs_temp,
             hdr_scratch_view,
             hdr_scene_view,
             underwater_light: device.create_buffer(&wgpu::BufferDescriptor {
@@ -897,12 +1000,10 @@ struct GraphPipelines {
     restir_di_temporal: wgpu::ComputePipeline,
     restir_di_temporal_layout: wgpu::BindGroupLayout,
     restir_di_spatial: wgpu::ComputePipeline,
-    submerged_material: wgpu::ComputePipeline,
     restir_di_spatial_layout: wgpu::BindGroupLayout,
     shade: wgpu::ComputePipeline,
     shade_layout: wgpu::BindGroupLayout,
     gi_temporal: wgpu::ComputePipeline,
-    gi_temporal_checker: wgpu::ComputePipeline,
     gi_temporal_reproject: wgpu::ComputePipeline,
     gi_temporal_layout: wgpu::BindGroupLayout,
     gi_spatial: wgpu::ComputePipeline,
@@ -914,7 +1015,7 @@ struct GraphPipelines {
     reflect_layout: wgpu::BindGroupLayout,
     sss: wgpu::ComputePipeline,
     sss_layout: wgpu::BindGroupLayout,
-    water: [wgpu::ComputePipeline; 2],
+    water: [[wgpu::ComputePipeline; 2]; 2],
     water_shader: wgpu::ShaderModule,
     crystal: Option<wgpu::ComputePipeline>,
     underwater_light: wgpu::ComputePipeline,
@@ -991,8 +1092,13 @@ impl GraphPipelines {
                 storage_buffer_entry(18, true),
             ],
         });
-        let raymarch =
-            make_medium_pipelines(device, "graph raymarch", &raymarch_layout, &raymarch_shader);
+        let raymarch = make_medium_pipelines(
+            device,
+            "graph raymarch",
+            &raymarch_layout,
+            &raymarch_shader,
+            &[],
+        );
 
         let shadow_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("graph shadow bgl"),
@@ -1068,7 +1174,6 @@ impl GraphPipelines {
                     texture_entry(7, wgpu::TextureSampleType::Uint),
                     uniform_buffer_entry(8),
                     storage_buffer_entry(9, true),
-                    storage_buffer_entry(10, false),
                     storage_texture_entry(11, wgpu::TextureFormat::Rgba16Float),
                     storage_buffer_entry(13, true),
                     texture_3d_entry(14),
@@ -1086,14 +1191,6 @@ impl GraphPipelines {
             &restir_di_spatial_layout,
             &restir_di_shader,
             "main_spatial",
-        );
-
-        let submerged_material = make_pipeline_entry(
-            device,
-            "graph submerged material",
-            &restir_di_spatial_layout,
-            &restir_di_shader,
-            "submerged_material",
         );
 
         let denoise_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -1142,6 +1239,7 @@ impl GraphPipelines {
                 texture_entry(8, wgpu::TextureSampleType::Float { filterable: false }),
                 texture_entry(9, wgpu::TextureSampleType::Float { filterable: false }),
                 texture_entry(10, wgpu::TextureSampleType::Uint),
+                texture_entry(11, wgpu::TextureSampleType::Float { filterable: false }),
                 storage_buffer_entry(15, true),
                 storage_buffer_entry(16, true),
                 storage_buffer_entry(17, true),
@@ -1185,13 +1283,6 @@ impl GraphPipelines {
             &gi_shader,
             "main_temporal",
         );
-        let gi_temporal_checker = make_pipeline_entry(
-            device,
-            "graph gi_temporal_checker",
-            &gi_temporal_layout,
-            &gi_shader,
-            "main_temporal_checker",
-        );
         let gi_temporal_reproject = make_pipeline_entry(
             device,
             "graph gi_temporal_reproject",
@@ -1213,7 +1304,6 @@ impl GraphPipelines {
                 texture_entry(7, wgpu::TextureSampleType::Uint),
                 uniform_buffer_entry(8),
                 storage_buffer_entry(9, true),
-                storage_buffer_entry(10, false),
                 texture_entry(12, wgpu::TextureSampleType::Float { filterable: false }),
                 storage_buffer_entry(13, true),
                 texture_3d_entry(14),
@@ -1284,7 +1374,6 @@ impl GraphPipelines {
                 storage_buffer_entry(1, true),
                 texture_entry(2, wgpu::TextureSampleType::Float { filterable: false }),
                 texture_entry(3, wgpu::TextureSampleType::Uint),
-                texture_entry(4, wgpu::TextureSampleType::Float { filterable: false }),
                 storage_texture_entry(5, wgpu::TextureFormat::Rgba16Float),
                 uniform_buffer_entry(6),
                 texture_entry(7, wgpu::TextureSampleType::Float { filterable: true }),
@@ -1298,7 +1387,17 @@ impl GraphPipelines {
                 storage_buffer_entry(18, true),
             ],
         });
-        let water = make_medium_pipelines(device, "graph water", &water_layout, &water_shader);
+        // A water tile has 32 pixel groups. Specialize the shared
+        // array to the number of path pairs the tile can actually use.
+        let water = [32.0, 64.0].map(|slots| {
+            make_medium_pipelines(
+                device,
+                "graph water",
+                &water_layout,
+                &water_shader,
+                &[("PATH_SLOTS", slots)],
+            )
+        });
         let underwater_light = make_pipeline_entry(
             device,
             "graph underwater light",
@@ -1495,12 +1594,10 @@ impl GraphPipelines {
             restir_di_temporal,
             restir_di_temporal_layout,
             restir_di_spatial,
-            submerged_material,
             restir_di_spatial_layout,
             shade,
             shade_layout,
             gi_temporal,
-            gi_temporal_checker,
             gi_temporal_reproject,
             gi_temporal_layout,
             gi_spatial,
@@ -1565,16 +1662,11 @@ fn make_medium_pipelines(
     label: &str,
     bg_layout: &wgpu::BindGroupLayout,
     shader: &wgpu::ShaderModule,
+    overrides: &[(&str, f64)],
 ) -> [wgpu::ComputePipeline; 2] {
     [0.0, 1.0].map(|submerged| {
-        make_pipeline_with_constants(
-            device,
-            label,
-            bg_layout,
-            shader,
-            "main",
-            &[("SUBMERGED", submerged)],
-        )
+        let constants = [overrides, &[("SUBMERGED", submerged)]].concat();
+        make_pipeline_with_constants(device, label, bg_layout, shader, "main", &constants)
     })
 }
 
@@ -1760,6 +1852,9 @@ pub struct ComputePresenter {
 
     scene_arena: GpuSceneArena,
     scene_lights_dirty: bool,
+    // A changed emitter or occluder invalidates incident radiance, but
+    // depth, motion vectors and temporal reconstruction can still be valid.
+    lighting_changed: bool,
     legacy_scene_words: Option<wgpu::Buffer>,
     dynamic_bodies: GpuDynamicBodyManager,
     cached_legacy_scene_words: Option<Vec<u32>>,
@@ -2161,6 +2256,7 @@ impl ComputePresenter {
             upscale_params,
             scene_arena,
             scene_lights_dirty: false,
+            lighting_changed: false,
             legacy_scene_words,
             dynamic_bodies,
             cached_legacy_scene_words: None,
@@ -2327,6 +2423,10 @@ impl ComputePresenter {
         }
     }
 
+    const fn reuse_lighting(&self) -> bool {
+        self.history_valid && !self.pending_history_reset && !self.lighting_changed
+    }
+
     fn build_params(&self) -> Params {
         let jitter = self.current_jitter(self.preset);
         Params {
@@ -2362,7 +2462,8 @@ impl ComputePresenter {
             target_voxel_z: self.target_voxel.map_or(0, |v| v[2]),
             scene_flags: (u32::from(self.target_voxel.is_some()) * Params::SELECTION)
                 | (u32::from(self.dynamic_bodies.active_body_count() > 0) * Params::DYNAMIC_BODIES)
-                | (u32::from(self.submerged) * Params::SUBMERGED),
+                | (u32::from(self.submerged) * Params::SUBMERGED)
+                | (u32::from(self.reuse_lighting()) * Params::LIGHTING_HISTORY),
             ..self.scene_params(self.render_width, self.render_height, self.exposure)
         }
     }
@@ -2841,6 +2942,7 @@ impl ComputePresenter {
         if self.legacy_scene_words.take().is_some() {
             self.cached_legacy_scene_words = None;
             self.scene_lights_dirty = true;
+            self.lighting_changed = true;
         }
     }
 
@@ -2859,6 +2961,7 @@ impl ComputePresenter {
     pub fn scene_arena_mut(&mut self) -> &mut GpuSceneArena {
         self.use_scene_arena();
         self.scene_lights_dirty = true;
+        self.lighting_changed = true;
         &mut self.scene_arena
     }
 
@@ -2870,7 +2973,12 @@ impl ComputePresenter {
     /// Returns [`ArenaError`] if inserting the chunk exceeds the GPU voxel budget.
     pub fn upsert_chunk_s64(&mut self, coord: ChunkCoord, s64: &S64) -> Result<(), ArenaError> {
         self.use_scene_arena();
+        // Streaming a new distant chunk leaves existing samples valid.
+        // Replacing resident terrain can change a secondary hit even if
+        // the primary and the list of emissive voxels stay identical.
+        let replaced = self.scene_arena.arena().chunk_lod(coord).is_some();
         self.scene_arena.upsert_chunk(coord, s64)?;
+        self.lighting_changed |= replaced;
         // An external arena edit already requires one complete scan at flush
         // or render time. This includes the initial bulk load after clear().
         if !self.scene_lights_dirty {
@@ -2886,7 +2994,9 @@ impl ComputePresenter {
         if !self.scene_lights_dirty {
             self.light_table.remove_chunk(coord);
         }
-        self.scene_arena.remove_chunk(coord)
+        let removed = self.scene_arena.remove_chunk(coord);
+        self.lighting_changed |= removed;
+        removed
     }
 
     /// Stream pending dirty ranges in the persistent GPU arena without
@@ -3124,6 +3234,7 @@ impl ComputePresenter {
         );
         self.cached_legacy_scene_words = Some(scene_words.to_vec());
         self.scene_lights_dirty = true;
+        self.lighting_changed = true;
     }
 
     /// Upload the material palette. The registry is fixed for a session, so
@@ -3175,6 +3286,7 @@ impl ComputePresenter {
             graph.crystal = None;
         }
         self.cached_palette = palette.to_vec();
+        self.lighting_changed = true;
         // Changes to opacity or emission can expose previously hidden sources.
         self.scene_lights_dirty |=
             self.cached_legacy_scene_words.is_some() || !self.scene_arena.arena().is_empty();
@@ -3463,10 +3575,6 @@ impl ComputePresenter {
         self.preset = preset;
         if is_scene_preset(preset) {
             self.sync_view(device, queue);
-            if diagnostics.lighting.is_some() && self.submerged {
-                // The last frame may have skipped every lighting reservoir.
-                self.reset_temporal_history();
-            }
         }
         let taau_active = self.should_use_taau(preset);
         let curr_jitter = self.current_jitter(preset);
@@ -3556,6 +3664,7 @@ impl ComputePresenter {
             self.history_valid = true;
             self.pending_history_reset = false;
             self.graph_textures.lighting_pending = false;
+            self.lighting_changed = false;
             self.history_index = 1 - self.history_index;
         }
     }
@@ -3678,10 +3787,6 @@ impl ComputePresenter {
         recorder.finish_and_read(device, queue, encoder)
     }
 
-    #[expect(
-        clippy::too_many_lines,
-        reason = "explicit bind-group wiring and dispatch sequence for the scene and environment compute passes"
-    )]
     fn encode_scene_and_env_passes(
         &self,
         encoder: &mut wgpu::CommandEncoder,
@@ -3691,10 +3796,6 @@ impl ComputePresenter {
         lighting: Option<LightingReadback<'_>>,
     ) {
         let curr_hist = self.history_index;
-        let bindings = self.graph_textures.bindings.scene[curr_hist]
-            .as_ref()
-            .expect("prepared scene bindings");
-        let denoise_passes = self.effective_denoise_passes() as usize;
         {
             let timestamp_writes = profiler.as_deref_mut().map_or_else(
                 || {
@@ -3735,24 +3836,63 @@ impl ComputePresenter {
             },
         );
 
-        let mut dispatch_step = |encoder: &mut wgpu::CommandEncoder,
-                                 label: &str,
-                                 pipeline: &wgpu::ComputePipeline,
-                                 bind_group: &wgpu::BindGroup,
-                                 extent: (u32, u32)| {
-            let timestamp_writes = profiler.as_deref_mut().and_then(|p| p.next_writes(label));
-            let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some(label),
-                timestamp_writes,
-            });
-            cpass.set_pipeline(pipeline);
-            cpass.set_bind_group(0, bind_group, &[]);
-            cpass.dispatch_workgroups(extent.0.div_ceil(8), extent.1.div_ceil(8), 1);
-        };
+        let (di_tiles_w, di_tiles_h) = self.graph_textures.di_active_tiles_dims;
+        encoder.copy_buffer_to_texture(
+            wgpu::TexelCopyBufferInfo {
+                buffer: &self.graph_textures.di_active_tiles_zero,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(self.graph_textures.di_active_tiles_bytes_per_row),
+                    rows_per_image: Some(di_tiles_h),
+                },
+            },
+            wgpu::TexelCopyTextureInfo {
+                texture: &self.graph_textures.di_active_tiles[curr_hist],
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::Extent3d {
+                width: di_tiles_w,
+                height: di_tiles_h,
+                depth_or_array_layers: 1,
+            },
+        );
 
+        if let Some(recorder) = profiler {
+            self.dispatch_scene(encoder, recorder, extents, lighting);
+        } else {
+            self.dispatch_scene(encoder, &mut Batched, extents, lighting);
+        }
+    }
+
+    fn dispatch_scene<G: GraphEncoder>(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        graph: &mut G,
+        extents: ActiveSubExtents,
+        lighting: Option<LightingReadback<'_>>,
+    ) {
+        let bindings = self.graph_textures.bindings.scene[self.history_index]
+            .as_ref()
+            .expect("prepared scene bindings");
+        let shade_air =
+            lighting.is_some() || !self.submerged || self.graph_textures.lighting_pending;
+        let paired = self.water_pair_fraction() > 0.0;
+        // Each lane owns a 2×2 quad within a 16×8 tile.
+        let interface_tiles = (extents.full.0.div_ceil(2), extents.full.1);
+        let water = |graph: &mut G, encoder: &mut wgpu::CommandEncoder| {
+            let pipeline =
+                &self.graph_pipelines.water[usize::from(paired)][usize::from(self.submerged)];
+            graph.batch(encoder, "water").tiles(
+                "water",
+                pipeline,
+                &bindings.water,
+                interface_tiles,
+            );
+        };
         if self.atmosphere.has_clouds() {
-            dispatch_step(
-                encoder,
+            graph.batch(encoder, "cloud lighting").tiles(
                 "cloud_light",
                 &self.graph_pipelines.cloud_light,
                 &bindings.cloud_light,
@@ -3762,229 +3902,214 @@ impl ComputePresenter {
                 ),
             );
         }
-        // Water consumes the primary hit, the cloud light field and the
-        // scene directly. Its output covers every pixel of a submerged view.
-        if lighting.is_some() || !self.submerged || self.graph_textures.lighting_pending {
-            let shadow_pipeline = if self.history_valid && !self.pending_history_reset {
-                &self.graph_pipelines.shadow_1tap
-            } else {
-                &self.graph_pipelines.shadow
-            };
-            dispatch_step(
-                encoder,
-                "shadow",
-                shadow_pipeline,
-                &bindings.shadow,
-                extents.full,
-            );
-            #[expect(clippy::cast_precision_loss)]
-            let cam_world_m = [
-                self.camera_origin[0] as f32 + self.camera_offset[0],
-                self.camera_origin[1] as f32 + self.camera_offset[1],
-                self.camera_origin[2] as f32 + self.camera_offset[2],
-            ];
-            let (di_tiles_w, di_tiles_h) = self.graph_textures.di_active_tiles_dims;
-            encoder.copy_buffer_to_texture(
-                wgpu::TexelCopyBufferInfo {
-                    buffer: &self.graph_textures.di_active_tiles_zero,
-                    layout: wgpu::TexelCopyBufferLayout {
-                        offset: 0,
-                        bytes_per_row: Some(self.graph_textures.di_active_tiles_bytes_per_row),
-                        rows_per_image: Some(di_tiles_h),
-                    },
-                },
-                wgpu::TexelCopyTextureInfo {
-                    texture: &self.graph_textures.di_active_tiles[curr_hist],
-                    mip_level: 0,
-                    origin: wgpu::Origin3d::ZERO,
-                    aspect: wgpu::TextureAspect::All,
-                },
-                wgpu::Extent3d {
-                    width: di_tiles_w,
-                    height: di_tiles_h,
-                    depth_or_array_layers: 1,
-                },
-            );
-            if self.light_table.has_emissives_within(cam_world_m, 96.0) {
-                dispatch_step(
-                    encoder,
-                    "restir_di_temporal",
-                    &self.graph_pipelines.restir_di_temporal,
-                    &bindings.restir_di_temporal,
-                    extents.full,
+
+        // The air-side water rays need only the G-buffer and cloud light.
+        // Underwater, both the bed and ice need the material cache written
+        // by the spatial direct-light pass.
+        if !self.submerged {
+            water(graph, encoder);
+        }
+        {
+            let mut pass = graph.batch(encoder, "direct lighting");
+            self.dispatch_direct(&mut pass, bindings, extents, shade_air);
+            if self.submerged {
+                pass.tiles(
+                    "underwater_light",
+                    &self.graph_pipelines.underwater_light,
+                    &bindings.water,
+                    (1, 1),
                 );
             }
-            dispatch_step(
-                encoder,
-                "restir_di_spatial",
-                &self.graph_pipelines.restir_di_spatial,
-                &bindings.restir_di_spatial,
-                extents.full,
-            );
-            if self.history_valid && !self.pending_history_reset {
-                let half_checker = (extents.half.0.div_ceil(2), extents.half.1);
-                dispatch_step(
-                    encoder,
-                    "gi_temporal_checker",
-                    &self.graph_pipelines.gi_temporal_checker,
-                    &bindings.gi_temporal_res,
-                    half_checker,
-                );
-                dispatch_step(
-                    encoder,
-                    "gi_temporal_reproject",
-                    &self.graph_pipelines.gi_temporal_reproject,
-                    &bindings.gi_temporal_res,
-                    half_checker,
-                );
-            } else {
-                dispatch_step(
-                    encoder,
-                    "gi_temporal",
-                    &self.graph_pipelines.gi_temporal,
-                    &bindings.gi_temporal_res,
-                    extents.half,
-                );
-            }
-            dispatch_step(
-                encoder,
-                "gi_spatial",
-                &self.graph_pipelines.gi_spatial,
-                &bindings.gi_spatial_res,
-                extents.half,
-            );
-            dispatch_step(
-                encoder,
-                "denoise_gi_temporal",
-                &self.graph_pipelines.denoise_temporal,
-                &bindings.gi_temporal,
-                extents.half,
-            );
-            for bg in &bindings.gi_spatial[..denoise_passes] {
-                dispatch_step(
-                    encoder,
-                    "denoise_gi_spatial",
-                    &self.graph_pipelines.denoise_spatial,
-                    bg,
-                    extents.half,
-                );
-            }
-            if denoise_passes.is_multiple_of(2) {
-                encoder.copy_texture_to_texture(
-                    self.graph_textures.gi.as_image_copy(),
-                    self.graph_textures.gi_denoised.as_image_copy(),
-                    wgpu::Extent3d {
-                        width: extents.half.0,
-                        height: extents.half.1,
-                        depth_or_array_layers: 1,
-                    },
-                );
-            }
-            dispatch_step(
-                encoder,
-                "reflect",
-                &self.graph_pipelines.reflect,
-                &bindings.reflect,
-                extents.half,
-            );
-            dispatch_step(
-                encoder,
-                "denoise_reflect_temporal",
-                &self.graph_pipelines.denoise_temporal,
-                &bindings.reflect_temporal,
-                extents.half,
-            );
-            dispatch_step(
-                encoder,
-                "denoise_reflect_spatial",
-                &self.graph_pipelines.denoise_spatial,
-                &bindings.reflect_spatial,
-                extents.half,
-            );
-            dispatch_step(
-                encoder,
-                "sss",
-                &self.graph_pipelines.sss,
-                &bindings.sss,
-                extents.half,
-            );
-            dispatch_step(
-                encoder,
-                "shade",
-                &self.graph_pipelines.shade,
-                &bindings.shade,
-                extents.full,
-            );
-            if let Some(copy) = lighting {
-                encoder.copy_texture_to_buffer(
-                    copy.source.as_image_copy(),
-                    copy.target,
-                    copy.extent,
-                );
-            }
-        } else {
-            dispatch_step(
-                encoder,
-                "submerged_material",
-                &self.graph_pipelines.submerged_material,
-                &bindings.restir_di_spatial,
-                extents.full,
-            );
         }
         if self.submerged {
-            dispatch_step(
-                encoder,
-                "underwater_light",
-                &self.graph_pipelines.underwater_light,
-                &bindings.water,
-                (1, 1),
-            );
+            water(graph, encoder);
         }
-        // Each lane visits one 2x2 quad of a 16x8 interface tile.
-        let interface_tiles = (extents.full.0.div_ceil(2), extents.full.1);
-        dispatch_step(
-            encoder,
-            "water",
-            &self.graph_pipelines.water[usize::from(self.submerged)],
-            &bindings.water,
-            interface_tiles,
-        );
         if let Some(pipeline) = &self.graph_pipelines.crystal {
             // Four rows of 2x3 groups cover twelve pixels at the high
             // tier's sampling floor. Other crystal tiles use water's 2x2 layout.
-            let tiles = if self.water_pair_fraction() == 0.0 && self.quality.reflection_bounces > 1
-            {
+            let tiles = if !paired && self.quality.reflection_bounces > 1 {
                 (interface_tiles.0, (interface_tiles.1 * 2).div_ceil(3))
             } else {
                 interface_tiles
             };
-            dispatch_step(encoder, "crystal", pipeline, &bindings.water, tiles);
+            graph.batch(encoder, "ice and glass").tiles(
+                "crystal",
+                pipeline,
+                &bindings.water,
+                tiles,
+            );
         }
+        let denoise_passes = self.effective_denoise_passes() as usize;
+        self.dispatch_indirect(
+            &mut graph.batch(encoder, "indirect lighting and reflections"),
+            bindings,
+            extents,
+            denoise_passes,
+            shade_air,
+        );
+        let mut pass = graph.batch(encoder, "shade and atmosphere");
+        pass.tiles(
+            "shade",
+            &self.graph_pipelines.shade,
+            &bindings.shade[denoise_passes % 2],
+            extents.full,
+        );
+        if let Some(copy) = lighting {
+            // Capture linear surface radiance before the air and clouds
+            // reuse the same pair of HDR textures.
+            drop(pass);
+            copy.encode(encoder);
+            pass = graph.batch(encoder, "atmosphere after lighting readback");
+        }
+        self.dispatch_atmosphere(&mut pass, bindings, extents);
+    }
+
+    fn dispatch_atmosphere(
+        &self,
+        pass: &mut impl GraphPass,
+        bindings: &bindings::SceneBindings,
+        extents: ActiveSubExtents,
+    ) {
         // Air and clouds ping-pong back to the same HDR image. A
         // submerged ray integrates its own medium all the way to the eye.
         if !self.submerged {
-            dispatch_step(
-                encoder,
+            pass.tiles(
                 "atmosphere",
                 &self.graph_pipelines.atmosphere,
                 &bindings.atmosphere[self.atmosphere.froxel_index()],
                 extents.full,
             );
-            dispatch_step(
-                encoder,
+            pass.tiles(
                 "clouds",
                 &self.graph_pipelines.clouds,
                 &bindings.clouds,
                 extents.full,
             );
         }
-        dispatch_step(
-            encoder,
+        pass.tiles(
             "volumetric",
             &self.graph_pipelines.volumetric,
             &bindings.volumetric,
             extents.quarter,
         );
+    }
+
+    fn dispatch_direct(
+        &self,
+        pass: &mut impl GraphPass,
+        bindings: &bindings::SceneBindings,
+        extents: ActiveSubExtents,
+        shade_air: bool,
+    ) {
+        let reuse_history = self.history_valid && !self.pending_history_reset;
+        // The primary bed still receives direct light from emissive blocks.
+        // Sunlight through the surface uses a refracted ray in the water pass.
+        if shade_air {
+            let shadow_pipeline = if reuse_history {
+                &self.graph_pipelines.shadow_1tap
+            } else {
+                &self.graph_pipelines.shadow
+            };
+            pass.tiles("shadow", shadow_pipeline, &bindings.shadow, extents.full);
+        }
+        #[expect(clippy::cast_precision_loss)]
+        let cam_world_m = [
+            self.camera_origin[0] as f32 + self.camera_offset[0],
+            self.camera_origin[1] as f32 + self.camera_offset[1],
+            self.camera_origin[2] as f32 + self.camera_offset[2],
+        ];
+        if self.light_table.has_emissives_within(cam_world_m, 96.0) {
+            pass.tiles(
+                "restir_di_temporal",
+                &self.graph_pipelines.restir_di_temporal,
+                &bindings.restir_di_temporal,
+                extents.full,
+            );
+        }
+        pass.tiles(
+            "restir_di_spatial",
+            &self.graph_pipelines.restir_di_spatial,
+            &bindings.restir_di_spatial,
+            extents.full,
+        );
+    }
+
+    fn dispatch_indirect(
+        &self,
+        pass: &mut impl GraphPass,
+        bindings: &bindings::SceneBindings,
+        extents: ActiveSubExtents,
+        denoise_passes: usize,
+        shade_air: bool,
+    ) {
+        let (label, trace_extent) = if self.reuse_lighting() {
+            (
+                "gi_temporal_checker",
+                (extents.half.0.div_ceil(2), extents.half.1),
+            )
+        } else {
+            ("gi_temporal", extents.half)
+        };
+        pass.tiles(
+            label,
+            &self.graph_pipelines.gi_temporal,
+            &bindings.gi_temporal_res,
+            trace_extent,
+        );
+        if self.reuse_lighting() {
+            pass.tiles(
+                "gi_temporal_reproject",
+                &self.graph_pipelines.gi_temporal_reproject,
+                &bindings.gi_temporal_res,
+                trace_extent,
+            );
+        }
+        pass.tiles(
+            "gi_spatial",
+            &self.graph_pipelines.gi_spatial,
+            &bindings.gi_spatial_res,
+            extents.half,
+        );
+        pass.tiles(
+            "denoise_gi_temporal",
+            &self.graph_pipelines.denoise_temporal,
+            &bindings.gi_temporal,
+            extents.half,
+        );
+        for bg in &bindings.gi_spatial[..denoise_passes] {
+            pass.tiles(
+                "denoise_gi_spatial",
+                &self.graph_pipelines.denoise_spatial,
+                bg,
+                extents.half,
+            );
+        }
+        if shade_air {
+            pass.tiles(
+                "reflect",
+                &self.graph_pipelines.reflect,
+                &bindings.reflect,
+                extents.half,
+            );
+            pass.tiles(
+                "denoise_reflect_temporal",
+                &self.graph_pipelines.denoise_temporal,
+                &bindings.reflect_temporal,
+                extents.half,
+            );
+            pass.tiles(
+                "denoise_reflect_spatial",
+                &self.graph_pipelines.denoise_spatial,
+                &bindings.reflect_spatial,
+                extents.half,
+            );
+            pass.tiles(
+                "sss",
+                &self.graph_pipelines.sss,
+                &bindings.sss,
+                extents.half,
+            );
+        }
     }
 
     fn encode_post_passes(
@@ -3993,63 +4118,48 @@ impl ComputePresenter {
         encoder: &mut wgpu::CommandEncoder,
         extents: ActiveSubExtents,
         particles_rendered: bool,
-        mut profiler: Option<&mut PassTimestampRecorder>,
+        profiler: Option<&mut PassTimestampRecorder>,
     ) {
         self.prepare_post_bindings(device, particles_rendered);
         let bindings = self.graph_textures.bindings.post[self.history_index]
             [usize::from(particles_rendered)]
         .as_ref()
         .expect("prepared post bindings");
-        // 1. 64-bin parallel log-luminance histogram + dt-scaled asymmetric pupil adaptation.
         if self.delta_time_s > 0.0 {
             encoder.clear_buffer(&self.exposure_histogram, 0, None);
-            {
-                let timestamp_writes = profiler
-                    .as_deref_mut()
-                    .and_then(|p| p.next_writes("exposure_histogram"));
-                let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                    label: Some("exposure_histogram"),
-                    timestamp_writes,
-                });
-                cpass.set_pipeline(&self.graph_pipelines.exposure_histogram);
-                cpass.set_bind_group(0, &bindings.exposure_hist, &[]);
-                cpass.dispatch_workgroups(
-                    extents.full.0.div_ceil(32),
-                    extents.full.1.div_ceil(32),
-                    1,
-                );
-            }
-
-            {
-                let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                    label: Some("exposure_adapt"),
-                    timestamp_writes: None,
-                });
-                cpass.set_pipeline(&self.graph_pipelines.exposure);
-                cpass.set_bind_group(0, &bindings.exposure, &[]);
-                cpass.dispatch_workgroups(1, 1, 1);
-            }
         }
+        let label = "exposure, bloom and composite";
+        if let Some(recorder) = profiler {
+            self.dispatch_post(&mut recorder.batch(encoder, label), bindings, extents);
+        } else {
+            self.dispatch_post(&mut Batched.batch(encoder, label), bindings, extents);
+        }
+    }
 
-        let mut dispatch_step = |encoder: &mut wgpu::CommandEncoder,
-                                 label: &str,
-                                 pipeline: &wgpu::ComputePipeline,
-                                 bind_group: &wgpu::BindGroup,
-                                 extent: (u32, u32)| {
-            let timestamp_writes = profiler.as_deref_mut().and_then(|p| p.next_writes(label));
-            let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some(label),
-                timestamp_writes,
-            });
-            cpass.set_pipeline(pipeline);
-            cpass.set_bind_group(0, bind_group, &[]);
-            cpass.dispatch_workgroups(extent.0.div_ceil(8), extent.1.div_ceil(8), 1);
-        };
-
-        // 2. Tier-scaled 4/6-mip 13-tap bloom pyramid (`Standard = 4`, `High = 6`).
+    fn dispatch_post(
+        &self,
+        pass: &mut impl GraphPass,
+        bindings: &bindings::PostBindings,
+        extents: ActiveSubExtents,
+    ) {
+        // The histogram covers 32x32 pixels per group, adaptation uses one group.
+        if self.delta_time_s > 0.0 {
+            pass.dispatch(
+                "exposure_histogram",
+                &self.graph_pipelines.exposure_histogram,
+                &bindings.exposure_hist,
+                (extents.full.0.div_ceil(32), extents.full.1.div_ceil(32)),
+            );
+            pass.dispatch(
+                "exposure_adapt",
+                &self.graph_pipelines.exposure,
+                &bindings.exposure,
+                (1, 1),
+            );
+        }
+        // Tier-scaled 4/6-mip 13-tap bloom pyramid (`Standard = 4`, `High = 6`).
         let bloom_mips = bindings.down.len() + 1;
-        dispatch_step(
-            encoder,
+        pass.tiles(
             "bloom_extract",
             &self.graph_pipelines.bloom_extract,
             &bindings.bloom_extract,
@@ -4057,8 +4167,7 @@ impl ComputePresenter {
         );
 
         for level in 0..(bloom_mips - 1) {
-            dispatch_step(
-                encoder,
+            pass.tiles(
                 "bloom_downsample",
                 &self.graph_pipelines.bloom_downsample,
                 &bindings.down[level],
@@ -4067,8 +4176,7 @@ impl ComputePresenter {
         }
 
         for level in (0..(bloom_mips - 1)).rev() {
-            dispatch_step(
-                encoder,
+            pass.tiles(
                 "bloom_upsample",
                 &self.graph_pipelines.bloom_upsample,
                 &bindings.up[level],
@@ -4076,9 +4184,8 @@ impl ComputePresenter {
             );
         }
 
-        // 3. Final HDR/LDR composite.
-        dispatch_step(
-            encoder,
+        // Final HDR/LDR composite.
+        pass.tiles(
             "composite",
             &self.graph_pipelines.composite,
             &bindings.composite,
@@ -4306,13 +4413,14 @@ impl ComputePresenter {
     ) -> (u32, u32, Vec<[f32; 4]>) {
         let half_w = (self.render_width / 2).max(1);
         let half_h = (self.render_height / 2).max(1);
+        let even = self.effective_denoise_passes().is_multiple_of(2);
         self.render_and_readback_rgba16f_texture(
             device,
             queue,
             half_w,
             half_h,
             "gi denoised readback",
-            |t| &t.gi_denoised,
+            |t| if even { &t.gi } else { &t.gi_denoised },
         )
     }
 
@@ -4448,7 +4556,7 @@ impl ComputePresenter {
         let w = self.render_width;
         let h = self.render_height;
         self.render_and_readback_rgba16f_texture(device, queue, w, h, "hdr shaded readback", |t| {
-            &t.hdr_scratch
+            &t.hdr_scene
         })
     }
 

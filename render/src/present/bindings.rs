@@ -33,7 +33,7 @@ pub(super) struct SceneBindings {
     pub(super) reflect_temporal: wgpu::BindGroup,
     pub(super) reflect_spatial: wgpu::BindGroup,
     pub(super) sss: wgpu::BindGroup,
-    pub(super) shade: wgpu::BindGroup,
+    pub(super) shade: [wgpu::BindGroup; 2],
     pub(super) water: wgpu::BindGroup,
     pub(super) atmosphere: [wgpu::BindGroup; 2],
     pub(super) clouds: wgpu::BindGroup,
@@ -253,10 +253,6 @@ impl ComputePresenter {
                     self.graph_textures.di_reservoirs[curr_hist].as_entire_binding(),
                 ),
                 (
-                    10,
-                    self.graph_textures.di_reservoirs_temp.as_entire_binding(),
-                ),
-                (
                     11,
                     wgpu::BindingResource::TextureView(&self.graph_textures.di_out_view),
                 ),
@@ -352,10 +348,6 @@ impl ComputePresenter {
                 (
                     9,
                     self.graph_textures.gi_reservoirs[curr_hist].as_entire_binding(),
-                ),
-                (
-                    10,
-                    self.graph_textures.gi_reservoirs_temp.as_entire_binding(),
                 ),
                 (12, wgpu::BindingResource::TextureView(curr_half_nd)),
                 (13, self.light_table.buffer().as_entire_binding()),
@@ -529,46 +521,57 @@ impl ComputePresenter {
             ],
         );
 
-        let shade_bg = bind(
-            device,
-            "graph shade bg",
-            &self.graph_pipelines.shade_layout,
-            [
-                (0, self.overlay_params.as_entire_binding()),
-                (1, scene_buffer.as_entire_binding()),
-                (2, wgpu::BindingResource::TextureView(curr_pd_view)),
-                (3, wgpu::BindingResource::TextureView(curr_nm_view)),
-                (
-                    4,
-                    wgpu::BindingResource::TextureView(&self.graph_textures.di_out_view),
-                ),
-                (
-                    5,
-                    wgpu::BindingResource::TextureView(&self.graph_textures.gi_denoised_view),
-                ),
-                (
-                    6,
-                    wgpu::BindingResource::TextureView(&self.graph_textures.reflect_denoised_view),
-                ),
-                (
-                    7,
-                    wgpu::BindingResource::TextureView(&self.graph_textures.hdr_scratch_view),
-                ),
-                (
-                    8,
-                    wgpu::BindingResource::TextureView(&self.graph_textures.sss_view),
-                ),
-                (9, wgpu::BindingResource::TextureView(curr_half_nd)),
-                (
-                    10,
-                    wgpu::BindingResource::TextureView(&self.graph_textures.surface_cache_view),
-                ),
-                (15, self.material_palette.as_entire_binding()),
-                (16, dyn_bodies_buf.as_entire_binding()),
-                (17, dyn_bvh_buf.as_entire_binding()),
-                (18, dyn_s64_buf.as_entire_binding()),
-            ],
-        );
+        // Spatial GI alternates between these textures. Select the last
+        // writer directly when the sampling budget changes pass count.
+        let shade_bg = [
+            &self.graph_textures.gi_view,
+            &self.graph_textures.gi_denoised_view,
+        ]
+        .map(|gi| {
+            bind(
+                device,
+                "graph shade bg",
+                &self.graph_pipelines.shade_layout,
+                [
+                    (0, self.overlay_params.as_entire_binding()),
+                    (1, scene_buffer.as_entire_binding()),
+                    (2, wgpu::BindingResource::TextureView(curr_pd_view)),
+                    (3, wgpu::BindingResource::TextureView(curr_nm_view)),
+                    (
+                        4,
+                        wgpu::BindingResource::TextureView(&self.graph_textures.di_out_view),
+                    ),
+                    (5, wgpu::BindingResource::TextureView(gi)),
+                    (
+                        6,
+                        wgpu::BindingResource::TextureView(
+                            &self.graph_textures.reflect_denoised_view,
+                        ),
+                    ),
+                    (
+                        7,
+                        wgpu::BindingResource::TextureView(&self.graph_textures.hdr_scene_view),
+                    ),
+                    (
+                        8,
+                        wgpu::BindingResource::TextureView(&self.graph_textures.sss_view),
+                    ),
+                    (9, wgpu::BindingResource::TextureView(curr_half_nd)),
+                    (
+                        10,
+                        wgpu::BindingResource::TextureView(&self.graph_textures.surface_cache_view),
+                    ),
+                    (
+                        11,
+                        wgpu::BindingResource::TextureView(&self.graph_textures.hdr_scratch_view),
+                    ),
+                    (15, self.material_palette.as_entire_binding()),
+                    (16, dyn_bodies_buf.as_entire_binding()),
+                    (17, dyn_bvh_buf.as_entire_binding()),
+                    (18, dyn_s64_buf.as_entire_binding()),
+                ],
+            )
+        });
 
         let water_bg = bind(
             device,
@@ -580,12 +583,8 @@ impl ComputePresenter {
                 (2, wgpu::BindingResource::TextureView(curr_pd_view)),
                 (3, wgpu::BindingResource::TextureView(curr_nm_view)),
                 (
-                    4,
-                    wgpu::BindingResource::TextureView(&self.graph_textures.hdr_scratch_view),
-                ),
-                (
                     5,
-                    wgpu::BindingResource::TextureView(&self.graph_textures.hdr_scene_view),
+                    wgpu::BindingResource::TextureView(&self.graph_textures.hdr_scratch_view),
                 ),
                 (6, self.atmosphere.params_buffer().as_entire_binding()),
                 (

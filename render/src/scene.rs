@@ -80,6 +80,17 @@ impl SceneSample {
         Self { material: 0, skip }
     }
 
+    const fn empty_leaf(branch_mask: u64, leaf_index: i32) -> Self {
+        // The low bit of each two-bit coordinate runs over the eight
+        // leaves of an aligned eight-metre cube.
+        let block = 0x0033_0033_u64 << (leaf_index & 0b10_10_10);
+        Self::empty(if branch_mask & block == 0 {
+            2 * LEAF_AXIS
+        } else {
+            LEAF_AXIS
+        })
+    }
+
     const fn solid(material: MaterialId) -> Self {
         Self { material, skip: 1 }
     }
@@ -466,14 +477,14 @@ impl<'a> SceneView<'a> {
         let branch_rank = (root_mask & ((1u32 << root_index) - 1)).count_ones();
         let branch_word = offset + 1 + branch_rank * 2;
         let branch_mask = self.s64_word(branch_word);
-        let leaf_base = (self.s64_word(branch_word + 1) & 0xFFFF_FFFF) as u32;
 
         let leaf_index = ((local[0] % ROOT_CHILD_AXIS) / LEAF_AXIS)
             + ((local[1] % ROOT_CHILD_AXIS) / LEAF_AXIS) * 4
             + ((local[2] % ROOT_CHILD_AXIS) / LEAF_AXIS) * 16;
         if branch_mask & (1u64 << leaf_index) == 0 {
-            return SceneSample::empty(LEAF_AXIS);
+            return SceneSample::empty_leaf(branch_mask, leaf_index);
         }
+        let leaf_base = (self.s64_word(branch_word + 1) & 0xFFFF_FFFF) as u32;
         let prefix = (1u64 << leaf_index) - 1;
         let leaf_rank = (branch_mask & prefix).count_ones();
 
@@ -703,6 +714,30 @@ mod tests {
         assert_eq!(loaded.sample([20, 1, 1]).skip, 32);
         // A neighbouring chunk is absent entirely.
         assert_eq!(view.sample([40, 1, 1]).skip, 32);
+    }
+
+    #[test]
+    fn empty_leaf_skips_eight_metres_only_with_seven_empty_siblings() {
+        let coord = ChunkCoord { x: -1, y: 1, z: -1 };
+        let corner = |i: u8| LocalPos::new(4 * (i % 4), 4 * (i / 4 % 4), 4 * (i / 16));
+        let cube = |p: LocalPos| [p.x / 8, p.y / 8, p.z / 8];
+        for occupied in (0..64).map(corner) {
+            let mut cells = boxed_chunk(0);
+            cells[occupied.to_index()] = 5;
+            let words = scene_from(&[(coord, cells)]);
+            let view = SceneView::new(&words);
+            for point in (0..64).map(corner) {
+                let sample = view.sample(world_of(coord, point));
+                let expected = if point == occupied {
+                    1
+                } else if cube(point) == cube(occupied) {
+                    4
+                } else {
+                    8
+                };
+                assert_eq!(sample.skip, expected, "{point:?}, occupied {occupied:?}");
+            }
+        }
     }
 
     #[test]

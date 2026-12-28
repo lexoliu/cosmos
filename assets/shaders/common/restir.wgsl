@@ -148,105 +148,51 @@ fn restir_sample_alias_light(u: f32) -> u32 {
     return select(min(entry.alias_index, count - 1u), idx, frac < entry.alias_prob);
 }
 
-/// Projected exposed face area (unit cube scale) seen from direction `out_dir`
-/// pointing away from the emissive voxel toward the receiving point.
-fn restir_exposed_projected_area(face_mask: u32, out_dir: vec3<f32>) -> f32 {
-    var proj = 0.0;
-    if ((face_mask & RESTIR_FACE_POS_X) != 0u) { proj += max(out_dir.x, 0.0); }
-    if ((face_mask & RESTIR_FACE_NEG_X) != 0u) { proj += max(-out_dir.x, 0.0); }
-    if ((face_mask & RESTIR_FACE_POS_Y) != 0u) { proj += max(out_dir.y, 0.0); }
-    if ((face_mask & RESTIR_FACE_NEG_Y) != 0u) { proj += max(-out_dir.y, 0.0); }
-    if ((face_mask & RESTIR_FACE_POS_Z) != 0u) { proj += max(out_dir.z, 0.0); }
-    if ((face_mask & RESTIR_FACE_NEG_Z) != 0u) { proj += max(-out_dir.z, 0.0); }
-    return proj;
-}
-
-/// Dominant exposed face normal of `light` facing `out_dir`.
-fn restir_best_exposed_face_normal(face_mask: u32, out_dir: vec3<f32>) -> vec3<f32> {
-    var best_score = 0.0;
-    var best_n = vec3<f32>(0.0);
-    if ((face_mask & RESTIR_FACE_POS_X) != 0u && out_dir.x > best_score) {
-        best_score = out_dir.x;
-        best_n = vec3<f32>(1.0, 0.0, 0.0);
-    }
-    if ((face_mask & RESTIR_FACE_NEG_X) != 0u && -out_dir.x > best_score) {
-        best_score = -out_dir.x;
-        best_n = vec3<f32>(-1.0, 0.0, 0.0);
-    }
-    if ((face_mask & RESTIR_FACE_POS_Y) != 0u && out_dir.y > best_score) {
-        best_score = out_dir.y;
-        best_n = vec3<f32>(0.0, 1.0, 0.0);
-    }
-    if ((face_mask & RESTIR_FACE_NEG_Y) != 0u && -out_dir.y > best_score) {
-        best_score = -out_dir.y;
-        best_n = vec3<f32>(0.0, -1.0, 0.0);
-    }
-    if ((face_mask & RESTIR_FACE_POS_Z) != 0u && out_dir.z > best_score) {
-        best_score = out_dir.z;
-        best_n = vec3<f32>(0.0, 0.0, 1.0);
-    }
-    if ((face_mask & RESTIR_FACE_NEG_Z) != 0u && -out_dir.z > best_score) {
-        best_score = -out_dir.z;
-        best_n = vec3<f32>(0.0, 0.0, -1.0);
-    }
-    return best_n;
-}
-
 struct EmissiveGeom {
     valid: bool,
     l_dir: vec3<f32>,
     solid_angle: f32,
-    face_center: vec3<f32>,
-    face_normal: vec3<f32>,
+    // Signed per-axis projected solid angles. The sign picks the face.
+    faces: vec3<f32>,
 }
 
-/// Evaluate exact exposed-face direction and bounded solid angle from `surf_pos`
-/// (with outward geometric normal `geom_n`) to emissive voxel `light`.
+// Integrate a cube as up to three exposed squares. Each axis uses the
+// distance and foreshortening of its own face. Treating every square as
+// coplanar with the nearest face overlights points near an edge.
 fn restir_emissive_geometry(
     surf_pos: vec3<f32>,
     geom_n: vec3<f32>,
     light: EmissiveLight,
 ) -> EmissiveGeom {
-    let center = light.pos_power.xyz;
-    let half_ext = light.radiance_half_extent.w;
-    let out_vec = surf_pos - center;
-    // Skip self-illumination on the emissive voxel's own faces.
-    if (all(abs(out_vec) <= vec3<f32>(half_ext + 0.01))) {
-        return EmissiveGeom(false, vec3<f32>(0.0), 0.0, center, vec3<f32>(0.0));
+    let out_vec = surf_pos - light.pos_power.xyz;
+    let h = light.radiance_half_extent.w;
+    let distances = abs(out_vec) - h;
+    let mask = select(
+        vec3<u32>(RESTIR_FACE_NEG_X, RESTIR_FACE_NEG_Y, RESTIR_FACE_NEG_Z),
+        vec3<u32>(RESTIR_FACE_POS_X, RESTIR_FACE_POS_Y, RESTIR_FACE_POS_Z),
+        out_vec > vec3<f32>(0.0),
+    );
+    let exposed = (mask & vec3<u32>(light.face_mask)) != vec3<u32>(0u);
+    let projected_depth = select(vec3<f32>(0.0), max(distances, vec3<f32>(0.0)), exposed);
+    if (all(projected_depth == vec3<f32>(0.0))) {
+        return EmissiveGeom();
     }
-    let out_len = length(out_vec);
-    if (out_len <= 1e-4) {
-        return EmissiveGeom(false, vec3<f32>(0.0), 0.0, center, vec3<f32>(0.0));
+    let sq = out_vec * out_vec;
+    let r2 = distances * distances + sq.yzx + sq.zxy;
+    // An axis with no projected area can have zero radius at self hits.
+    let inv_r = inverseSqrt(max(r2, vec3<f32>(1e-8)));
+    let area = projected_depth * inv_r * light.area_scale;
+    let omega = area / max(r2 + area / RESTIR_PI, vec3<f32>(1e-8));
+    let face_dir = sign(out_vec);
+    let w = omega * inv_r;
+    // First angular moment, preserving the cosine integral for diffuse
+    // receivers. Use its direction as the representative GGX direction.
+    let irradiance = face_dir * h * w - out_vec * (w.x + w.y + w.z);
+    if (dot(geom_n, irradiance) <= 0.0) {
+        return EmissiveGeom();
     }
-    let out_dir = out_vec / out_len;
-    let best_n = restir_best_exposed_face_normal(light.face_mask, out_dir);
-    if (dot(best_n, best_n) < 0.5) {
-        return EmissiveGeom(false, vec3<f32>(0.0), 0.0, center, vec3<f32>(0.0));
-    }
-
-    // Anchor on the exposed face closest to the receiver so embedded ceiling/wall
-    // emitters get exact face distance and cosine foreshortening.
-    let face_center = center + best_n * half_ext;
-    let to_face = face_center - surf_pos;
-    let dist_sq = dot(to_face, to_face);
-    if (dist_sq <= 1e-6) {
-        return EmissiveGeom(false, vec3<f32>(0.0), 0.0, face_center, best_n);
-    }
-    let dist = sqrt(dist_sq);
-    let l_dir = to_face / dist;
-    if (dot(geom_n, l_dir) <= 1e-4) {
-        return EmissiveGeom(false, l_dir, 0.0, face_center, best_n);
-    }
-
-    let proj = restir_exposed_projected_area(light.face_mask, -l_dir);
-    if (proj <= 1e-4) {
-        return EmissiveGeom(false, l_dir, 0.0, face_center, best_n);
-    }
-    let a_proj = proj * light.area_scale;
-    // Smooth solid-angle formula: exact `A_proj / r^2` in far field, saturating
-    // cleanly to `pi` at contact without inverse-square fireflies.
-    let solid_angle = a_proj / (dist_sq + a_proj / RESTIR_PI);
-    return EmissiveGeom(true, l_dir, solid_angle, face_center, best_n);
+    let solid_angle = length(irradiance);
+    return EmissiveGeom(true, irradiance / solid_angle, solid_angle, face_dir * omega);
 }
 
 /// Unshadowed direct radiance contribution from emissive voxel `light` to a
@@ -293,16 +239,24 @@ fn restir_emissive_transmittance(
     surf_pos: vec3<f32>,
     geom_n: vec3<f32>,
     geom: EmissiveGeom,
-    half_extent: f32,
-    jitter: vec2<f32>,
+    light: EmissiveLight,
+    jitter: vec3<f32>,
     with_bodies: bool,
 ) -> vec3<f32> {
     if (!geom.valid) {
         return vec3<f32>(0.0);
     }
-    let n = geom.face_normal;
-    let uv = (jitter * 2.0 - 1.0) * half_extent;
-    let source = offset_interface(geom.face_center + n.yzx * uv.x + n.zxy * uv.y, n);
+    let weights = abs(geom.faces);
+    let draw = jitter.z * (weights.x + weights.y + weights.z);
+    var n = vec3<f32>(sign(geom.faces.x), 0.0, 0.0);
+    if (draw >= weights.x + weights.y && weights.z > 0.0) {
+        n = vec3<f32>(0.0, 0.0, sign(geom.faces.z));
+    } else if (draw >= weights.x && weights.y > 0.0) {
+        n = vec3<f32>(0.0, sign(geom.faces.y), 0.0);
+    }
+    let uv = jitter.xy * 2.0 - 1.0;
+    let point = light.pos_power.xyz + (n + n.yzx * uv.x + n.zxy * uv.y) * light.radiance_half_extent.w;
+    let source = offset_interface(point, n);
     let segment = offset_interface(surf_pos, geom_n) - source;
     if (dot(n, segment) <= 0.0 || dot(geom_n, segment) >= 0.0) {
         return vec3<f32>(0.0);

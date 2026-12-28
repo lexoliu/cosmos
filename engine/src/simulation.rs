@@ -4,6 +4,8 @@
 //! `cosmos-server` (dedicated headless server), and singleplayer/host sessions so all modes
 //! execute the exact same `cosmos-physics` + `cosmos-simulate` + `cosmos-industry` tick.
 
+mod footing;
+
 use cosmos_core::biome::BiomeRegistry;
 use cosmos_core::coord::{ChunkCoord, WorldPos};
 use cosmos_core::crop::CropRegistry;

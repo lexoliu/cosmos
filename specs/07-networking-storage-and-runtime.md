@@ -126,6 +126,8 @@ TLS 1.3 certificates are generated at runtime via `rcgen`. Player identity is ve
 - **Correction**: when server state diverges from client prediction, the client applies rollback/replay recovery.
 - **Interest management**: the server only sends chunk and entity updates relevant to each client's spatial region.
 
+The client, replay and server resolve each cardinal input against the same resident terrain in `cosmos-engine`. A walking step needs foot and head clearance and a floor, or enough liquid to swim. A bank or drop can change footing by one metre along the dominant radial axis. Clear the head over both sides of a bank before climbing. Vertical strokes stay in liquid. Blocked inputs still consume a tick and receive the unchanged authoritative position. The wire input remains a tick and a direction.
+
 The codebase includes `PredictionHistory` with `PredictedInput`, `PredictedState`, and `rollback_to` support.
 
 ### Tick rate relationship

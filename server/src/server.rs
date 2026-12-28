@@ -9,10 +9,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use clap::Parser;
 use cosmos_compiled_assets as compiled_assets;
 use cosmos_core::achievement::{AchievementRegistry, PlayerAchievements};
-use cosmos_core::actor::{
-    ActorPose, ActorProfile, MoveOutcome, MovementProfile, SensorProfile, WorldActor,
-    try_move_actor,
-};
+use cosmos_core::actor::{ActorPose, ActorProfile, MovementProfile, SensorProfile, WorldActor};
 use cosmos_core::behavior::behavior_tree_can_attack;
 use cosmos_core::coord::{ChunkCoord, WorldPos};
 use cosmos_core::creature::{BodyVariation, CreatureDef, creature_display_material_runtime};
@@ -46,9 +43,8 @@ pub use cosmos_net::ServerAccessConfig;
 use cosmos_net::{
     AUTH_CHALLENGE_BYTES, AuthRequest, AuthTimestampPolicy, ChunkDataPacket, ClientPacket,
     DisconnectCode, FramingError, MAX_PREAUTH_FRAME_BYTES, MAX_STREAM_FRAME_BYTES, PlayerId,
-    PlayerPresence, PlayerPublicKey, PredictedInput, PredictedState, PredictionHistory,
-    RoutedPacket, ScriptId, ServerFrame, ServerPacket, SessionId, Tick, read_quic_frame,
-    write_quic_frame,
+    PlayerPresence, PlayerPublicKey, RoutedPacket, ScriptId, ServerFrame, ServerPacket, SessionId,
+    Tick, read_quic_frame, write_quic_frame,
 };
 use cosmos_planet::{
     GameWorld, PlanetDef, SpawnArea, gather_event_for_material, place_voxel_for_player,
@@ -560,12 +556,6 @@ struct ServerRobotState {
     traveled_voxels: u64,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
-struct ServerPlayerActor {
-    pose: ActorPose,
-    profile: ActorProfile,
-}
-
 #[derive(Debug, Clone, PartialEq)]
 struct ServerMachineState {
     facing: Direction,
@@ -896,20 +886,6 @@ fn format_grouped_code(prefix: &str, encoded: &str, chunk_len: usize) -> String 
     grouped
 }
 
-const fn player_profile() -> ActorProfile {
-    ActorProfile {
-        movement: MovementProfile {
-            speed: 4.5,
-            can_translate: true,
-            can_step_over_solids: true,
-        },
-        sensors: SensorProfile {
-            sight_range: 96.0,
-            interaction_range: 4.0,
-        },
-    }
-}
-
 impl WorldActor for ServerCreatureState {
     fn pose(&self) -> ActorPose {
         self.pose
@@ -925,20 +901,6 @@ impl WorldActor for ServerCreatureState {
 }
 
 impl WorldActor for ServerRobotState {
-    fn pose(&self) -> ActorPose {
-        self.pose
-    }
-
-    fn set_pose(&mut self, pose: ActorPose) {
-        self.pose = pose;
-    }
-
-    fn profile(&self) -> ActorProfile {
-        self.profile
-    }
-}
-
-impl WorldActor for ServerPlayerActor {
     fn pose(&self) -> ActorPose {
         self.pose
     }
@@ -974,7 +936,6 @@ pub struct Server {
     achievements: AchievementRegistry,
     clients: Vec<ConnectedClient>,
     players: Vec<PlayerState>,
-    prediction: PredictionHistory,
     script_runtime: ScriptRuntime,
     script_validator: ScriptValidator,
     script_owners: FxHashMap<ProcessorId, PlayerId>,
@@ -1092,7 +1053,6 @@ impl Server {
             achievements,
             clients: Vec::new(),
             players: Vec::new(),
-            prediction: PredictionHistory::new(),
             script_runtime,
             script_validator,
             script_owners: FxHashMap::default(),
@@ -1679,22 +1639,18 @@ impl Server {
         tick: Tick,
         direction: Direction,
     ) -> Vec<RoutedPacket<ServerPacket>> {
-        let player = self.player_for_session(session).player;
-        let current_position = self.player_for_session(session).position;
-        let mut actor = Self::player_actor(current_position, direction);
-        let position = match try_move_actor(&mut actor, &self.world, direction) {
-            MoveOutcome::Moved(next) => {
-                self.player_mut(player).position = next;
-                next
-            }
-            MoveOutcome::Blocked(_) | MoveOutcome::Immobile => current_position,
-        };
-        self.prediction
-            .push_input(PredictedInput { tick, direction });
-        self.prediction.push_state(PredictedState {
-            tick,
-            player_pos: position,
-        });
+        let state = self.player_for_session(session);
+        let player = state.player;
+        let position = self
+            .simulation
+            .player_step(
+                self.world.voxels(),
+                &self.materials,
+                state.position,
+                direction,
+            )
+            .unwrap_or(state.position);
+        self.player_mut(player).position = position;
         vec![
             ServerPacket::Ack { tick }.into_routed(),
             ServerPacket::EntityUpdate {
@@ -2507,17 +2463,6 @@ impl Server {
     fn player_mut(&mut self, player: PlayerId) -> &mut PlayerState {
         let index = self.player_index(player);
         &mut self.players[index]
-    }
-
-    const fn player_actor(position: WorldPos, facing: Direction) -> ServerPlayerActor {
-        ServerPlayerActor {
-            pose: ActorPose {
-                position,
-                facing,
-                eye_height: 1.6,
-            },
-            profile: player_profile(),
-        }
     }
 
     fn voice_medium_at(&mut self, position: WorldPos) -> VoiceAcousticMedium {
@@ -5405,6 +5350,53 @@ mod tests {
                 .material,
             4
         );
+    }
+
+    #[test]
+    fn bank_exit_and_blocked_input_both_return_authoritative_footing() {
+        let dir = tempdir().unwrap();
+        let mut server = Server::with_config(dir.path().join("server.redb"), ServerConfig::new(1));
+        let session = SessionId(7);
+        let _ = server.handle_client_packet(session, test_hello(session));
+        let start = server.player_for_session(session).position;
+        let up = server.active_planet.surface_up(start);
+        let east = up.surface_direction(Direction::PosX);
+        let at = |x, h| up.surface_offset(start, x, h, 0);
+        let water = Voxel::VACUUM.with_fluid(server.materials.id_of("water").unwrap(), u8::MAX);
+        let stone = Voxel::solid(server.materials.id_of("stone").unwrap());
+        for x in 0..=2 {
+            for h in -1..=3 {
+                let cell = if x == 0 && h <= 0 {
+                    water
+                } else if h < x {
+                    stone
+                } else {
+                    Voxel::VACUUM
+                };
+                server.world.set_voxel_lazy(at(x, h), cell);
+            }
+        }
+        server.world.set_voxel_lazy(at(0, 2), stone);
+        server.world.set_voxel_lazy(at(2, 2), stone);
+        for (n, direction, expected) in [
+            (1, east, start),
+            (2, up, start),
+            (3, east, at(1, 1)),
+            (4, east, at(1, 1)),
+            (5, up, at(1, 1)),
+        ] {
+            if n == 2 {
+                server.world.set_voxel_lazy(at(0, 2), Voxel::VACUUM);
+            }
+            let tick = cosmos_net::Tick(n);
+            let packets =
+                server.handle_client_packet(session, ClientPacket::Input { tick, direction });
+            assert_eq!(server.player_for_session(session).position, expected);
+            assert_eq!(packets[0].packet, ServerPacket::Ack { tick });
+            assert!(
+                matches!(&packets[1].packet, ServerPacket::EntityUpdate { position, .. } if *position == player_position_wire(expected))
+            );
+        }
     }
 
     #[test]

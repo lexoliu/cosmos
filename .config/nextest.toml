@@ -1,0 +1,10 @@
+# These atmosphere cases exercise both real-time shading and the path
+# tracer. One runs first in each count partition, including when only
+# the water suite is selected. Let the remaining cases share the cache.
+[[profile.lavapipe.overrides]]
+filter = '''
+package(=cosmos-render) & binary(=gpu_atmo_water) &
+test(/^(clouds_cumulus_|covered_glacier_|distant_surface_|solar_disc_keeps_)/)
+'''
+priority = 1
+threads-required = "num-test-threads"

@@ -546,9 +546,8 @@ fn trace_crystal(pd: vec4<f32>, geometric: vec3<f32>, entry_face: vec3<f32>, fir
     // tangent sky ray must not alternate between the pane and the air.
     let contact_pos = offset_interface(origin + pd.xyz, -geometric);
     let clear_in_water = submerged && material_subsurface_of(first) == 0.0;
-    let contact = medium_light_access(select(first, entry, clear_in_water), contact_pos, up, geometric);
-    // Share the incoming light, but resolve the frost pattern at each eye pixel.
-    light.visibility = ice_illumination(up, contact);
+    let contact_medium = select(first, entry, clear_in_water);
+    var contact: WaterLightAccess;
     // Two boundaries per pane and a further pair for internal reflection.
     let crossings = 2u * (1u + params.reflection_bounces);
     for (var lobe = 0u; lobe < select(1u, 2u, submerged); lobe++) {
@@ -599,11 +598,26 @@ fn trace_crystal(pd: vec4<f32>, geometric: vec3<f32>, entry_face: vec3<f32>, fir
                 }
             } else {
                 hit = trace_medium(pos, dir, MAX_WATER_TRACE_DIST, medium);
-                access = contact;
                 var local_up = up;
-                if (i != 0u) {
-                    local_up = radial_up_at(pos);
-                    access = medium_light_access(medium, pos, local_up, outward);
+                // Reuse the first interface across lobes. With total
+                // internal reflection only the reflected lobe reaches it.
+                if (i == 0u && lobe == 1u && fresnel < 1.0) {
+                    access = contact;
+                } else {
+                    var sample_pos = pos;
+                    var sample_medium = medium;
+                    if (i == 0u) {
+                        sample_pos = contact_pos;
+                        sample_medium = contact_medium;
+                        outward = geometric;
+                    } else {
+                        local_up = radial_up_at(pos);
+                    }
+                    access = medium_light_access(sample_medium, sample_pos, local_up, outward);
+                    if (i == 0u) {
+                        contact = access;
+                        light.visibility = ice_illumination(up, access);
+                    }
                 }
                 // A solid bed integrates its water segment with the caustic
                 // lighting below. Boundary paths instead carry it forward.

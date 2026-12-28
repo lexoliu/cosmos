@@ -2324,10 +2324,20 @@ impl InGameSession {
     }
 
     fn apply_predicted_player_movement(&mut self, direction: Direction) -> bool {
-        match cosmos_core::actor::try_move_actor(&mut self.player, &self.world, direction) {
-            MoveOutcome::Moved(_) => true,
-            MoveOutcome::Blocked(_) | MoveOutcome::Immobile => false,
+        if !self.player.profile().movement.can_translate {
+            return false;
         }
+        let Some(position) = self.simulation.player_step(
+            self.world.voxels(),
+            &self.materials,
+            self.player_position(),
+            direction,
+        ) else {
+            return false;
+        };
+        self.player.pose.position = position;
+        self.player.pose.facing = direction;
+        true
     }
 
     fn record_remote_prediction(&mut self, tick: Tick, direction: Direction) {
@@ -2354,8 +2364,9 @@ impl InGameSession {
             self.remote_prediction.discard_through(tick);
             return;
         }
-        let replay_inputs = self.remote_prediction.inputs_after(tick);
-        self.remote_prediction.discard_through(tick);
+        // Replay replaces every speculative state after the correction.
+        // Retaining the old tail would duplicate inputs on the next rollback.
+        let replay_inputs = std::mem::take(&mut self.remote_prediction).inputs_after(tick);
         self.teleport_player_to(authoritative_position);
         for input in replay_inputs {
             self.apply_predicted_player_movement(input.direction);
@@ -3302,20 +3313,15 @@ impl InGameSession {
             offset,
             up,
         );
-        // A grid player rests with their feet in the top liquid cell. A
-        // further upward step would leave them standing on air without gravity.
-        if !immersion.swimming() || (intent.jump && !immersion.eye_underwater()) {
-            self.remote_swim = RemoteSwim::default();
-            return;
-        }
         let direction = if intent.jump {
             outward
         } else {
             outward.opposite()
         };
-        let ahead = |distance| direction.surface_offset(feet, 0, distance, 0);
-        if self.world.voxels().get_voxel(ahead(1)).material != 0
-            || (intent.jump && self.world.voxels().get_voxel(ahead(2)).material != 0)
+        if self
+            .simulation
+            .player_step(self.world.voxels(), &self.materials, feet, direction)
+            .is_none()
         {
             self.remote_swim = RemoteSwim::default();
             return;
@@ -10624,6 +10630,86 @@ mod tests {
             session.drain_client_packets(),
             vec![ClientPacket::chat("hello remote")]
         );
+    }
+
+    #[test]
+    fn remote_bank_exit_replays_pending_step_against_the_corrected_bank() {
+        use cosmos_core::voxel::Voxel;
+
+        let (planet, mut session) = survival_session();
+        let code = IdentityCode::from_bytes([9; 8]);
+        let player = PlayerId(23);
+        session.configure_as_remote_client(code);
+        session.apply_server_packet(&ServerPacket::PlayerRoster {
+            players: vec![PlayerPresence {
+                player,
+                identity_code: code,
+                display_name: "swimmer".into(),
+            }],
+        });
+        session.set_world_tick(40);
+        let start = session.player_position();
+        let up = planet.surface_up(start);
+        let east = up.surface_direction(Direction::PosX);
+        let at = |x, h| up.surface_offset(start, x, h, 0);
+        let stone = Voxel::solid(session.materials().id_of("stone").unwrap());
+        let water = Voxel::VACUUM.with_fluid(session.materials().id_of("water").unwrap(), u8::MAX);
+        for x in 0..=2 {
+            for h in -1..=2 {
+                let voxel = if h > 0 {
+                    Voxel::VACUUM
+                } else if x == 0 {
+                    water
+                } else {
+                    stone
+                };
+                session.world_mut().set_voxel_lazy(at(x, h), voxel);
+            }
+        }
+        assert!(session.move_player(east));
+        assert_eq!(session.player_position(), at(1, 1));
+        assert!(session.move_player(east));
+        assert_eq!(session.player_position(), at(2, 1));
+        // The server reports a wall in place of the predicted first step.
+        session.world_mut().set_voxel_lazy(at(1, 1), stone);
+        session.apply_server_packet(&ServerPacket::Ack { tick: Tick(41) });
+        session.apply_server_packet(&ServerPacket::EntityUpdate {
+            player,
+            position: vec3_from_pos(start),
+        });
+        session.finalize_remote_frame();
+        assert_eq!(session.player_position(), start);
+        assert_eq!(
+            session
+                .remote_prediction
+                .predicted_state(Tick(42))
+                .unwrap()
+                .player_pos,
+            start
+        );
+        assert_eq!(session.remote_prediction.inputs_after(Tick(41)).len(), 1);
+        assert_eq!(
+            session.drain_client_packets(),
+            [41, 42].map(|tick| ClientPacket::Input {
+                tick: Tick(tick),
+                direction: east
+            }),
+        );
+        session.apply_server_packet(&ServerPacket::Ack { tick: Tick(42) });
+        session.apply_server_packet(&ServerPacket::EntityUpdate {
+            player,
+            position: vec3_from_pos(start),
+        });
+        session.finalize_remote_frame();
+        assert!(
+            session
+                .remote_prediction
+                .predicted_state(Tick(42))
+                .is_none()
+        );
+        session.world_mut().set_voxel_lazy(at(1, 1), Voxel::VACUUM);
+        assert!(session.move_player(east));
+        assert_eq!(session.player_position(), at(1, 1));
     }
 
     #[test]

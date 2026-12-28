@@ -280,7 +280,7 @@ pub const fn player_profile() -> ActorProfile {
         movement: MovementProfile {
             speed: 4.5,
             can_translate: true,
-            can_step_over_solids: true,
+            can_step_over_solids: false,
         },
         sensors: SensorProfile {
             sight_range: 96.0,
@@ -431,6 +431,10 @@ mod tests {
         assert_eq!(
             try_move_actor(&mut player, &world, Direction::PosX),
             MoveOutcome::Moved(WorldPos { x: 1, y: 0, z: 0 })
+        );
+        assert_eq!(
+            try_move_actor(&mut player, &world, Direction::PosX),
+            MoveOutcome::Blocked(WorldPos { x: 2, y: 0, z: 0 })
         );
         assert_eq!(
             step_actor_towards(&mut robot, &world, WorldPos { x: 3, y: 0, z: 1 }),

@@ -1047,6 +1047,65 @@ fn interaction_probe_picks_solid_through_water_and_stops_at_a_wall() {
 }
 
 #[test]
+fn water_probe_crosses_an_absent_chunk_to_reach_each_resident_lod() {
+    use cosmos_render::S64Lod;
+
+    let gpu = shared_test_gpu();
+    let (d, q) = (&gpu.device, &gpu.queue);
+    let mut presenter = ComputePresenter::new(d, wgpu::TextureFormat::Rgba16Float, 64, 64);
+    presenter.upload_material_palette(d, q, &water_and_scene_palette());
+    presenter.set_water_material_id(5);
+    presenter.set_camera_angles(0.0, 0.0);
+    presenter.set_camera_offset(0.5, 0.5, 0.5);
+
+    // Both coordinates hash to slot 189 in the initial 256-slot arena.
+    // The intervening chunk is absent, so the ray must also cache a miss.
+    let near = ChunkCoord { x: 0, y: 0, z: -15 };
+    let far = ChunkCoord { z: -17, ..near };
+    let mut builder = S64Builder::new();
+    let water = builder.build_for_chunk_material(&[5; CHUNK_VOLUME]);
+    presenter.upsert_chunk_s64(near, &water).unwrap();
+    let mut bank = [0; CHUNK_VOLUME];
+    for (i, material) in bank.iter_mut().enumerate() {
+        let p = LocalPos::from_index(i);
+        // A mixed leaf at the front, with different materials across
+        // the two high octants and both halves of each packed word.
+        if p.z < 30 {
+            *material = if p.x < 16 { 1 } else { 2 };
+        }
+    }
+    for lod in [S64Lod::L2, S64Lod::L1, S64Lod::L0] {
+        let terrain = builder.build_for_chunk_lod(&bank, lod);
+        presenter.upsert_chunk_s64(far, &terrain).unwrap();
+        presenter.flush_scene_arena(d, q);
+        for x in [0, 1, 6, 7, 16, 17, 30, 31] {
+            let eye = near.to_world_pos(LocalPos::new(x, 19, 2));
+            let base = far.to_world_pos(LocalPos::new(x, 19, 0));
+            let scene = presenter.scene_arena_mut().arena().view();
+            let (z, mat) = (base.z..eye.z)
+                .rev()
+                .find_map(|z| {
+                    let mat = scene.sample([eye.x, eye.y, z]).material;
+                    (mat != 0 && mat != 5).then_some((z, mat))
+                })
+                .expect("the CPU ray reaches the far bank");
+            presenter.set_camera_origin(eye.x as i32, eye.y as i32, eye.z as i32);
+            let hit = read_probe(&mut presenter, &gpu);
+            assert_ne!(hit.has_hit, 0, "{lod:?} x={x}");
+            assert_eq!(
+                (hit.hit_x, hit.hit_y, hit.hit_z, hit.material),
+                (i32::from(x), 19, z as i32, u32::from(mat)),
+                "{lod:?} x={x}"
+            );
+            assert_eq!(hit.place_z, hit.hit_z + 1);
+        }
+        assert!(presenter.remove_chunk_s64(far));
+        presenter.flush_scene_arena(d, q);
+        assert_eq!(read_probe(&mut presenter, &gpu).has_hit, 0);
+    }
+}
+
+#[test]
 fn windy_water_keeps_its_phase_when_the_planet_moves_to_the_origin() {
     let gpu = shared_test_gpu();
     let (d, q) = (&gpu.device, &gpu.queue);

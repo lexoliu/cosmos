@@ -9,7 +9,7 @@
 //
 // Buffer layout (u32 words):
 //   0            chunk_count
-//   1            hash_capacity (power of two, 0 when the scene is empty)
+//   1            hash_capacity (power of two, possibly retained when empty)
 //   2            hash_base (independent of the payload position)
 //   3            payload_base
 //   hash table   hash_capacity * 4: [coord.x, coord.y, coord.z, offset + 1]
@@ -70,7 +70,6 @@ const SCENE_ROOT_CHILD_AXIS: i32 = 16;
 const SCENE_LEAF_AXIS: i32 = 4;
 const SCENE_CHUNK_AXIS: i32 = 32;
 const SCENE_NO_CHUNK: u32 = 0xFFFFFFFFu;
-const SCENE_UNCACHED: u32 = 0xFFFFFFFEu;
 const SCENE_UNIFORM_LEAF_FLAG_HI: u32 = 0x80000000u;
 
 const SCENE_LOD_L2: u32 = 0u;
@@ -115,10 +114,10 @@ fn scene_aabb_max_i() -> vec3<i32> {
     return vec3<i32>(i32(scene_words[7]), i32(scene_words[8]), i32(scene_words[9]));
 }
 
-/// One S64 word as (low, high). Must match `SceneView::s64_word`.
-fn s64_word(index: u32) -> vec2<u32> {
-    let base = scene_payload_base() + index * 2u;
-    return vec2<u32>(scene_words[base], scene_words[base + 1u]);
+/// Read one packed material without fetching its unused neighbouring u32.
+fn scene_lane(base: u32, lane: u32) -> u32 {
+    let pair = scene_words[base + (lane >> 1u)];
+    return (pair >> ((lane & 1u) * 16u)) & 0xFFFFu;
 }
 
 /// Extract one 16-bit lane (0..4) from a 64-bit word carried as (low, high).
@@ -142,21 +141,23 @@ fn chunk_hash(coord: vec3<i32>) -> u32 {
 /// count so a miss terminates on the first empty slot in practice.
 fn chunk_payload_offset(coord: vec3<i32>) -> u32 {
     let capacity = scene_hash_capacity();
-    if (capacity == 0u) {
+    if (capacity == 0u || scene_is_empty()) {
         return SCENE_NO_CHUNK;
     }
     let mask = capacity - 1u;
     var index = chunk_hash(coord) & mask;
     for (var probe = 0u; probe < capacity; probe += 1u) {
         let slot = scene_hash_base() + index * 4u;
+        // One aligned hash bucket. Read the three coordinates together so
+        // the comparisons do not serialize the component loads.
+        let key = vec3<i32>(
+            i32(scene_words[slot]),
+            i32(scene_words[slot + 1u]),
+            i32(scene_words[slot + 2u]),
+        );
         let biased = scene_words[slot + 3u];
-        if (biased == 0u) {
-            return SCENE_NO_CHUNK;
-        }
-        if (i32(scene_words[slot]) == coord.x
-            && i32(scene_words[slot + 1u]) == coord.y
-            && i32(scene_words[slot + 2u]) == coord.z)
-        {
+        if (biased == 0u || all(key == coord)) {
+            // Empty slots have zero bias. Subtracting one maps them to SCENE_NO_CHUNK.
             return biased - 1u;
         }
         index = (index + 1u) & mask;
@@ -202,34 +203,34 @@ struct SceneSample {
     fill: f32,
 }
 
-/// Compact 4-register chunk lookup cache for a marching ray.
-/// Keeps register pressure minimal for high Turing/RDNA/Apple SM occupancy.
+/// Cache the absolute u32 address of the chunk for the march. Hash slots
+/// use S64 offsets relative to the payload, so resolve the base only on a miss.
 struct ChunkCache {
     coord: vec3<i32>,
-    offset: u32,
+    address: u32,
 }
 
 fn empty_chunk_cache() -> ChunkCache {
-    return ChunkCache(vec3<i32>(0, 0, 0), SCENE_UNCACHED);
+    // A signed voxel coordinate shifted right by five can never reach i32::MAX.
+    return ChunkCache(vec3<i32>(0x7FFFFFFF), SCENE_NO_CHUNK);
 }
 
-/// Payload offset for the chunk containing `world`, caching the last lookup
-/// across steps inside the same 32^3 chunk.
-fn cached_payload_offset(world: vec3<i32>, cache: ptr<function, ChunkCache>) -> u32 {
+fn cached_chunk_address(world: vec3<i32>, cache: ptr<function, ChunkCache>) -> u32 {
     let coord = scene_chunk_of(world);
-    if ((*cache).offset == SCENE_UNCACHED || any(coord != (*cache).coord)) {
+    if (any(coord != (*cache).coord)) {
         (*cache).coord = coord;
-        (*cache).offset = chunk_payload_offset(coord);
+        let offset = chunk_payload_offset(coord);
+        let address = scene_payload_base() + offset * 2u;
+        (*cache).address = select(address, SCENE_NO_CHUNK, offset == SCENE_NO_CHUNK);
     }
-    return (*cache).offset;
+    return (*cache).address;
 }
 
 /// Decode one sample of a resident chunk at `max(stored_lod, min_lod)`.
 /// Uses unsigned bit shifts/masks on `local in [0, 31]^3` and single-word
 /// `scene_words` fetches wherever only one 32-bit half is needed.
-fn sample_chunk_lod(offset: u32, local: vec3<i32>, min_lod: u32) -> SceneSample {
-    let pbase = scene_payload_base();
-    let hx = scene_words[pbase + offset * 2u];
+fn sample_chunk_lod(address: u32, local: vec3<i32>, min_lod: u32) -> SceneSample {
+    let hx = scene_words[address];
     let root_mask = hx & 0xFFu;
     if (root_mask == 0u) {
         return SceneSample(0u, SCENE_CHUNK_AXIS, 1.0);
@@ -247,28 +248,24 @@ fn sample_chunk_lod(offset: u32, local: vec3<i32>, min_lod: u32) -> SceneSample 
         return SceneSample(0u, SCENE_ROOT_CHILD_AXIS, 1.0);
     }
 
+    // The header occupies two u32s. Each ranked branch holds four:
+    // the mask halves, the leaf base and the dominant material.
+    let root_prefix = (1u << root_index) - 1u;
+    let branch_rank = countOneBits(root_mask & root_prefix);
+    let branch_addr = address + 2u + 4u * branch_rank;
     if (effective_lod >= SCENE_LOD_L0) {
         var mat = 0u;
         if (stored_lod == SCENE_LOD_L0) {
-            let word = s64_word(offset + 1u + (root_index >> 2u));
-            mat = extract_u16_lane(word, root_index & 3u);
+            mat = scene_lane(address + 2u, root_index);
         } else {
-            let root_prefix = (1u << root_index) - 1u;
-            let branch_rank = countOneBits(root_mask & root_prefix);
-            mat = scene_words[pbase + (offset + 1u + (branch_rank << 1u) + 1u) * 2u + 1u] & 0xFFFFu;
+            mat = scene_words[branch_addr + 3u] & 0xFFFFu;
         }
-        if (mat == 0u) {
-            return SceneSample(0u, SCENE_ROOT_CHILD_AXIS, 1.0);
-        }
-        return SceneSample(mat, 1, 1.0);
+        return SceneSample(mat, select(1, SCENE_ROOT_CHILD_AXIS, mat == 0u), 1.0);
     }
 
-    let root_prefix = (1u << root_index) - 1u;
-    let branch_rank = countOneBits(root_mask & root_prefix);
-
-    let branch_word = offset + 1u + (branch_rank << 1u);
-    let branch_addr = pbase + branch_word * 2u;
+    // The whole branch is resident. Fetch its base alongside both mask halves.
     let branch_mask = vec2<u32>(scene_words[branch_addr], scene_words[branch_addr + 1u]);
+    let leaf_base = scene_words[branch_addr + 2u];
 
     let leaf_index = i32(((lx & 15u) >> 2u) | (((ly & 15u) >> 2u) << 2u) | (((lz & 15u) >> 2u) << 4u));
     if (!test_bit64(branch_mask, leaf_index)) {
@@ -280,26 +277,19 @@ fn sample_chunk_lod(offset: u32, local: vec3<i32>, min_lod: u32) -> SceneSample 
         let span = select(SCENE_LEAF_AXIS, SCENE_LEAF_AXIS * 2, (bits & block) == 0u);
         return SceneSample(0u, span, 1.0);
     }
-    let leaf_base = scene_words[branch_addr + 2u];
-    let leaf_rank = rank64(branch_mask, leaf_index);
-    let leaves_start = offset + 1u + (branch_count << 1u);
-
+    let leaf = leaf_base + rank64(branch_mask, leaf_index);
+    let leaves_start = address + 2u + 4u * branch_count;
+    let desc_addr = leaves_start + 2u * leaf;
     if (effective_lod == SCENE_LOD_L1) {
         var mat = 0u;
         if (stored_lod == SCENE_LOD_L1) {
-            let global_leaf = leaf_base + leaf_rank;
-            let word = s64_word(leaves_start + (global_leaf >> 2u));
-            mat = extract_u16_lane(word, global_leaf & 3u);
+            mat = scene_lane(leaves_start, leaf);
         } else {
-            mat = scene_words[pbase + (leaves_start + leaf_base + leaf_rank) * 2u + 1u] & 0xFFFFu;
+            mat = scene_words[desc_addr + 1u] & 0xFFFFu;
         }
-        if (mat == 0u) {
-            return SceneSample(0u, SCENE_LEAF_AXIS, 1.0);
-        }
-        return SceneSample(mat, 1, 1.0);
+        return SceneSample(mat, select(1, SCENE_LEAF_AXIS, mat == 0u), 1.0);
     }
 
-    let desc_addr = pbase + (leaves_start + leaf_base + leaf_rank) * 2u;
     let desc_hi = scene_words[desc_addr + 1u];
     let desc_lo = scene_words[desc_addr];
     if ((desc_hi & SCENE_UNIFORM_LEAF_FLAG_HI) != 0u) {
@@ -308,10 +298,9 @@ fn sample_chunk_lod(offset: u32, local: vec3<i32>, min_lod: u32) -> SceneSample 
         return SceneSample(mat, select(1, SCENE_LEAF_AXIS, mat == params.water_material_id), 1.0);
     }
 
-    let payload_start = leaves_start + leaf_count;
+    let payload = leaves_start + 2u * (leaf_count + desc_lo);
     let voxel_index = (lx & 3u) | ((ly & 3u) << 2u) | ((lz & 3u) << 4u);
-    let u32_word = scene_words[pbase + (payload_start + desc_lo + (voxel_index >> 2u)) * 2u + ((voxel_index >> 1u) & 1u)];
-    let material = (u32_word >> ((voxel_index & 1u) * 16u)) & 0xFFFFu;
+    let material = scene_lane(payload, voxel_index);
     // The upper half of the descriptor records x,y,z uniform octants.
     // Only vacuum and continuous water can skip voxel-local evaluation.
     // Partial liquids are palette indirections, never the raw water ID.
@@ -321,26 +310,18 @@ fn sample_chunk_lod(offset: u32, local: vec3<i32>, min_lod: u32) -> SceneSample 
     return SceneSample(material, select(1, 2, skip), 1.0);
 }
 
-/// Decode one voxel of a resident chunk at its finest stored detail.
-fn sample_chunk(offset: u32, local: vec3<i32>) -> SceneSample {
-    return sample_chunk_lod(offset, local, SCENE_LOD_L2);
-}
-
 /// Sample the scene at a world voxel with LOD floor `min_lod`, reusing `cache`.
 fn sample_scene_cached_lod(
     world: vec3<i32>,
     cache: ptr<function, ChunkCache>,
     min_lod: u32,
 ) -> SceneSample {
-    if (scene_is_empty()) {
-        return SceneSample(0u, SCENE_CHUNK_AXIS, 1.0);
-    }
-    let offset = cached_payload_offset(world, cache);
-    if (offset == SCENE_NO_CHUNK) {
+    let address = cached_chunk_address(world, cache);
+    if (address == SCENE_NO_CHUNK) {
         return SceneSample(0u, SCENE_CHUNK_AXIS, 1.0);
     }
     let local = world & vec3<i32>(SCENE_CHUNK_AXIS - 1);
-    let sample = sample_chunk_lod(offset, local, min_lod);
+    let sample = sample_chunk_lod(address, local, min_lod);
     if (sample.material >= params.first_liquid_layer) {
         // Render-only liquid entries store the optical material and negative
         // occupied height. Game probes always return the original species.

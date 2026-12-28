@@ -1057,34 +1057,38 @@ impl GraphPipelines {
         reason = "explicit bind-group layouts mirror WGSL shader bindings"
     )]
     fn new(device: &wgpu::Device, format_kind: FormatKind) -> Self {
-        let raymarch_shader = make_shader(device, "raymarch.wgsl", sources::RAYMARCH_WGSL);
-        let shadow_shader = make_shader(device, "shadow.wgsl", sources::SHADOW_WGSL);
-        let restir_di_shader = make_shader(device, "restir_di.wgsl", sources::RESTIR_DI_WGSL);
-        let shade_shader = make_shader(device, "shade.wgsl", sources::SHADE_WGSL);
-        let gi_shader = make_shader(device, "gi.wgsl", sources::GI_WGSL);
-        let denoise_shader = make_shader(device, "denoise.wgsl", sources::DENOISE_WGSL);
-        let reflect_shader = make_shader(device, "reflect.wgsl", sources::REFLECT_WGSL);
-        let sss_shader = make_shader(device, "sss.wgsl", sources::SSS_WGSL);
-        let water_shader = make_shader(device, "water.wgsl", sources::WATER_WGSL);
-        let volumetric_shader = make_shader(device, "volumetric.wgsl", sources::VOLUMETRIC_WGSL);
-        let atmosphere_shader = make_shader(device, "atmosphere.wgsl", sources::ATMOSPHERE_WGSL);
-        let clouds_shader = make_shader(device, "clouds.wgsl", sources::CLOUDS_WGSL);
-        let bloom_extract_shader = make_shader(device, "bloom.wgsl", sources::BLOOM_WGSL);
-        let bloom_downsample_shader = make_shader(
-            device,
-            "bloom_downsample.wgsl",
-            sources::BLOOM_DOWNSAMPLE_WGSL,
-        );
-        let bloom_upsample_shader =
-            make_shader(device, "bloom_upsample.wgsl", sources::BLOOM_UPSAMPLE_WGSL);
-        let exposure_shader = make_shader(device, "exposure.wgsl", sources::EXPOSURE_WGSL);
         let (composite_label, composite_src) = match format_kind {
             FormatKind::Bgra8Srgb | FormatKind::Rgba8Srgb => {
                 ("composite.wgsl", sources::COMPOSITE_WGSL)
             }
             FormatKind::Rgba16Float => ("composite_rgba16f.wgsl", sources::COMPOSITE_RGBA16F_WGSL),
         };
-        let composite_shader = make_shader(device, composite_label, composite_src);
+        // Expand each binding and its source together. The indexed
+        // parallel iterator returns modules in declaration order.
+        macro_rules! modules {
+            ($($binding:ident => $input:expr,)+) => {
+                let [$($binding),+] = make_modules(device, [$($input),+]);
+            };
+        }
+        modules! {
+            raymarch_shader => ("raymarch.wgsl", sources::RAYMARCH_WGSL),
+            shadow_shader => ("shadow.wgsl", sources::SHADOW_WGSL),
+            restir_di_shader => ("restir_di.wgsl", sources::RESTIR_DI_WGSL),
+            shade_shader => ("shade.wgsl", sources::SHADE_WGSL),
+            gi_shader => ("gi.wgsl", sources::GI_WGSL),
+            denoise_shader => ("denoise.wgsl", sources::DENOISE_WGSL),
+            reflect_shader => ("reflect.wgsl", sources::REFLECT_WGSL),
+            sss_shader => ("sss.wgsl", sources::SSS_WGSL),
+            water_shader => ("water.wgsl", sources::WATER_WGSL),
+            volumetric_shader => ("volumetric.wgsl", sources::VOLUMETRIC_WGSL),
+            atmosphere_shader => ("atmosphere.wgsl", sources::ATMOSPHERE_WGSL),
+            clouds_shader => ("clouds.wgsl", sources::CLOUDS_WGSL),
+            bloom_extract_shader => ("bloom.wgsl", sources::BLOOM_WGSL),
+            bloom_downsample_shader => ("bloom_downsample.wgsl", sources::BLOOM_DOWNSAMPLE_WGSL),
+            bloom_upsample_shader => ("bloom_upsample.wgsl", sources::BLOOM_UPSAMPLE_WGSL),
+            exposure_shader => ("exposure.wgsl", sources::EXPOSURE_WGSL),
+            composite_shader => (composite_label, composite_src),
+        }
 
         let raymarch_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("graph raymarch bgl"),
@@ -1647,6 +1651,19 @@ impl GraphPipelines {
             composite_layout,
         }
     }
+}
+
+fn make_modules<const N: usize>(
+    device: &wgpu::Device,
+    inputs: [(&str, &str); N],
+) -> [wgpu::ShaderModule; N] {
+    use rayon::prelude::*;
+    inputs
+        .into_par_iter()
+        .map(|(name, source)| make_shader(device, name, source))
+        .collect::<Vec<_>>()
+        .try_into()
+        .expect("one module per shader source")
 }
 
 /// Build a shader module from an embedded source, expanding its includes.

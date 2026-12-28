@@ -798,12 +798,6 @@ fn voxel_radial(voxel: vec3<i32>) -> vec3<f32> {
     return select(r, params.local_up, all(r == vec3<f32>(0.0)));
 }
 
-// Surface coordinates follow the planet when a local scene is translated.
-fn surface_origin() -> vec3<f32> {
-    let frac = vec3<f32>(params.camera_frac_x, params.camera_frac_y, params.camera_frac_z);
-    return select(scene_camera_origin(), params.camera_voxel_from_center + frac, params.radial_frame != 0u);
-}
-
 // Match radial_cardinal_up in the generator, including its tie order.
 // The signed permutation preserves the metre grid and the tangent handedness.
 fn growth_frame(r: vec3<f32>) -> mat3x3<f32> {
@@ -860,21 +854,27 @@ fn foliage_wind_offset_at(voxel: vec3<i32>, time_s: f32) -> vec3<f32> {
 // Use a power-of-two period to preserve sub-centimetre precision in
 // planet space. All material and density waves close on the same tile.
 const FOLIAGE_TILE_M = 512;
-fn foliage_origin(voxel: vec3<i32>) -> vec3<f32> {
-    return vec3<f32>(surface_voxel(voxel) & vec3<i32>(FOLIAGE_TILE_M - 1));
+fn foliage_point(voxel: vec3<i32>, offset: vec3<f32>) -> vec3<f32> {
+    let anchor = surface_voxel(voxel) & vec3<i32>(FOLIAGE_TILE_M - 1);
+    return vec3<f32>(anchor) + offset - foliage_wind_offset_at(voxel, params.time_s);
 }
 
-fn foliage_density(p: vec3<f32>) -> f32 {
-    // Nearest whole cycles per tile to the 0.65 and 1.40 cycles/m bands.
-    let a1 = p * (333.0 / f32(FOLIAGE_TILE_M));
+// Nearest whole cycles per tile to the 0.65 and 1.40 cycles/m bands.
+const FOLIAGE_FREQUENCY = vec2<f32>(333.0, 717.0) / f32(FOLIAGE_TILE_M);
+
+fn foliage_density(p: vec3<f32>, footprint: f32) -> f32 {
+    let a1 = p * FOLIAGE_FREQUENCY.x;
     let g1 = dot(foliage_tri3(a1), foliage_tri3(a1.yzx + vec3<f32>(0.25, 0.37, 0.19)));
-    let a2 = p * (717.0 / f32(FOLIAGE_TILE_M)) + vec3<f32>(0.31, 0.67, 0.13);
+    let a2 = p * FOLIAGE_FREQUENCY.y + vec3<f32>(0.31, 0.67, 0.13);
     let g2 = dot(foliage_tri3(a2), foliage_tri3(a2.zxy + vec3<f32>(0.41, 0.17, 0.59)));
-    return (g1 * 0.68 + g2 * 0.32) * 0.25 + 0.5;
+    // Filter each band from four to two pixels per period. Ray tests
+    // use the unfiltered density at the centre of the occupied microcell.
+    let fade = 1.0 - smoothstep(vec2<f32>(0.25), vec2<f32>(0.5), FOLIAGE_FREQUENCY * footprint);
+    return (g1 * 0.68 * fade.x + g2 * 0.32 * fade.y) * 0.25 + 0.5;
 }
 
 fn foliage_micro_solid_at(p: vec3<f32>, threshold: f32) -> bool {
-    return foliage_density(p) >= threshold;
+    return foliage_density(p, 0.0) >= threshold;
 }
 
 fn foliage_threshold_for_opacity(opacity: f32) -> f32 {
@@ -936,9 +936,7 @@ fn trace_foliage_voxel_hit(
     let threshold = foliage_threshold_for_opacity(material_opacity_of(material));
 
     // Hoist wind displacement once per 1 m voxel (wind gust/sway wavelength >> 1 m).
-    let v_wrap = foliage_origin(voxel);
-    let wind_off = foliage_wind_offset_at(voxel, params.time_s);
-    var p = v_wrap + (vec3<f32>(sub) + vec3<f32>(0.5)) * inv_sub - wind_off;
+    var p = foliage_point(voxel, (vec3<f32>(sub) + vec3<f32>(0.5)) * inv_sub);
 
     let t_delta = vec3<f32>(
         select(1e30, abs(inv_sub * inv_dir.x), abs(dir.x) > 1e-6),
@@ -1025,9 +1023,7 @@ fn foliage_optical_depth(
     let step_p = vec3<f32>(step_sign) * inv_sub;
     let threshold = foliage_threshold_for_opacity(material_opacity_of(material));
 
-    let v_wrap = foliage_origin(voxel);
-    let wind_off = foliage_wind_offset_at(voxel, params.time_s);
-    var p = v_wrap + (vec3<f32>(sub) + vec3<f32>(0.5)) * inv_sub - wind_off;
+    var p = foliage_point(voxel, (vec3<f32>(sub) + vec3<f32>(0.5)) * inv_sub);
 
     let t_delta = vec3<f32>(
         select(1e30, abs(inv_sub * inv_dir.x), abs(dir.x) > 1e-6),
@@ -1495,8 +1491,7 @@ fn trace_static_scene_gi_opaque(origin: vec3<f32>, dir: vec3<f32>, max_distance:
 
 // Use the same wind-displaced subcell for a diffuse bounce on either grid.
 fn diffuse_leaf_hit(voxel: vec3<i32>, frac: vec3<f32>, dir: vec3<f32>, t: f32, material: u32) -> bool {
-    let wrapped = foliage_origin(voxel);
-    let p = wrapped + fract(frac + dir * (t + 0.45)) - foliage_wind_offset_at(voxel, params.time_s);
+    let p = foliage_point(voxel, fract(frac + dir * (t + 0.45)));
     return foliage_micro_solid_at(p, foliage_threshold_for_opacity(material_opacity_of(material)));
 }
 

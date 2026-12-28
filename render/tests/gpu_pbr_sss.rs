@@ -984,7 +984,7 @@ fn matching_leaf_pigments_resolve_different_shapes_only_up_close() {
     p.set_temporal_upscaling_enabled(false);
     p.set_camera_angles(0.0, 0.0);
     p.set_camera_fov_degrees(60.0);
-    p.set_sun_direction(0.0, 0.6, 0.8);
+    p.set_sun_direction(0.5, 0.5, std::f32::consts::FRAC_1_SQRT_2);
     let reference = ReferenceRenderer::new(device);
     let config = ReferenceConfig::default()
         .with_resolution(64, 64)
@@ -995,16 +995,36 @@ fn matching_leaf_pigments_resolve_different_shapes_only_up_close() {
     for z in [15, 22] {
         p.set_camera_origin(17, 15, z);
         p.set_camera_offset(0.5, 0.5, 0.25);
-        let [a, b] = [broad, needles].map(|leaves| {
+        // Move the centre by ten full canopy periods to change the
+        // dominant gravity axis without changing the leaf coordinates.
+        // Keep the stellar flux fixed and isolate direct light from GI.
+        let mut capture = |leaves, centre| {
+            let mut atmosphere = cosmos_render::PlanetAtmosphereConfig::airless();
+            atmosphere.planet_center_m = centre;
+            p.set_atmosphere(atmosphere);
             p.upload_material_palette(device, queue, &[MaterialGpu::empty(), leaves]);
             p.reset_temporal_history();
             p.set_frame_index(1);
-            let live = p.render_and_readback_hdr_shaded(device, queue).2;
+            let live = p.render_and_readback_di(device, queue).2;
             let traced = reference
                 .render_presenter_scene(device, queue, &p, &config)
                 .unwrap();
             (live, traced.pixels)
-        });
+        };
+        let a = capture(broad, [0, -5120, 0]);
+        let b = capture(needles, [0, -5120, 0]);
+        if z == 15 {
+            let moved = capture(broad, [-5120, 0, 0]);
+            for error in [
+                relative_error(&a.0, &moved.0),
+                relative_error(&a.1, &moved.1),
+            ] {
+                assert!(
+                    error < 0.001,
+                    "leaf pattern rotated across the tile: {error}"
+                );
+            }
+        }
         for (path, error) in [
             ("live", relative_error(&a.0, &b.0)),
             ("reference", relative_error(&a.1, &b.1)),

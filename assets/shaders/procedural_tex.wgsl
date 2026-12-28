@@ -1308,12 +1308,9 @@ fn foliage_surface(base: vec3<f32>, roughness: f32, needles: bool,
     let size = f32(FOLIAGE_SUB_RES);
     let pixel = footprint * size;
     let resolved = 1.0 - smoothstep(0.25, 0.5, pixel);
-    // Dense interiors are shaded by overlapping leaves. Exposed tips
-    // transmit more yellow-green light.
-    let tips = 1.0 - smoothstep(0.38, 0.78, foliage_density(p));
-    let tint = base * mix(vec3<f32>(0.54, 0.65, 0.61), vec3<f32>(1.22, 1.16, 0.85), tips);
+    let cluster = foliage_tint(base, p, footprint);
     if (resolved <= 0.0) {
-        return ProceduralSurface(tint, roughness, n, tips);
+        return ProceduralSurface(cluster.rgb, roughness, n, cluster.w);
     }
 
     let face = face_frame(p, n);
@@ -1364,7 +1361,7 @@ fn foliage_surface(base: vec3<f32>, roughness: f32, needles: bool,
     let color = (pigment + 0.66 * max(1.0 - coverage, 0.0)) * weight;
     let normal = apply_tangent_grad_normal(n, face.t, face.b, slope * weight, resolved, 0.5);
     let gloss = clamp(roughness + 0.15 * (1.0 - color) * resolved, 0.32, 0.96);
-    return ProceduralSurface(tint * mix(1.0, color, resolved), gloss, normal, tips);
+    return ProceduralSurface(cluster.rgb * mix(1.0, color, resolved), gloss, normal, cluster.w);
 }
 
 /// Evaluate photorealistic procedural surface texture, micro-roughness, and
@@ -1395,6 +1392,10 @@ fn evaluate_procedural_surface_ex(
     let pom_fade = 1.0 - smoothstep(8.0, 22.0, distance);
 
     let surface_class = material_surface_class(material);
+    if (material_is_porous_foliage(material)) {
+        return foliage_surface(base_albedo, base_roughness, surface_class == PINE_NEEDLES,
+                               world_pos, geom_n, footprint);
+    }
     if (detail_fade <= 1e-3 && surface_class != 6u) {
         let far_albedo = filtered_albedo(material, world_pos, geom_n);
         return ProceduralSurface(far_albedo, base_roughness, geom_n, 0.5);
@@ -1415,11 +1416,6 @@ fn evaluate_procedural_surface_ex(
             view_dir,
             distance,
         );
-    }
-
-    if (material_is_porous_foliage(material)) {
-        return foliage_surface(base_albedo, base_roughness, surface_class == PINE_NEEDLES,
-                               world_pos, geom_n, footprint);
     }
 
     if (surface_class == 3u) {
@@ -1781,8 +1777,13 @@ fn evaluate_hit(material: u32, pos_rel: vec3<f32>, geometric: vec3<f32>, v: vec3
         var bend = vec2<f32>(0.0);
         let kind = material_surface_class(material);
         if (material_is_porous_foliage(material)) {
-            sample_pos = foliage_origin(voxel) + (relative - cell)
-                - foliage_wind_offset_at(voxel, params.time_s);
+            // The porous geometry lives in the source grid. Rotating its
+            // pigment with the trunk would turn the pattern by 90 degrees
+            // at a change of dominant gravity axis.
+            basis = mat3x3<f32>(vec3<f32>(1.0, 0.0, 0.0),
+                                vec3<f32>(0.0, 1.0, 0.0),
+                                vec3<f32>(0.0, 0.0, 1.0));
+            sample_pos = foliage_point(voxel, relative - cell);
         } else if (kind == 3u && dot(face, basis[1]) > 0.5
                    && params.wind_strength > 1e-4 && params.time_s > 0.0 && distance < 32.0) {
             let sway = wind_displacement(pos, normalize(r), params.time_s);

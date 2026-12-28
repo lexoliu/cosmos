@@ -1,0 +1,65 @@
+name: Install Linux runtime
+description: Install only the packages selected for this job.
+inputs:
+  audio:
+    required: true
+    description: Install ALSA and udev headers.
+  vulkan:
+    required: true
+    description: Install the headless Vulkan driver.
+outputs:
+  driver:
+    description: Digest of the selected Ubuntu driver package.
+    value: ${{ steps.index.outputs.driver }}
+runs:
+  using: composite
+  steps:
+    - name: Read the signed package index
+      id: index
+      shell: bash
+      env:
+        VULKAN: ${{ inputs.vulkan }}
+      run: |
+        set -euo pipefail
+        sudo apt-get update
+        if [[ "$VULKAN" == true ]]; then
+          digest=$(apt-cache --no-all-versions show mesa-vulkan-drivers | awk '$1=="SHA256:" {print $2}' | sort -u)
+          [[ "$digest" =~ ^[0-9a-f]{64}$ ]] || { echo "Expected one SHA256 for mesa-vulkan-drivers" >&2; exit 1; }
+          echo "driver=$digest" >> "$GITHUB_OUTPUT"
+        fi
+
+    - name: Reuse the matching Mesa package
+      if: inputs.vulkan == 'true'
+      id: archive
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+      with:
+        path: ${{ runner.temp }}/cosmos-mesa.deb
+        key: mesa-deb-${{ steps.index.outputs.driver }}
+
+    - name: Download the driver
+      if: inputs.vulkan == 'true' && steps.archive.outputs.cache-hit != 'true'
+      shell: bash
+      working-directory: ${{ runner.temp }}
+      run: |
+        set -euo pipefail
+        apt-get download mesa-vulkan-drivers
+        mv mesa-vulkan-drivers_*.deb cosmos-mesa.deb
+
+    - name: Verify the package and install dependencies
+      shell: bash
+      env:
+        AUDIO: ${{ inputs.audio }}
+        VULKAN: ${{ inputs.vulkan }}
+        DIGEST: ${{ steps.index.outputs.driver }}
+      run: |
+        set -euo pipefail
+        packages=()
+        if [[ "$AUDIO" == true ]]; then
+          packages+=(libasound2-dev libudev-dev)
+        fi
+        if [[ "$VULKAN" == true ]]; then
+          driver="$RUNNER_TEMP/cosmos-mesa.deb"
+          printf '%s  %s\n' "$DIGEST" "$driver" | sha256sum --check --strict
+          packages+=("$driver" libvulkan1)
+        fi
+        sudo apt-get install -y --no-install-recommends "${packages[@]}"

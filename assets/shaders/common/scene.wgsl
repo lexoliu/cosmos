@@ -830,16 +830,24 @@ fn foliage_wind_offset_at(voxel: vec3<i32>, time_s: f32) -> vec3<f32> {
     return wind_displacement(center, normalize(voxel_radial(voxel)), time_s);
 }
 
-/// Fast branchless continuous 3D gyroid-like foliage cluster occupancy at wind-advected
-/// world-space position `p`. Adjacent leaf voxels share continuous clusters with real
-/// air gaps and smooth swaying silhouettes/shadows at ~10x lower ALU cost than 3D value noise.
-fn foliage_micro_solid_at(p: vec3<f32>, threshold: f32) -> bool {
-    let a1 = p * 0.65;
+// Use a power-of-two period to preserve sub-centimetre precision in
+// planet space. All material and density waves close on the same tile.
+const FOLIAGE_TILE_M = 512;
+fn foliage_origin(voxel: vec3<i32>) -> vec3<f32> {
+    return vec3<f32>(surface_voxel(voxel) & vec3<i32>(FOLIAGE_TILE_M - 1));
+}
+
+fn foliage_density(p: vec3<f32>) -> f32 {
+    // Nearest whole cycles per tile to the 0.65 and 1.40 cycles/m bands.
+    let a1 = p * (333.0 / f32(FOLIAGE_TILE_M));
     let g1 = dot(foliage_tri3(a1), foliage_tri3(a1.yzx + vec3<f32>(0.25, 0.37, 0.19)));
-    let a2 = p * 1.40 + vec3<f32>(0.31, 0.67, 0.13);
+    let a2 = p * (717.0 / f32(FOLIAGE_TILE_M)) + vec3<f32>(0.31, 0.67, 0.13);
     let g2 = dot(foliage_tri3(a2), foliage_tri3(a2.zxy + vec3<f32>(0.41, 0.17, 0.59)));
-    let density = (g1 * 0.68 + g2 * 0.32) * 0.25 + 0.5;
-    return density >= threshold;
+    return (g1 * 0.68 + g2 * 0.32) * 0.25 + 0.5;
+}
+
+fn foliage_micro_solid_at(p: vec3<f32>, threshold: f32) -> bool {
+    return foliage_density(p) >= threshold;
 }
 
 fn foliage_threshold_for_opacity(opacity: f32) -> f32 {
@@ -888,7 +896,7 @@ fn trace_foliage_voxel_hit(
     let threshold = foliage_threshold_for_opacity(material_opacity_of(material));
 
     // Hoist wind displacement once per 1 m voxel (wind gust/sway wavelength >> 1 m).
-    let v_wrap = vec3<f32>(surface_voxel(voxel) & vec3<i32>(511));
+    let v_wrap = foliage_origin(voxel);
     let wind_off = foliage_wind_offset_at(voxel, params.time_s);
     var p = v_wrap + (vec3<f32>(sub) + vec3<f32>(0.5)) * inv_sub - wind_off;
 
@@ -1006,7 +1014,7 @@ fn foliage_optical_depth(
     let step_p = vec3<f32>(step_sign) * inv_sub;
     let threshold = foliage_threshold_for_opacity(material_opacity_of(material));
 
-    let v_wrap = vec3<f32>(surface_voxel(voxel) & vec3<i32>(511));
+    let v_wrap = foliage_origin(voxel);
     let wind_off = foliage_wind_offset_at(voxel, params.time_s);
     var p = v_wrap + (vec3<f32>(sub) + vec3<f32>(0.5)) * inv_sub - wind_off;
 
@@ -1493,7 +1501,7 @@ fn trace_static_scene_gi_opaque(origin: vec3<f32>, dir: vec3<f32>, max_distance:
 
 // Use the same wind-displaced subcell for a diffuse bounce on either grid.
 fn diffuse_leaf_hit(voxel: vec3<i32>, frac: vec3<f32>, dir: vec3<f32>, t: f32, material: u32) -> bool {
-    let wrapped = vec3<f32>(surface_voxel(voxel) & vec3<i32>(511));
+    let wrapped = foliage_origin(voxel);
     let p = wrapped + fract(frac + dir * (t + 0.45)) - foliage_wind_offset_at(voxel, params.time_s);
     return foliage_micro_solid_at(p, foliage_threshold_for_opacity(material_opacity_of(material)));
 }

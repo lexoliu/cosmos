@@ -1299,6 +1299,74 @@ fn evaluate_masonry_brick_surface(
     return ProceduralSurface(masonry_albedo, masonry_rough, masonry_n, mix(0.15, 0.85, brick_mask));
 }
 
+// A cluster spans one 12.5 cm microcell. Project its wind-displaced
+// position continuously through the face so passing a half-metre plane
+// cannot switch the leaf pattern. All three coordinates advance by a
+// whole number of lattice periods across the canopy tile.
+fn foliage_surface(base: vec3<f32>, roughness: f32, needles: bool,
+                   p: vec3<f32>, n: vec3<f32>, footprint: f32) -> ProceduralSurface {
+    let size = f32(FOLIAGE_SUB_RES);
+    let pixel = footprint * size;
+    let resolved = 1.0 - smoothstep(0.25, 0.5, pixel);
+    // Dense interiors are shaded by overlapping leaves. Exposed tips
+    // transmit more yellow-green light.
+    let tips = 1.0 - smoothstep(0.38, 0.78, foliage_density(p));
+    let tint = base * mix(vec3<f32>(0.54, 0.65, 0.61), vec3<f32>(1.22, 1.16, 0.85), tips);
+    if (resolved <= 0.0) {
+        return ProceduralSurface(tint, roughness, n, tips);
+    }
+
+    let face = face_frame(p, n);
+    let q = face.uv * size + dot(p, abs(n)) * vec2<f32>(3.0, 5.0);
+    let cell = vec2<i32>(floor(q));
+    let f = fract(q);
+    var pigment = 0.0;
+    var slope = vec2<f32>(0.0);
+    var coverage = 0.0;
+    // Four surrounding shoots suffice. A filtered blade reaches at most
+    // sqrt(1.45 / 2.1) cells from a centre jittered by 0.15 per axis.
+    let width = clamp(1.4 * pixel, 0.055, 0.45);
+    for (var i = 0; i < 4; i++) {
+        let corner = vec2<i32>(i & 1, i >> 1);
+        let seed = proc_hash2_2((cell + corner) & vec2<i32>(FOLIAGE_TILE_M - 1));
+        let offset = f - vec2<f32>(corner) - (seed - 0.5) * 0.3;
+        let axis = vec2<f32>(cos(TAU_BRDF * seed.x), sin(TAU_BRDF * seed.x));
+        let across = vec2<f32>(-axis.y, axis.x);
+        let lengthwise = dot(offset, axis);
+        let lateral = dot(offset, across);
+        // A pointed blade about 17 cm long and 9 cm wide, folded
+        // along its midrib. Pine sprays taper toward the end of the shoot.
+        let taper = select(2.8, 3.0 + lengthwise * 1.8, needles);
+        let edge = 1.0 - 2.1 * lengthwise * lengthwise - taper * abs(lateral);
+        let blade = smoothstep(-width, width, edge);
+        if (blade > 0.0) {
+            let distance = abs(lateral);
+            // Veins branch from the midrib towards the tip. Integrate
+            // their width over the footprint, then fade before aliasing.
+            let pitch = select(0.16, 0.08, needles); // 2 cm veins or 1 cm needle spacing.
+            let vein = abs(fract((lengthwise - distance * 0.7) / pitch + 0.5) - 0.5);
+            let span = select(0.15, 0.45, needles);
+            // Subtract the mean over one period to conserve reflected energy.
+            let lines = (1.0 - smoothstep(0.0, span, vein) - span)
+                * (1.0 - smoothstep(0.15, 0.5, pixel / pitch));
+            let rib = (1.0 - smoothstep(0.0, 0.018 + pixel, distance)) * 0.018 / (0.018 + pixel);
+            let fold = lateral / max(distance, 0.018 + pixel);
+            let bend = select(lengthwise * 0.42, 0.24, needles);
+            slope += blade * (across * fold * 0.36 + axis * bend);
+            // Blades cover about 63% of the plane. Their mean gain of
+            // 1.20 balances the 0.66 shaded gaps as the pattern recedes.
+            pigment += blade * (0.99 + 0.42 * seed.y + 0.24 * rib
+                + select(0.10, 0.42, needles) * lines);
+            coverage += blade;
+        }
+    }
+    let weight = 1.0 / max(coverage, 1.0);
+    let color = (pigment + 0.66 * max(1.0 - coverage, 0.0)) * weight;
+    let normal = apply_tangent_grad_normal(n, face.t, face.b, slope * weight, resolved, 0.5);
+    let gloss = clamp(roughness + 0.15 * (1.0 - color) * resolved, 0.32, 0.96);
+    return ProceduralSurface(tint * mix(1.0, color, resolved), gloss, normal, tips);
+}
+
 /// Evaluate photorealistic procedural surface texture, micro-roughness, and
 /// optional normal perturbation for any voxel surface hit.
 fn evaluate_procedural_surface_ex(
@@ -1349,31 +1417,9 @@ fn evaluate_procedural_surface_ex(
         );
     }
 
-    // Class 1: Porous foliage with organic multi-scale leaf clusters & vein contrast.
     if (material_is_porous_foliage(material)) {
-        let ff = face_frame(world_pos, geom_n);
-        let canopy_macro = fbm_3d(world_pos * 0.75);
-        let leaf_clusters = fbm_2d_grad(ff.uv * 8.5 + vec2<f32>(ff.slice * 4.3, 7.1), fine_fade, micro_fade);
-        // Frost pine needles run in narrow sprays along each shoot.
-        let needle = surface_class == PINE_NEEDLES;
-        let vein_scale = select(vec2<f32>(22.0), vec2<f32>(56.0, 8.0), needle);
-        let leaf_vein = fbm_2d_grad(rot2_oct(ff.uv) * vein_scale + vec2<f32>(13.1, 5.9), fine_fade, micro_fade);
-
-        let tip_weight = smoothstep(0.24, 0.80, canopy_macro * 0.45 + leaf_clusters.x * 0.35 + leaf_vein.x * 0.20);
-        let shade_tint = mix(
-            vec3<f32>(0.56, 0.72, 0.60),
-            vec3<f32>(1.32, 1.26, 0.72),
-            tip_weight,
-        );
-        let vein_mod = 1.0 + (leaf_vein.x - 0.5) * 0.34 * fine_fade;
-        let leaf_albedo = base_albedo * mix(vec3<f32>(1.0), shade_tint, 0.70 + 0.30 * detail_fade) * vein_mod;
-        var leaf_n = geom_n;
-        if (fine_fade > 1e-3) {
-            let grad_uv = leaf_clusters.yz * 1.1 + rot2_oct_inv(leaf_vein.yz * (vein_scale / 22.0)) * 1.15;
-            leaf_n = apply_tangent_grad_normal(geom_n, ff.t, ff.b, grad_uv, 0.075 * fine_fade, 0.38);
-        }
-        let leaf_rough = clamp(base_roughness + (0.5 - tip_weight) * 0.14, 0.32, 0.96);
-        return ProceduralSurface(leaf_albedo, leaf_rough, leaf_n, tip_weight);
+        return foliage_surface(base_albedo, base_roughness, surface_class == PINE_NEEDLES,
+                               world_pos, geom_n, footprint);
     }
 
     if (surface_class == 3u) {
@@ -1735,7 +1781,7 @@ fn evaluate_hit(material: u32, pos_rel: vec3<f32>, geometric: vec3<f32>, v: vec3
         var bend = vec2<f32>(0.0);
         let kind = material_surface_class(material);
         if (material_is_porous_foliage(material)) {
-            sample_pos = vec3<f32>(surface_voxel(voxel) & vec3<i32>(511)) + (relative - cell)
+            sample_pos = foliage_origin(voxel) + (relative - cell)
                 - foliage_wind_offset_at(voxel, params.time_s);
         } else if (kind == 3u && dot(face, basis[1]) > 0.5
                    && params.wind_strength > 1e-4 && params.time_s > 0.0 && distance < 32.0) {

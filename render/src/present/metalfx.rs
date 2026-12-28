@@ -9,7 +9,8 @@ use objc2_metal_fx::{
 use wgpu::hal::api::Metal;
 
 use super::{
-    make_pipeline, make_shader, storage_texture_entry, texture_entry, uniform_buffer_entry,
+    HistoryBindings, make_pipeline, make_shader, storage_texture_entry, texture_entry,
+    uniform_buffer_entry,
 };
 use crate::{TemporalUpscaleInputs, TemporalUpscaler, UpscalerBackend};
 
@@ -20,6 +21,7 @@ pub(super) struct MetalFx {
     scaler: Scaler,
     params: wgpu::Buffer,
     pipeline: wgpu::ComputePipeline,
+    bindings: HistoryBindings<2>,
     depth: wgpu::TextureView,
     output: wgpu::TextureView,
     format: MTLPixelFormat,
@@ -127,6 +129,7 @@ impl MetalFx {
             scaler,
             params: params.clone(),
             pipeline: make_pipeline(device, "MetalFX depth", &layout, &shader),
+            bindings: HistoryBindings::new("MetalFX depth inputs", layout),
             depth: target(device, width, height, wgpu::TextureFormat::R32Float),
             output: target(device, width, height, wgpu::TextureFormat::Rgba16Float),
             format,
@@ -165,6 +168,7 @@ impl TemporalUpscaler for MetalFx {
             return false;
         };
         self.scaler = scaler;
+        self.bindings.clear();
         self.depth = target(device, width, height, wgpu::TextureFormat::R32Float);
         self.output = target(device, width, height, wgpu::TextureFormat::Rgba16Float);
         self.reset = true;
@@ -189,31 +193,19 @@ impl TemporalUpscaler for MetalFx {
         inputs: &TemporalUpscaleInputs<'_>,
     ) {
         let (w, h) = inputs.render_extent;
-        let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("MetalFX depth inputs"),
-            layout: &self.pipeline.get_bind_group_layout(0),
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: self.params.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::TextureView(inputs.pos_depth),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: wgpu::BindingResource::TextureView(&self.depth),
-                },
-            ],
-        });
+        let bg = self.bindings.get(
+            device,
+            [inputs.pos_depth, &self.depth],
+            &self.params,
+            |[positions, depth], params| [(0, params), (1, positions), (2, depth)],
+        );
         {
             let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some("MetalFX depth"),
                 timestamp_writes: None,
             });
             pass.set_pipeline(&self.pipeline);
-            pass.set_bind_group(0, &bg, &[]);
+            pass.set_bind_group(0, bg, &[]);
             pass.dispatch_workgroups(w.div_ceil(8), h.div_ceil(8), 1);
         }
         let textures = [inputs.color, inputs.motion, &self.depth, &self.output];

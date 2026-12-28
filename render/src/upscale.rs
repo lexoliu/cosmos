@@ -13,6 +13,7 @@ use std::borrow::Cow;
 use bytemuck::{Pod, Zeroable};
 
 use crate::platform::UpscalerBackend;
+use crate::present::HistoryBindings;
 use crate::shader::{resolve_includes, sources};
 
 /// Per-frame semantic inputs consumed by any [`TemporalUpscaler`] backend.
@@ -123,7 +124,7 @@ struct TaauParams {
 #[derive(Debug)]
 pub struct ComputeTAAU {
     pipeline: wgpu::ComputePipeline,
-    bind_group_layout: wgpu::BindGroupLayout,
+    bindings: HistoryBindings<8>,
     linear_sampler: wgpu::Sampler,
     params_buffer: wgpu::Buffer,
     history: [wgpu::Texture; 2],
@@ -245,7 +246,7 @@ impl ComputeTAAU {
 
         Self {
             pipeline,
-            bind_group_layout,
+            bindings: HistoryBindings::new("compute taau bg", bind_group_layout),
             linear_sampler,
             params_buffer,
             history,
@@ -273,6 +274,7 @@ impl TemporalUpscaler for ComputeTAAU {
         self.output_width = output_width;
         self.output_height = output_height;
         let (history, history_views) = create_history_pair(device, output_width, output_height);
+        self.bindings.clear();
         self.history = history;
         self.history_views = history_views;
         self.write_index = 0;
@@ -316,63 +318,52 @@ impl TemporalUpscaler for ComputeTAAU {
         };
         queue.write_buffer(&self.params_buffer, 0, bytemuck::bytes_of(&params));
 
-        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("compute taau bg"),
-            layout: &self.bind_group_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: self.params_buffer.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::TextureView(inputs.color),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: wgpu::BindingResource::TextureView(inputs.pos_depth),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: wgpu::BindingResource::TextureView(inputs.prev_pos_depth),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 4,
-                    resource: wgpu::BindingResource::TextureView(inputs.motion),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 5,
-                    resource: wgpu::BindingResource::TextureView(inputs.normal_material),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 6,
-                    resource: wgpu::BindingResource::TextureView(inputs.prev_normal_material),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 7,
-                    resource: wgpu::BindingResource::TextureView(&self.history_views[read_index]),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 8,
-                    resource: wgpu::BindingResource::TextureView(&self.history_views[write_index]),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 9,
-                    resource: inputs.exposure.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 10,
-                    resource: wgpu::BindingResource::Sampler(&self.linear_sampler),
-                },
+        let bind_group = self.bindings.get(
+            device,
+            [
+                inputs.color,
+                inputs.pos_depth,
+                inputs.prev_pos_depth,
+                inputs.motion,
+                inputs.normal_material,
+                inputs.prev_normal_material,
+                &self.history_views[read_index],
+                &self.history_views[write_index],
             ],
-        });
+            inputs.exposure,
+            |[
+                color,
+                depth,
+                prev_depth,
+                motion,
+                normal,
+                prev_normal,
+                history,
+                output,
+            ],
+             exposure| {
+                [
+                    (0, self.params_buffer.as_entire_binding()),
+                    (1, color),
+                    (2, depth),
+                    (3, prev_depth),
+                    (4, motion),
+                    (5, normal),
+                    (6, prev_normal),
+                    (7, history),
+                    (8, output),
+                    (9, exposure),
+                    (10, wgpu::BindingResource::Sampler(&self.linear_sampler)),
+                ]
+            },
+        );
 
         let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
             label: Some("compute taau"),
             timestamp_writes: None,
         });
         cpass.set_pipeline(&self.pipeline);
-        cpass.set_bind_group(0, &bind_group, &[]);
+        cpass.set_bind_group(0, bind_group, &[]);
         cpass.dispatch_workgroups(
             inputs.output_extent.0.div_ceil(8),
             inputs.output_extent.1.div_ceil(8),

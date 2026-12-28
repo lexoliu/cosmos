@@ -24,6 +24,8 @@
     reason = "test-only GPU verification math mirrors WGSL f32 formulas and holds shared GPU lock for test duration"
 )]
 
+mod common;
+
 use std::future::Future;
 use std::pin::pin;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
@@ -1602,20 +1604,7 @@ fn temporal_crystal_paths_keep_the_ice_glass_seam_in_air_and_water() {
         ] {
             presenter.set_quality(tier);
             if stressed {
-                // Keep the same odd internal dimensions while driving
-                // both scale and the secondary sampling budget to the floor.
-                presenter.resize(device, 74, 74);
-                presenter.set_temporal_upscaling_enabled(false);
-                let mut drs = cosmos_render::DynamicResolutionController::new(
-                    1000.0 / 60.0,
-                    RenderScale::new(0.5),
-                );
-                for _ in 0..16 {
-                    drs.update_from_frame_time(50.0);
-                }
-                let control = presenter.update_drs(device, queue, &mut drs, 50.0);
-                assert_eq!(control.sampling_budget_scale, 0.5);
-                presenter.set_temporal_upscaling_enabled(true);
+                common::reduce_sampling(&mut presenter, device, queue, 37, 37, 10);
             }
             presenter.reset_temporal_history();
             for phase in 1..=if stressed { 6 } else { 4 } {
@@ -2235,8 +2224,7 @@ fn temporal_water_resolves_partial_tiles_without_crossing_the_bed_step() {
 
     let gpu = shared_test_gpu();
     let mut presenter = stepped_water_tank(&gpu);
-    // Both dimensions odd, leaving a single pixel at the last quad's corner.
-    presenter.set_render_scale(&gpu.device, RenderScale::new(0.76));
+    // Both dimensions odd, leaving partial tiles along both edges.
     let read = |p: &mut ComputePresenter| {
         let (w, h, pixels) = p.render_and_readback_hdr_buffer(&gpu.device, &gpu.queue);
         assert_eq!((w, h), (73, 49));
@@ -2259,18 +2247,26 @@ fn temporal_water_resolves_partial_tiles_without_crossing_the_bed_step() {
         (14, 0.5, -1.35),
         (14, 0.5, 0.82),
     ] {
+        presenter.resize(&gpu.device, 96, 64);
+        presenter.set_render_scale(&gpu.device, RenderScale::new(0.76));
         presenter.set_camera_origin(16, height, -10);
         presenter.set_camera_offset(0.0, offset, 0.5);
         presenter.set_camera_angles(0.0, pitch);
         presenter.set_temporal_upscaling_enabled(false);
         let fully_traced = read(&mut presenter);
         presenter.set_temporal_upscaling_enabled(true);
-        for quality in [QualityTier::STANDARD, QualityTier::HIGH] {
+        for (quality, stressed) in [
+            (QualityTier::STANDARD, false),
+            (QualityTier::HIGH, false),
+            (QualityTier::HIGH, true),
+        ] {
             presenter.set_quality(quality);
+            if stressed {
+                common::reduce_sampling(&mut presenter, &gpu.device, &gpu.queue, 73, 49, 10);
+            }
             presenter.reset_temporal_history();
-            // Start with a jittered frame and no temporal data to
-            // exercise the spatial path on a surface crossing.
-            for frame in 1..=4 {
+            // Cover every leader, starting with no temporal data on a surface crossing.
+            for frame in 1..=if stressed { 6 } else { 4 } {
                 presenter.set_frame_index(frame);
                 let sampled = read(&mut presenter);
                 for (actual, full) in sampled.into_iter().zip(fully_traced) {

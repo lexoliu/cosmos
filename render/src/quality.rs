@@ -163,6 +163,8 @@ impl DynamicResolutionController {
     /// How much of the scale one frame may move, so the resolution drifts
     /// rather than visibly stepping.
     const ADJUST_STEP: f32 = 0.02;
+    /// Lowest sampling density once resolution can no longer decrease.
+    pub(crate) const MIN_SAMPLING: f32 = 0.5;
     // Ten steps span the lower half of the sample budget.
     const SAMPLING_STEP: f32 = 0.05;
     /// Weight of the newest frame in the smoothed frame time. A single long
@@ -291,7 +293,7 @@ impl DynamicResolutionController {
         if error > Self::SLOWER_THAN_TARGET_MS {
             if scale <= self.floor {
                 self.sampling_budget_scale =
-                    (self.sampling_budget_scale - Self::SAMPLING_STEP).max(0.5);
+                    (self.sampling_budget_scale - Self::SAMPLING_STEP).max(Self::MIN_SAMPLING);
                 return;
             }
             let overload_ratio = (error / self.target_frame_ms).clamp(0.0, 2.0);

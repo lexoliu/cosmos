@@ -13,6 +13,10 @@
     clippy::suboptimal_flops
 )]
 
+mod shore;
+
+pub use shore::ShoreClimb;
+
 use cosmos_core::coord::WorldPos;
 use cosmos_core::material::{MaterialRegistry, Phase};
 use cosmos_core::voxel::MaterialId;
@@ -220,6 +224,9 @@ const MAX_DEPENETRATION_STEPS: u32 = 48;
 /// Collision epsilon preventing flush-standing surfaces from reporting overlap.
 const SOLID_EPSILON: f64 = 1e-4;
 
+/// A supporting voxel face can tilt at most acos(1/sqrt(3)) from radial up.
+const SUPPORT_COS: f64 = 0.577_350_269_189_625_7;
+
 /// Dominant planetary gravitational body driving radial alignment and `g = -G*M/r^2 * r_hat`.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct GravitySource {
@@ -397,6 +404,7 @@ pub struct PlayerBody {
     /// Remaining EVA backpack jetpack fuel.
     jetpack_fuel: f32,
     jump_held: bool,
+    shore: ShoreClimb,
 }
 
 impl PlayerBody {
@@ -426,6 +434,7 @@ impl PlayerBody {
             },
             jetpack_fuel: 0.0,
             jump_held: false,
+            shore: ShoreClimb::default(),
         }
     }
 
@@ -674,6 +683,7 @@ impl PlayerBody {
 
         // 5. Compute forces and velocities per locomotion mode.
         if in_zero_g {
+            self.shore = ShoreClimb::default();
             self.movement.grounded = false;
             let vert =
                 (if input.jump { 1.0 } else { 0.0 }) - (if input.crouch { 1.0 } else { 0.0 });
@@ -747,6 +757,24 @@ impl PlayerBody {
             self.forward * f64::from(input.forward) + self.right * f64::from(input.right);
         let effort = tangent_input.clamp_length_max(1.0) * speed_scale;
 
+        let vertical = f64::from(input.jump) - f64::from(input.crouch);
+        if let Some((v, o)) = self.shore.advance(
+            world,
+            materials,
+            (self.voxel, self.offset),
+            immersion,
+            (effort, vertical),
+            dt,
+        ) {
+            self.voxel = v;
+            self.offset = o;
+            self.velocity = DVec3::ZERO;
+            self.movement.grounded = false;
+            self.movement.climbing = true;
+            self.movement.swimming = false;
+            return outcome;
+        }
+
         // Decompose velocity into radial and tangent components.
         let mut v_radial = self.velocity.dot(self.up);
         let mut v_tangent = self.velocity - self.up * v_radial;
@@ -754,7 +782,6 @@ impl PlayerBody {
         let mut jumped_this_step = false;
         if self.movement.swimming {
             self.movement.grounded = false;
-            let vertical = f64::from(input.jump) - f64::from(input.crouch);
             let velocity =
                 immersion.swim_velocity(self.velocity, effort, vertical, gravity_mag, dt);
             v_radial = velocity.dot(self.up);
@@ -787,29 +814,29 @@ impl PlayerBody {
 
         // 6. Integrate tangent displacement with 1 m radial ledge auto-step.
         let tangent_disp = v_tangent * dt;
-        let tangent_len = tangent_disp.length();
-        if tangent_len > 1e-8 {
-            let tangent_dir = tangent_disp / tangent_len;
-            let was_grounded_or_near =
-                self.movement.grounded || self.is_supported_below(world, materials, 0.15);
-            let moved_full = self.move_along_axis(world, materials, tangent_dir, tangent_len);
-            if !moved_full && was_grounded_or_near && !self.movement.climbing {
-                if self.try_auto_step(world, materials, tangent_dir, tangent_len) {
-                    outcome.auto_steps_performed += 1;
-                } else {
-                    // Slide smoothly along orthogonal tangent components.
-                    let forward_step = tangent_disp.dot(self.forward);
-                    let lateral_step = tangent_disp.dot(self.right);
-                    let _ = self.move_along_axis(world, materials, self.forward, forward_step);
-                    let _ = self.move_along_axis(world, materials, self.right, lateral_step);
-                }
+        if let Some((remaining, normal)) = self.sweep(world, materials, tangent_disp) {
+            let support = normal.dot(self.up);
+            if support >= SUPPORT_COS {
+                // A flat face slopes relative to radial up. Follow the face
+                // with exactly the unspent tangent displacement.
+                let rise = -normal.dot(remaining) / support + SOLID_EPSILON;
+                self.sweep(world, materials, remaining + self.up * rise);
+            } else if !self.movement.climbing
+                && !self.movement.swimming
+                && (self.movement.grounded || self.is_supported_below(world, materials, 0.15))
+                && self.try_auto_step(world, materials, remaining, normal)
+            {
+                outcome.auto_steps_performed += 1;
+            } else {
+                // Slide along the bank without advancing into its face.
+                self.sweep(world, materials, remaining - normal * remaining.dot(normal));
             }
         }
 
         // 7. Integrate radial displacement and resolve landing + fall impact damage.
         let was_grounded = self.movement.grounded;
         let radial_disp = v_radial * dt;
-        let moved_radial_full = self.move_along_axis(world, materials, self.up, radial_disp);
+        let moved_radial_full = self.move_radially(world, materials, radial_disp);
 
         if !moved_radial_full {
             if radial_disp < 0.0 {
@@ -922,10 +949,25 @@ impl PlayerBody {
         }
     }
 
-    /// Lifts the player capsule along `+up` until clear of solid voxels.
+    /// A change of radial orientation can move the head micrometres into a
+    /// bank. Resolve the surface normal before searching for open space above
+    /// a player buried in newly streamed terrain.
     fn resolve_penetration(&mut self, world: &VoxelWorld, materials: &MaterialRegistry) {
-        if !intersects_solid_capsule(world, materials, self.voxel, self.offset, self.up) {
+        let Some(separation) =
+            solid_capsule_contact(world, materials, self.voxel, self.offset, self.up)
+        else {
             return;
+        };
+        if let Some(normal) = separation.try_normalize() {
+            let shift = normal * (PLAYER_CAPSULE_RADIUS_M + SOLID_EPSILON) - separation;
+            let (v, o) = normalise_pos(self.voxel, self.offset.as_dvec3() + shift);
+            if !intersects_solid_capsule(world, materials, v, o, self.up) {
+                self.voxel = v;
+                self.offset = o;
+                self.velocity -= normal * self.velocity.dot(normal).min(0.0);
+                self.movement.grounded = normal.dot(self.up) >= SUPPORT_COS;
+                return;
+            }
         }
         for _ in 0..MAX_DEPENETRATION_STEPS {
             let (next_v, next_o) =
@@ -953,68 +995,97 @@ impl PlayerBody {
         axis: DVec3,
         distance: f64,
     ) -> bool {
-        if distance.abs() <= 1e-12 {
-            return true;
-        }
-        let (target_voxel, target_offset) =
-            normalise_pos(self.voxel, self.offset.as_dvec3() + axis * distance);
-        if !intersects_solid_capsule(world, materials, target_voxel, target_offset, self.up) {
-            self.voxel = target_voxel;
-            self.offset = target_offset;
-            return true;
-        }
+        self.sweep(world, materials, axis * distance).is_none()
+    }
 
-        let mut clear = 0.0;
-        let mut blocked = distance;
+    /// Project remaining radial travel onto the bank. A side contact must
+    /// neither arrest a stroke nor count as a landing. At most two side
+    /// planes can constrain the path before a floor or a ceiling stops it.
+    fn move_radially(
+        &mut self,
+        world: &VoxelWorld,
+        materials: &MaterialRegistry,
+        distance: f64,
+    ) -> bool {
+        let mut delta = self.up * distance;
+        for _ in 0..3 {
+            let Some((remaining, normal)) = self.sweep(world, materials, delta) else {
+                return true;
+            };
+            if normal.dot(self.up).abs() >= SUPPORT_COS {
+                return false;
+            }
+            delta = remaining - normal * (remaining.dot(normal) - SOLID_EPSILON);
+        }
+        true
+    }
+
+    /// Move to the last free pose and return the unused motion and contact normal.
+    fn sweep(
+        &mut self,
+        world: &VoxelWorld,
+        materials: &MaterialRegistry,
+        delta: DVec3,
+    ) -> Option<(DVec3, DVec3)> {
+        if delta == DVec3::ZERO {
+            return None;
+        }
+        let at = |t| normalise_pos(self.voxel, self.offset.as_dvec3() + delta * t);
+        let (v, o) = at(1.0);
+        let Some(mut contact) = solid_capsule_contact(world, materials, v, o, self.up) else {
+            self.voxel = v;
+            self.offset = o;
+            return None;
+        };
+        let (mut clear, mut blocked) = (0.0_f64, 1.0);
         for _ in 0..CONTACT_BISECTION_STEPS {
             let mid = f64::midpoint(clear, blocked);
-            let (cand_v, cand_o) = normalise_pos(self.voxel, self.offset.as_dvec3() + axis * mid);
-            if intersects_solid_capsule(world, materials, cand_v, cand_o, self.up) {
+            let (v, o) = at(mid);
+            if let Some(hit) = solid_capsule_contact(world, materials, v, o, self.up) {
                 blocked = mid;
+                contact = hit;
             } else {
                 clear = mid;
             }
         }
-        let (final_v, final_o) = normalise_pos(self.voxel, self.offset.as_dvec3() + axis * clear);
-        self.voxel = final_v;
-        self.offset = final_o;
-        false
+        (self.voxel, self.offset) = at(clear);
+        Some((delta * (1.0 - clear), contact.normalize_or_zero()))
     }
 
-    /// Attempts to step up over a 1 m radial ledge along `+up` and advance along `tangent_dir`.
+    /// Lift along a one-metre riser and use the remaining tangent travel.
     fn try_auto_step(
         &mut self,
         world: &VoxelWorld,
         materials: &MaterialRegistry,
-        tangent_dir: DVec3,
-        tangent_dist: f64,
+        tangent: DVec3,
+        normal: DVec3,
     ) -> bool {
         // Test candidate radial lifts from small to AUTO_STEP_MAX_HEIGHT_M.
         const LIFT_PROBES: [f64; 5] = [0.35, 0.70, 1.02, 1.15, AUTO_STEP_MAX_HEIGHT_M];
+        // Project the lift along the riser. At mid latitudes a straight
+        // radial lift can retreat farther from the lip than a full stride.
+        let along_face = self.up.reject_from_normalized(normal).normalize_or_zero();
         let start_voxel = self.voxel;
         let start_offset = self.offset;
-        // Require stepping forward enough to clear the lip of the blocking voxel.
-        let forward_probe = tangent_dist.max(0.12);
 
         for lift in LIFT_PROBES {
-            // Ensure headroom exists along +up up to `lift`.
+            // Ensure headroom along the face up to `lift`.
             let (lifted_v, lifted_o) =
-                normalise_pos(start_voxel, start_offset.as_dvec3() + self.up * lift);
+                normalise_pos(start_voxel, start_offset.as_dvec3() + along_face * lift);
             if intersects_solid_capsule(world, materials, lifted_v, lifted_o, self.up) {
                 continue;
             }
-            // Check midpoint along +up so we never teleport through a thin ceiling.
+            // A thin ceiling can lie between the endpoints.
             let (mid_v, mid_o) = normalise_pos(
                 start_voxel,
-                start_offset.as_dvec3() + self.up * (lift * 0.5),
+                start_offset.as_dvec3() + along_face * (lift * 0.5),
             );
             if intersects_solid_capsule(world, materials, mid_v, mid_o, self.up) {
                 continue;
             }
 
             // Probe advancing forward at the lifted altitude.
-            let (stepped_v, stepped_o) =
-                normalise_pos(lifted_v, lifted_o.as_dvec3() + tangent_dir * forward_probe);
+            let (stepped_v, stepped_o) = normalise_pos(lifted_v, lifted_o.as_dvec3() + tangent);
             if intersects_solid_capsule(world, materials, stepped_v, stepped_o, self.up) {
                 continue;
             }
@@ -1069,7 +1140,8 @@ impl PlayerBody {
     ) -> bool {
         let (probe_v, probe_o) =
             normalise_pos(self.voxel, self.offset.as_dvec3() - self.up * probe_dist);
-        intersects_solid_capsule(world, materials, probe_v, probe_o, self.up)
+        solid_capsule_contact(world, materials, probe_v, probe_o, self.up)
+            .is_some_and(|contact| contact.normalize_or_zero().dot(self.up) >= SUPPORT_COS)
     }
 
     /// Checks whether a climbable solid surface sits immediately ahead along local `forward`.
@@ -1179,6 +1251,16 @@ pub fn solid_capsule_contact(
     offset: Vec3,
     up: DVec3,
 ) -> Option<DVec3> {
+    capsule_hit(world, materials, voxel, offset, up).map(|(_, separation)| separation)
+}
+
+fn capsule_hit(
+    world: &VoxelWorld,
+    materials: &MaterialRegistry,
+    voxel: WorldPos,
+    offset: Vec3,
+    up: DVec3,
+) -> Option<(WorldPos, DVec3)> {
     let base = offset.as_dvec3();
     let p0 = base + up * PLAYER_CAPSULE_RADIUS_M;
     let p1 = base + up * (PLAYER_HEIGHT_M - PLAYER_CAPSULE_RADIUS_M);
@@ -1210,7 +1292,7 @@ pub fn solid_capsule_contact(
                 let bmax = bmin + DVec3::ONE;
                 let separation = segment_aabb_separation(p0, p1, bmin, bmax);
                 if separation.length_squared() < r_eff_sq {
-                    return Some(separation);
+                    return Some((probe, separation));
                 }
             }
         }

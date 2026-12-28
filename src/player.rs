@@ -22,7 +22,7 @@ mod contact;
 use contact::Terrain;
 use cosmos_core::coord::WorldPos;
 use cosmos_core::material::MaterialRegistry;
-use cosmos_engine::player_sim::body::Immersion;
+use cosmos_engine::player_sim::body::{Immersion, ShoreClimb};
 use cosmos_physics::GRAVITATIONAL_CONSTANT;
 use cosmos_planet::PlanetDef;
 use cosmos_voxel::VoxelWorld;
@@ -352,6 +352,7 @@ pub struct PlayerBody {
     /// Radial distance already climbed on the current ledge.
     step_lift: f32,
     jump_held: bool,
+    shore: ShoreClimb,
     swimming: bool,
     on_ground: bool,
     /// Whether Creative-mode free flight is currently engaged.
@@ -374,6 +375,7 @@ impl PlayerBody {
             frame: Quat::IDENTITY,
             step_lift: 0.0,
             jump_held: false,
+            shore: ShoreClimb::new(),
             swimming: false,
             on_ground: false,
             flying: false,
@@ -642,6 +644,9 @@ impl PlayerBody {
         let axis_x = frame_rot * Vec3::X;
         let axis_z = frame_rot * Vec3::Z;
 
+        if self.flying || self.is_eva_mode() {
+            self.shore = ShoreClimb::new();
+        }
         if self.flying {
             let horiz_speed = if intent.sprint {
                 FLY_SPRINT_SPEED
@@ -669,23 +674,8 @@ impl PlayerBody {
             return;
         }
 
-        let immersion = Immersion::sample(world, materials, self.voxel, self.offset, up.as_dvec3());
         let gravity_mps2 = gravity.gravity_magnitude_at(world_pos);
-        if immersion.swimming() {
-            self.swimming = true;
-            self.on_ground = false;
-            let tangent = intent.desired_tangent_velocity(1.0, self.frame);
-            let vertical = f64::from(intent.jump) - f64::from(intent.crouch);
-            self.velocity = immersion
-                .swim_velocity(
-                    self.velocity.as_dvec3(),
-                    tangent.as_dvec3(),
-                    vertical,
-                    gravity_mps2,
-                    f64::from(dt),
-                )
-                .as_vec3();
-            self.drift(&terrain, axis_x, axis_z, dt);
+        if self.integrate_swimming(&terrain, intent, gravity_mps2, dt) {
             return;
         }
 
@@ -720,6 +710,57 @@ impl PlayerBody {
         self.velocity = next_tangent + up * next_up;
         let tangent = desired_tangent * dt + (v_tangent - next_tangent) / accel;
         self.walk(&terrain, tangent, f32::midpoint(v_up, next_up) * dt, axis_x);
+    }
+
+    /// Continue a shore grip even after the feet leave the water. A
+    /// released grip falls through to ordinary gravity on the same step.
+    fn integrate_swimming(
+        &mut self,
+        terrain: &Terrain<'_>,
+        intent: MoveIntent,
+        gravity_mps2: f64,
+        dt: f32,
+    ) -> bool {
+        let immersion = Immersion::sample(
+            terrain.world,
+            terrain.materials,
+            self.voxel,
+            self.offset,
+            self.local_up.as_dvec3(),
+        );
+        let tangent = intent.desired_tangent_velocity(1.0, self.frame);
+        let vertical = f64::from(intent.jump) - f64::from(intent.crouch);
+        if let Some((v, o)) = self.shore.advance(
+            terrain.world,
+            terrain.materials,
+            (self.voxel, self.offset),
+            immersion,
+            (tangent.as_dvec3(), vertical),
+            f64::from(dt),
+        ) {
+            self.voxel = v;
+            self.offset = o;
+            self.velocity = Vec3::ZERO;
+            self.step_lift = 0.0;
+            self.on_ground = false;
+            return true;
+        }
+        if immersion.swimming() {
+            self.swimming = true;
+            self.on_ground = false;
+            self.velocity = immersion
+                .swim_velocity(
+                    self.velocity.as_dvec3(),
+                    tangent.as_dvec3(),
+                    vertical,
+                    gravity_mps2,
+                    f64::from(dt),
+                )
+                .as_vec3();
+            self.drift(terrain, self.frame * Vec3::X, self.frame * Vec3::Z, dt);
+            return true;
+        }
+        false
     }
 
     /// Integrates 6-DoF space EVA jetpack thrust along the 3D camera basis with gentle
@@ -1195,6 +1236,95 @@ mod tests {
                 );
             }
             assert!(phase(&body).eye_underwater(), "did not dive on {axis:?}");
+        }
+    }
+
+    #[test]
+    fn a_surface_stroke_clears_one_bank_but_never_a_wall_or_a_low_roof() {
+        use cosmos_core::direction::Direction;
+        use glam::{IVec3, Vec3};
+
+        let materials = cosmos_compiled_assets::materials();
+        let sand = materials.id_of("sand").unwrap();
+        let water = materials.id_of("water").unwrap();
+        for axis in Direction::all() {
+            let unit = |direction: Direction| {
+                let (x, y, z) = direction.offset();
+                IVec3::new(x, y, z).as_vec3()
+            };
+            let up = unit(axis);
+            let east = unit(axis.surface_direction(Direction::PosX));
+            let gravity = super::GravityContext::uniform(-9.81 * up);
+            let terrain_frame = super::rotation_from_y_to(up);
+            let forward = terrain_frame * Vec3::NEG_Z;
+            let right = terrain_frame * Vec3::X;
+            let at = |x, y| axis.surface_offset(ORIGIN, x, y, 0);
+            for (height, fill, roof) in [
+                (1, 255, false),
+                (1, 240, false),
+                (0, 128, false),
+                (2, 255, false),
+                (1, 255, true),
+            ] {
+                let mut world = VoxelWorld::new();
+                for x in -1..=1 {
+                    for y in -5..0 {
+                        let level = if y == -1 { fill } else { 255 };
+                        world.set_voxel(at(x, y), Voxel::new(0, water, level, 293.0, 101_325.0));
+                    }
+                }
+                for x in 2..=20 {
+                    for y in -5..height {
+                        world.set_voxel(at(x, y), Voxel::solid(sand));
+                    }
+                    if roof {
+                        world.set_voxel(at(x, height + 1), Voxel::solid(sand));
+                    }
+                }
+                let terrain = Terrain {
+                    world: &world,
+                    materials: &materials,
+                    gravity: &gravity,
+                };
+                let mut body = PlayerBody::spawn_at(at(0, -3));
+                body.offset = Vec3::splat(0.5);
+                let intent = MoveIntent {
+                    jump: true,
+                    forward: east.dot(forward),
+                    right: east.dot(right),
+                    ..idle(0.0)
+                };
+                let mut last = body.world_position_dvec3();
+                let mut landed = false;
+                for frame in 0..240 {
+                    let dt = [1.0 / 120.0, 1.0 / 40.0][frame % 2];
+                    body.step_with_gravity(&world, &materials, intent, &gravity, dt);
+                    let now = body.world_position_dvec3();
+                    assert!(
+                        now.distance(last) <= f64::from(super::WALK_SPEED * dt) + 0.001,
+                        "{axis:?} {frame}: {last:?} -> {now:?}"
+                    );
+                    assert!(!body.intersects(&terrain));
+                    assert!(
+                        !landed || body.on_ground,
+                        "held jump relaunched on {axis:?}"
+                    );
+                    landed |= body.on_ground;
+                    last = now;
+                }
+                let advance = last.dot(east.as_dvec3());
+                if roof || height == 2 {
+                    assert!(
+                        !landed && body.swimming && advance < 2.0,
+                        "{axis:?}: {last:?}"
+                    );
+                } else {
+                    assert!(
+                        landed && !body.swimming && advance > 5.0,
+                        "{axis:?} {height}: {last:?}"
+                    );
+                }
+            }
         }
     }
 

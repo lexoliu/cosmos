@@ -1384,7 +1384,13 @@ impl SnapshotTest {
     ) -> SnapshotVerdict {
         for frame in 0..self.warmup_frames {
             presenter.set_frame_index(frame);
-            let _ = presenter.render_to_linear_hdr(device, queue, self.preset);
+            // Preserve the per-frame uniform writes and history swaps. The
+            // capture below waits for all earlier work on this queue.
+            let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("reference warmup"),
+            });
+            presenter.encode_compute_only(device, queue, &mut encoder, self.preset);
+            queue.submit([encoder.finish()]);
         }
         presenter.set_frame_index(self.warmup_frames);
         let realtime_hdr = presenter.render_to_linear_hdr(device, queue, self.preset);

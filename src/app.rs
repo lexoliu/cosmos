@@ -1,12 +1,14 @@
+use std::collections::VecDeque;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use cosmos_compiled_assets as compiled_assets;
 use cosmos_core::achievement::AchievementRegistry;
 use cosmos_core::behavior::BehaviorTreeRegistry;
 use cosmos_core::biome::BiomeRegistry;
-use cosmos_core::coord::WorldPos;
+use cosmos_core::coord::{ChunkCoord, WorldPos};
 use cosmos_core::creature::CreatureRegistry;
 use cosmos_core::identity::DisplayName;
 use cosmos_core::item::ItemRegistry;
@@ -16,8 +18,12 @@ use cosmos_core::recipe::RecipeRegistry;
 use cosmos_engine::ServerModeKind;
 use cosmos_industry::MachineRegistry;
 use cosmos_planet::{
-    GameWorld, PlanetDef, PlanetRegistry, SpawnArea, VegetationRegistry, generate_chunks_parallel,
+    GameWorld, PlanetDef, PlanetRegistry, SpawnArea, VegetationRegistry, generate_chunk,
 };
+
+use cosmos_storage::{ChunkRecord, decode_chunk_bundle};
+use cosmos_voxel::ChunkData;
+use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::game_mode::GameMode;
 use crate::i18n::Localizer;
@@ -48,13 +54,36 @@ pub enum AppScreen {
     Exiting,
 }
 
+impl AppScreen {
+    /// The renderer can prepare the initial view before gameplay takes input.
+    pub fn scene_mut(&mut self) -> Option<&mut InGameSession> {
+        match self {
+            Self::InGame(session) => Some(session),
+            Self::Loading(LoadingSession::View { session, .. }) => Some(session),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Debug)]
-pub struct LoadingSession {
+pub enum LoadingSession {
+    Terrain(Box<SpawnLoader>),
+    View {
+        state: LoadingState,
+        session: Box<InGameSession>,
+        samples: u64,
+        completion: Option<flume::Receiver<()>>,
+    },
+}
+
+#[derive(Debug)]
+pub struct SpawnLoader {
     state: LoadingState,
-    world: GameWorld,
-    pub(crate) active_planet: PlanetDef,
+    pub(crate) world: GameWorld,
+    source: Arc<SpawnTerrain>,
     game_mode: GameMode,
-    remaining_chunks: Vec<cosmos_core::coord::ChunkCoord>,
+    remaining_chunks: VecDeque<ChunkCoord>,
+    pending: VecDeque<flume::Receiver<anyhow::Result<ChunkData>>>,
     resume: Option<ResumeSnapshot>,
 }
 
@@ -88,14 +117,34 @@ impl RemoteLoadingState {
     }
 }
 
-/// Chunks generated per loading frame.
-///
-/// Generation runs across the rayon pool, so the batch has to be big enough to
-/// fill every core — advancing one chunk per frame left the pool idle and made
-/// a several-hundred-chunk spawn area take a quarter of a minute to load. A
-/// batch of this size is roughly one frame of work on a typical machine, which
-/// keeps the loading screen animating while still saturating the cores.
-const LOADING_CHUNKS_PER_FRAME: usize = 32;
+// Workers read only the generation inputs and saved records. The game
+// thread owns the world and installs chunks in request order.
+#[derive(Debug)]
+struct SpawnTerrain {
+    planet: PlanetDef,
+    biomes: BiomeRegistry,
+    vegetation: VegetationRegistry,
+    pois: PoiRegistry,
+    saved: FxHashMap<ChunkCoord, ChunkRecord>,
+}
+
+impl SpawnTerrain {
+    fn load(&self, coord: ChunkCoord) -> anyhow::Result<ChunkData> {
+        if let Some(record) = self.saved.get(&coord) {
+            use anyhow::Context;
+            return Ok(decode_chunk_bundle(record)
+                .with_context(|| format!("decode saved terrain at {coord:?}"))?
+                .chunk);
+        }
+        Ok(generate_chunk(
+            &self.planet,
+            &self.biomes,
+            &self.vegetation,
+            &self.pois,
+            coord,
+        ))
+    }
+}
 
 impl LoadingSession {
     #[must_use]
@@ -110,13 +159,30 @@ impl LoadingSession {
         active_planet: PlanetDef,
         game_mode: GameMode,
         spawn_area: SpawnArea,
-        resume: Option<ResumeSnapshot>,
+        mut resume: Option<ResumeSnapshot>,
     ) -> Self {
-        let remaining_chunks = GameWorld::spawn_area_chunk_coords(&active_planet, spawn_area);
+        let mut remaining_chunks: VecDeque<_> =
+            GameWorld::spawn_area_chunk_coords(&active_planet, spawn_area)
+                .into_iter()
+                .rev()
+                .collect();
+        let mut saved = FxHashMap::default();
+        if let Some(snapshot) = &mut resume {
+            // The save also contains terrain outside the spawn area. Restore
+            // those coordinates once, after the chunks around the spawn.
+            let mut queued: FxHashSet<_> = remaining_chunks.iter().copied().collect();
+            for record in std::mem::take(&mut snapshot.chunks) {
+                if queued.insert(record.coord) {
+                    remaining_chunks.push_back(record.coord);
+                }
+                saved.insert(record.coord, record);
+            }
+        }
         let total_steps = remaining_chunks.len();
         assert!(total_steps > 0, "spawn area chunk list must not be empty");
-        Self {
-            state: LoadingState::with_total(LoadingPhase::GenerateWorld, total_steps),
+        Self::Terrain(Box::new(SpawnLoader {
+            // The final step reconstructs the first view of the loaded world.
+            state: LoadingState::with_total(LoadingPhase::GenerateWorld, total_steps + 1),
             world: GameWorld::new(
                 planets.clone(),
                 biomes.clone(),
@@ -125,58 +191,147 @@ impl LoadingSession {
                 creatures.clone(),
                 behaviors.clone(),
             ),
-            active_planet,
+            source: Arc::new(SpawnTerrain {
+                planet: active_planet,
+                biomes: biomes.clone(),
+                vegetation: vegetation.clone(),
+                pois: pois.clone(),
+                saved,
+            }),
             game_mode,
             remaining_chunks,
+            pending: VecDeque::new(),
             resume,
+        }))
+    }
+
+    #[must_use]
+    pub fn state(&self) -> &LoadingState {
+        match self {
+            Self::Terrain(terrain) => &terrain.state,
+            Self::View { state, .. } => state,
         }
     }
 
-    pub fn advance(&mut self, steps: usize) {
-        assert!(steps > 0, "loading advance steps must be greater than zero");
+    // Both temporal histories need a frame. Below native resolution, let
+    // jitter accumulate at least one input sample per output pixel on
+    // average, counting only submitted views at their actual dimensions.
+    pub fn submitted_view(
+        &mut self,
+        render: (u32, u32),
+        output: (u32, u32),
+    ) -> Option<impl FnOnce() + Send + 'static + use<>> {
+        let Self::View {
+            samples,
+            completion,
+            ..
+        } = self
+        else {
+            return None;
+        };
+        if completion.is_some() {
+            return None;
+        }
+        let reprojected = *samples != 0;
+        *samples += u64::from(render.0) * u64::from(render.1);
+        if !reprojected || *samples < u64::from(output.0) * u64::from(output.1) {
+            return None;
+        }
+        let (tx, rx) = flume::bounded(1);
+        *completion = Some(rx);
+        Some(move || {
+            // A resize or a cancelled load drops the old view.
+            let _ = tx.try_send(());
+        })
+    }
+
+    pub fn reset_view(&mut self) {
+        if let Self::View {
+            samples,
+            completion,
+            ..
+        } = self
+        {
+            *samples = 0;
+            *completion = None;
+        }
+    }
+
+    fn advance(&mut self) -> anyhow::Result<bool> {
+        match self {
+            Self::Terrain(loader) => {
+                loader.advance()?;
+                Ok(loader.pending.is_empty() && loader.remaining_chunks.is_empty())
+            }
+            Self::View {
+                state, completion, ..
+            } => {
+                state.advance();
+                let Some(rx) = completion else {
+                    return Ok(false);
+                };
+                match rx.try_recv() {
+                    Ok(()) => Ok(true),
+                    Err(flume::TryRecvError::Empty) => Ok(false),
+                    Err(flume::TryRecvError::Disconnected) => {
+                        anyhow::bail!("initial view submission lost its completion callback")
+                    }
+                }
+            }
+        }
+    }
+}
+
+impl SpawnLoader {
+    pub(crate) fn active_planet(&self) -> &PlanetDef {
+        &self.source.planet
+    }
+
+    pub(crate) fn observer(&self) -> Option<WorldPos> {
+        self.resume
+            .as_ref()
+            .map(|snapshot| snapshot.player.position)
+            .or(self.source.planet.spawn_point)
+    }
+
+    fn advance(&mut self) -> anyhow::Result<()> {
         self.state.advance();
-        let step_count = steps.min(self.remaining_chunks.len());
-        let total = self.state.total_steps();
-
-        // Coordinates are queued farthest-first, so popping off the end builds
-        // outwards from the player. The batch generates across the rayon pool:
-        // a chunk costs several milliseconds of noise sampling, and loading
-        // them one per frame on the main thread is what made "new game" crawl.
-        let batch = self
-            .remaining_chunks
-            .split_off(self.remaining_chunks.len() - step_count);
-        let generated = generate_chunks_parallel(
-            &self.active_planet,
-            self.world.biomes(),
-            self.world.vegetation(),
-            self.world.pois(),
-            batch,
-        );
-        for chunk in generated {
-            self.world.insert_generated_chunk(chunk);
+        // Drain at most one chunk per worker per frame. One more wave may
+        // finish while the renderer packs the first, even at a low frame cap.
+        let batch = rayon::current_num_threads();
+        for _ in 0..batch {
+            let Some(next) = self.pending.front() else {
+                break;
+            };
+            let chunk = match next.try_recv() {
+                Ok(result) => result?,
+                Err(flume::TryRecvError::Empty) => break,
+                Err(flume::TryRecvError::Disconnected) => {
+                    anyhow::bail!("terrain worker stopped before returning its chunk")
+                }
+            };
+            self.pending.pop_front();
+            if self.source.saved.contains_key(&chunk.coord()) {
+                self.world.insert_saved_chunk(chunk);
+            } else {
+                self.world.insert_generated_chunk(chunk);
+            }
         }
-
-        self.state
-            .set_completed_steps(total - self.remaining_chunks.len());
-    }
-
-    #[must_use]
-    pub const fn state(&self) -> &LoadingState {
-        &self.state
-    }
-
-    #[must_use]
-    pub const fn is_complete(&self) -> bool {
-        self.state.is_complete()
-    }
-
-    #[must_use]
-    pub fn into_game(self) -> (GameWorld, PlanetDef, GameMode, Option<ResumeSnapshot>) {
-        assert!(
-            self.is_complete(),
-            "cannot enter game before loading completes"
-        );
-        (self.world, self.active_planet, self.game_mode, self.resume)
+        while self.pending.len() < batch * 2 {
+            let Some(coord) = self.remaining_chunks.pop_front() else {
+                break;
+            };
+            let source = Arc::clone(&self.source);
+            let (tx, rx) = flume::bounded(1);
+            self.pending.push_back(rx);
+            rayon::spawn_fifo(move || {
+                if !tx.is_disconnected() {
+                    let _ = tx.try_send(source.load(coord));
+                }
+            });
+        }
+        self.state.set_completed_steps(self.world.len());
+        Ok(())
     }
 }
 
@@ -270,50 +425,46 @@ impl CosmosApp {
         app
     }
 
-    #[must_use]
-    pub fn render_preset(&mut self) -> u32 {
-        match &mut self.screen {
-            AppScreen::StartMenu(_)
-            | AppScreen::RemoteLoading(_)
-            | AppScreen::Settings(_)
-            | AppScreen::Exiting => 0,
-            AppScreen::Loading(session) => {
-                session.advance(LOADING_CHUNKS_PER_FRAME);
-                if session.is_complete() {
-                    let (mut world, active_planet, game_mode, resume) =
-                        match std::mem::replace(&mut self.screen, AppScreen::Exiting) {
-                            AppScreen::Loading(session) => session.into_game(),
-                            _ => unreachable!("loading screen swapped during loading completion"),
-                        };
-                    if let Some(snapshot) = &resume {
-                        snapshot
-                            .restore_world(&mut world)
-                            .expect("restore saved world state");
-                    }
-                    let mut session = InGameSession::new(
-                        world,
-                        active_planet,
-                        game_mode,
-                        self.items.clone(),
-                        self.materials.clone(),
-                        self.machines.clone(),
-                        self.recipes.clone(),
-                        self.achievements.clone(),
-                    );
-                    if let Some(snapshot) = resume {
-                        snapshot.restore_session(&mut session);
-                    }
-                    self.session_started_at = Some(Instant::now());
-                    self.screen = AppScreen::InGame(session);
+    pub fn advance_loading(&mut self) {
+        let AppScreen::Loading(loading) = &mut self.screen else {
+            return;
+        };
+        match loading.advance() {
+            Ok(false) => return,
+            Ok(true) => {}
+            Err(error) => {
+                tracing::error!(?error, "could not load the spawn area");
+                self.return_to_start_menu();
+                return;
+            }
+        }
+        match std::mem::replace(&mut self.screen, AppScreen::Exiting) {
+            AppScreen::Loading(LoadingSession::Terrain(loader)) => {
+                let mut session = InGameSession::new(
+                    loader.world,
+                    loader.source.planet.clone(),
+                    loader.game_mode,
+                    self.items.clone(),
+                    self.materials.clone(),
+                    self.machines.clone(),
+                    self.recipes.clone(),
+                    self.achievements.clone(),
+                );
+                if let Some(snapshot) = loader.resume {
+                    snapshot.restore_session(&mut session);
                 }
-                0
+                self.screen = AppScreen::Loading(LoadingSession::View {
+                    state: loader.state,
+                    session: Box::new(session),
+                    samples: 0,
+                    completion: None,
+                });
             }
-            AppScreen::InGame(session) => {
-                let voxel = session
-                    .world_mut()
-                    .get_voxel_lazy(WorldPos { x: 0, y: 0, z: 0 });
-                u32::from(voxel.material != 0)
+            AppScreen::Loading(LoadingSession::View { session, .. }) => {
+                self.session_started_at = Some(Instant::now());
+                self.screen = AppScreen::InGame(*session);
             }
+            _ => unreachable!("loading screen swapped during loading completion"),
         }
     }
 

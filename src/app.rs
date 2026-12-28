@@ -71,9 +71,52 @@ pub enum LoadingSession {
     View {
         state: LoadingState,
         session: Box<InGameSession>,
-        samples: u64,
-        completion: Option<flume::Receiver<()>>,
+        view: InitialView,
     },
+}
+
+#[derive(Debug, Default)]
+pub struct InitialView {
+    samples: u64,
+    fewest_pixels: u64,
+    lowest_sampling: f32,
+    completion: Option<flume::Receiver<()>>,
+}
+
+impl InitialView {
+    fn submitted(
+        &mut self,
+        render: (u32, u32),
+        output: (u32, u32),
+        sampling: f32,
+    ) -> Option<impl FnOnce() + Send + 'static + use<>> {
+        let pixels = u64::from(render.0) * u64::from(render.1);
+        // Expensive frames can fill the reconstruction history before
+        // their timings arrive. Count coverage from each new low only,
+        // so recovery or oscillation cannot keep the player in loading.
+        if self.samples == 0 || pixels < self.fewest_pixels || sampling < self.lowest_sampling {
+            self.samples = 0;
+            self.fewest_pixels = pixels;
+            self.lowest_sampling = sampling;
+            self.completion = None;
+        }
+        if self.completion.is_some() {
+            return None;
+        }
+        // Both temporal histories need a frame. Below native resolution,
+        // accumulate at least one input sample per output pixel on average.
+        let reprojected = self.samples != 0;
+        self.samples += pixels;
+        if !reprojected || self.samples < u64::from(output.0) * u64::from(output.1) {
+            return None;
+        }
+        let (tx, rx) = flume::bounded(1);
+        self.completion = Some(rx);
+        Some(move || {
+            // A cheaper view, resize or cancelled load drops the old receiver.
+            let _ = tx.try_send(());
+        })
+    }
 }
 
 #[derive(Debug)]
@@ -213,47 +256,21 @@ impl LoadingSession {
         }
     }
 
-    // Both temporal histories need a frame. Below native resolution, let
-    // jitter accumulate at least one input sample per output pixel on
-    // average, counting only submitted views at their actual dimensions.
     pub fn submitted_view(
         &mut self,
         render: (u32, u32),
         output: (u32, u32),
+        sampling: f32,
     ) -> Option<impl FnOnce() + Send + 'static + use<>> {
-        let Self::View {
-            samples,
-            completion,
-            ..
-        } = self
-        else {
+        let Self::View { view, .. } = self else {
             return None;
         };
-        if completion.is_some() {
-            return None;
-        }
-        let reprojected = *samples != 0;
-        *samples += u64::from(render.0) * u64::from(render.1);
-        if !reprojected || *samples < u64::from(output.0) * u64::from(output.1) {
-            return None;
-        }
-        let (tx, rx) = flume::bounded(1);
-        *completion = Some(rx);
-        Some(move || {
-            // A resize or a cancelled load drops the old view.
-            let _ = tx.try_send(());
-        })
+        view.submitted(render, output, sampling)
     }
 
     pub fn reset_view(&mut self) {
-        if let Self::View {
-            samples,
-            completion,
-            ..
-        } = self
-        {
-            *samples = 0;
-            *completion = None;
+        if let Self::View { view, .. } = self {
+            *view = InitialView::default();
         }
     }
 
@@ -263,11 +280,9 @@ impl LoadingSession {
                 loader.advance()?;
                 Ok(loader.pending.is_empty() && loader.remaining_chunks.is_empty())
             }
-            Self::View {
-                state, completion, ..
-            } => {
+            Self::View { state, view, .. } => {
                 state.advance();
-                let Some(rx) = completion else {
+                let Some(rx) = &view.completion else {
                     return Ok(false);
                 };
                 match rx.try_recv() {
@@ -456,8 +471,7 @@ impl CosmosApp {
                 self.screen = AppScreen::Loading(LoadingSession::View {
                     state: loader.state,
                     session: Box::new(session),
-                    samples: 0,
-                    completion: None,
+                    view: InitialView::default(),
                 });
             }
             AppScreen::Loading(LoadingSession::View { session, .. }) => {
@@ -1107,6 +1121,44 @@ pub mod tests {
     use crate::settings::AppSettings;
     use cosmos_compiled_assets as compiled_assets;
     use cosmos_planet::{GameWorld, SpawnArea};
+
+    #[test]
+    fn initial_view_uses_the_cheapest_observed_coverage() {
+        let mut view = super::InitialView::default();
+        let output = (3840, 2160);
+        let half = (1920, 1080);
+        let third = (1280, 720);
+        for _ in 0..3 {
+            assert!(view.submitted(half, output, 1.0).is_none());
+        }
+        // Fresh timings can arrive while the prior callback is in flight.
+        let stale = view.submitted(half, output, 1.0).unwrap();
+        for _ in 0..8 {
+            assert!(view.submitted(third, output, 1.0).is_none());
+        }
+        let full_sampling = view.submitted(third, output, 1.0).unwrap();
+        // A new sampling low at the same resolution restarts coverage.
+        // Repeated recovery and retreat to that low must still finish.
+        for i in 0..8 {
+            let density = if i % 2 == 0 { 0.5 } else { 0.55 };
+            assert!(view.submitted(third, output, density).is_none());
+        }
+        let ready = view.submitted(third, output, 0.5).unwrap();
+        let rx = view.completion.as_ref().unwrap();
+        stale();
+        full_sampling();
+        assert!(rx.is_empty());
+        ready();
+        assert_eq!(rx.try_recv(), Ok(()));
+    }
+
+    #[test]
+    fn fixed_resolution_needs_a_reprojected_frame_even_at_native_size() {
+        let mut view = super::InitialView::default();
+        let native = (1280, 720);
+        assert!(view.submitted(native, native, 1.0).is_none());
+        assert!(view.submitted(native, native, 1.0).is_some());
+    }
 
     pub fn test_app(save_dir: &std::path::Path) -> CosmosApp {
         let planets = compiled_assets::planets();

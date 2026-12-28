@@ -290,7 +290,9 @@ impl DynamicResolutionController {
             frame_ms.mul_add(Self::SMOOTHING, self.ema_frame_ms * (1.0 - Self::SMOOTHING));
         let error = self.ema_frame_ms - self.target_frame_ms;
         let scale = self.current.get();
-        if error > Self::SLOWER_THAN_TARGET_MS {
+        // An old, more expensive view can keep the average above target
+        // even after the current workload fits.
+        if error > Self::SLOWER_THAN_TARGET_MS && frame_ms > self.target_frame_ms {
             if scale <= self.floor {
                 self.sampling_budget_scale =
                     (self.sampling_budget_scale - Self::SAMPLING_STEP).max(Self::MIN_SAMPLING);
@@ -350,11 +352,12 @@ impl DynamicResolutionController {
         };
         self.last_timing_source = timing_source;
         // On the profiled MetalFX path the scene query excludes command
-        // encoding, atmosphere preparation and presentation. Reserve a quarter
-        // of the frame (about 4 ms at 60 Hz) for those costs and pacing.
+        // encoding, atmosphere preparation and presentation. On M2 Max,
+        // reserving a fifth (3.33 ms at 60 Hz) kept the 1440p camera and
+        // player tracks on budget, including the waterline.
         let reserve =
             if timing_source == TimingSource::GpuTimestamp && self.floor < RenderScale::MIN {
-                self.target_frame_ms * 0.25
+                self.target_frame_ms * 0.2
             } else {
                 0.0
             };
@@ -504,7 +507,7 @@ mod tests {
             }
         }
         assert_eq!(control.render_scale().get(), RenderScale::ADAPTIVE_MIN);
-        // A scene that meets its 12 ms share of the frame at this size.
+        // The scene now meets its share of the frame at this size.
         for i in 20..40 {
             let frame = control.update_from_gpu_or_cpu_ms(Some(12.0), 0.0, i);
             assert_eq!(frame.sampling_budget_scale, 1.0);
@@ -515,19 +518,36 @@ mod tests {
     }
 
     #[test]
+    fn a_fresh_in_budget_sample_stops_reductions_before_the_average_recovers() {
+        let mut control = DynamicResolutionController::with_initial_scale(
+            16.0,
+            RenderScale::full(),
+            RenderScale::new(0.5),
+        );
+        control.set_reconstruction_limit(RenderScale::ADAPTIVE_MIN);
+        let first = control.update_from_gpu_or_cpu_ms(Some(32.0), 0.0, 0);
+        assert!(first.render_scale.get() < 0.5);
+        let next = control.update_from_gpu_or_cpu_ms(Some(12.0), 0.0, 1);
+        assert!(control.smoothed_frame_ms() > 16.5);
+        assert_eq!(first.render_scale, next.render_scale);
+        let late = control.update_from_gpu_or_cpu_ms(Some(14.0), 0.0, 2);
+        assert!(late.render_scale.get() < next.render_scale.get());
+    }
+
+    #[test]
     fn resolution_recovery_charges_fixed_work_once() {
         let half = RenderScale::new(0.5);
         let mut control =
             DynamicResolutionController::with_initial_scale(16.0, RenderScale::full(), half);
         control.set_reconstruction_limit(RenderScale::ADAPTIVE_MIN);
-        // At 10.25 ms, adding 1% to each axis costs 0.21 ms. The fixed 4 ms
-        // still leaves the required 1.5 ms margin. At 10.4 ms it would not.
+        // Adding 1% to each axis at 11.05 ms costs 0.22 ms. With 3.2 ms
+        // of fixed work that leaves the 1.5 ms margin. At 11.2 ms it would not.
         for i in 0..80 {
-            control.update_from_gpu_or_cpu_ms(Some(10.4), 0.0, i);
+            control.update_from_gpu_or_cpu_ms(Some(11.2), 0.0, i);
         }
         assert_eq!(control.render_scale(), half);
         for i in 80..100 {
-            control.update_from_gpu_or_cpu_ms(Some(10.25), 0.0, i);
+            control.update_from_gpu_or_cpu_ms(Some(11.05), 0.0, i);
         }
         assert!(control.render_scale().get() > half.get());
     }

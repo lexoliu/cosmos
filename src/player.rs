@@ -709,7 +709,13 @@ impl PlayerBody {
         let next_up = (-g_mag).mul_add(dt, v_up).max(-MAX_FALL_SPEED);
         self.velocity = next_tangent + up * next_up;
         let tangent = desired_tangent * dt + (v_tangent - next_tangent) / accel;
-        self.walk(&terrain, tangent, f32::midpoint(v_up, next_up) * dt, axis_x);
+        self.walk(
+            &terrain,
+            tangent,
+            f32::midpoint(v_up, next_up) * dt,
+            axis_x,
+            desired_tangent,
+        );
     }
 
     /// Continue a shore grip even after the feet leave the water. A
@@ -1139,6 +1145,67 @@ mod tests {
                 assert!(last.z > -2.0 && last.y < 0.001, "{last:?}");
             } else {
                 assert!(last.z < -4.0 && (last.y - 1.0).abs() < 0.001, "{last:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn inclined_steps_follow_the_face_and_let_go_without_input() {
+        let materials = cosmos_compiled_assets::materials();
+        let mut world = world_with_floor();
+        for x in -3..=3 {
+            for z in -12..=-3 {
+                solid_at(&mut world, x, 0, z);
+            }
+        }
+        // Tilt gravity both into and away from the wall. A slight tilt
+        // gives near-simultaneous contact with the wall and the floor.
+        for tilt in [-0.6, -0.02, 0.0, 0.02, 0.6] {
+            let gravity = super::GravityContext::uniform(glam::Vec3::new(0.0, -9.81, 9.81 * tilt));
+            for hz in [30_u16, 60, 120] {
+                let dt = 1.0 / f32::from(hz);
+                let mut body =
+                    PlayerBody::spawn_on_surface_with_gravity(&world, &materials, ORIGIN, &gravity);
+                for _ in 0..hz / 2 {
+                    body.step_with_gravity(&world, &materials, idle(0.0), &gravity, dt);
+                }
+                let floor = body.world_position_dvec3().y;
+                let walk = MoveIntent {
+                    forward: 1.0,
+                    ..idle(0.0)
+                };
+                let mut last = body.world_position_dvec3();
+                // On the flat sections the projected tangent speed is
+                // WALK_SPEED. A step cannot outpace the stride on that face.
+                let stride = f64::from(super::WALK_SPEED * dt / body.local_up().y);
+                let mut released = None;
+                for _ in 0..hz * 2 {
+                    body.step_with_gravity(&world, &materials, walk, &gravity, dt);
+                    let pos = body.world_position_dvec3();
+                    assert!(
+                        pos.distance(last) <= stride + 0.001 && pos.y >= last.y - 0.001,
+                        "stride {last:?} -> {pos:?} at {hz} Hz, tilt={tilt}"
+                    );
+                    last = pos;
+                    if pos.y > floor + 0.4 && released.is_none() {
+                        assert!(!body.is_on_ground());
+                        released = Some(body);
+                    }
+                }
+                assert!(
+                    body.is_on_ground() && last.z < -4.0 && (last.y - floor - 1.0).abs() < 0.001,
+                    "failed to clear riser at {hz} Hz, tilt={tilt}: {body:?}"
+                );
+
+                let mut stopped = released.expect("partway up the riser");
+                for _ in 0..hz {
+                    stopped.step_with_gravity(&world, &materials, idle(0.0), &gravity, dt);
+                }
+                assert!(
+                    stopped.is_on_ground()
+                        && (stopped.world_position_dvec3().y - floor).abs() < 0.001,
+                    "lost floor at {hz} Hz, tilt={tilt}: {stopped:?}"
+                );
             }
         }
     }

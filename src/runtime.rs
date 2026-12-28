@@ -2212,6 +2212,8 @@ impl ClientRuntime {
             && let Some(ready) = loading.submitted_view(
                 gpu.presenter.render_extent(),
                 (frame.texture.width(), frame.texture.height()),
+                self.dynamic_resolution
+                    .map_or(1.0, DynamicResolutionController::sampling_budget_scale),
             )
         {
             gpu.queue.on_submitted_work_done(ready);
@@ -3042,7 +3044,7 @@ mod tests {
                 // At half resolution it takes four frames to accumulate
                 // one input sample per output pixel.
                 let submit =
-                    |load: &mut LoadingSession| load.submitted_view((1280, 720), (2560, 1440));
+                    |load: &mut LoadingSession| load.submitted_view((1280, 720), (2560, 1440), 1.0);
                 for _ in 0..3 {
                     assert!(submit(loading).is_none());
                 }

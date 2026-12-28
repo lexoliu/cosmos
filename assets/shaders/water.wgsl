@@ -228,7 +228,7 @@ fn underwater_light() {
 }
 
 // Each lane owns one sample group. Normal tiles cover 16x8 pixels.
-// With the minimum high-tier budget smooth crystal tiles cover 16x12.
+// At High's sampling floor, crystal and above-water tiles cover 16x12.
 // Rotate one or two path pairs through each group. Unmatched water
 // levels and unjittered frames trace fully. Every pixel retains its
 // own wave slope, wavelength-dependent critical angle and volume integral.
@@ -279,7 +279,7 @@ fn compatible(q: SampleGroup, other: WaterLight, pos: vec3<f32>, face: vec3<f32>
     if (q.rows != 3u || separation2 >= 1.0) {
         return false;
     }
-    // Distant sheets can project the diagonal of a 2×3 group onto
+    // Distant surfaces can project the diagonal of a 2×3 group onto
     // more than a quarter metre. Project its sqrt(1² + 2²) pixel span
     // onto the face, still limiting reuse to less than one voxel.
     let radius = pixel_radius_m(abs(dot(pos, forward_dir())));
@@ -774,7 +774,7 @@ fn crystal(
 ) {
     let paired = pair_tile(tile.xy, false);
     let temporal = params.jitter_x != 0.0 || params.jitter_y != 0.0;
-    let extended = params.water_pair_fraction == 0.0 && params.reflection_bounces > 1u;
+    let extended = (params.scene_flags & SCENE_WIDE_INTERFACE) != 0u;
     let stride = select(2u, 3u, extended);
     let count = 2u * stride;
     // Finish the primary cohorts, then batch independent edge
@@ -811,9 +811,11 @@ fn main(
     let origin = camera_origin();
     let camera_underwater = SUBMERGED;
     let paired = PATH_SLOTS > 32u && pair_tile(tile.xy, !camera_underwater);
-    for (var cohort = 0u; cohort < 4u; cohort++) {
+    let extended = !camera_underwater && (params.scene_flags & SCENE_WIDE_INTERFACE) != 0u;
+    let rows = select(2u, 3u, extended);
+    for (var cohort = 0u; cohort < 2u * rows; cohort++) {
         wait_for_leaders(cohort);
-        let q = tile_sample(tile.xy, thread, cohort, paired, 2u);
+        let q = tile_sample(tile.xy, thread, cohort, paired, rows);
         if (q.pixel.x >= params.width || q.pixel.y >= params.height) {
             continue;
         }

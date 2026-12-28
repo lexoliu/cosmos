@@ -9,7 +9,7 @@
 //     reservoir via the `rg16float` motion vector with depth/normal disocclusion
 //     checks and M-clamping.
 //   - `mode == 1u` (Spatial Neighbour Resampling + Final Visibility + Resolve):
-//     Resamples `restir.spatial_taps` (3 Standard / 5 High) surface-consistent
+//     Resamples `restir.spatial_taps` surface-consistent
 //     neighbours with O(K) unbiased Pairwise MIS, verifies final visibility with
 //     an S64 shadow ray, and resolves direct illumination from the solar
 //     disc and emissive voxels into `di_out`.
@@ -169,7 +169,7 @@ fn reservoir_index(coord: vec2<i32>) -> u32 {
     return u32(coord.y) * restir.reservoir_stride + u32(coord.x);
 }
 
-fn run_initial_temporal(gid: vec2<u32>, coord: vec2<i32>) -> bool {
+fn run_initial_temporal(gid: vec2<u32>, coord: vec2<i32>, cand_count: u32) -> bool {
     let out_idx = reservoir_index(coord);
     if (light_table.emissive_count == 0u || light_table.total_emissive_power <= 0.0) {
         reservoirs_out[out_idx] = restir_empty_di_reservoir();
@@ -186,8 +186,6 @@ fn run_initial_temporal(gid: vec2<u32>, coord: vec2<i32>) -> bool {
 
     // 1. Initial power-weighted RIS over the workgroup-shared Walker Alias tile
     //    (each pixel evaluates its own exact target PDF and selects independently).
-    let raw_cand = min(max(restir.initial_candidates, 1u), DI_MAX_SHARED_CANDIDATES);
-    let cand_count = select(raw_cand, min(raw_cand, 4u), params.history_valid != 0u);
     var w_sum = 0.0;
     var chosen_idx = RESTIR_INVALID_LIGHT;
     var chosen_pdf = 0.0;
@@ -560,7 +558,7 @@ fn main_temporal(
 
     if (gid.x < params.width && gid.y < params.height) {
         let coord = vec2<i32>(i32(gid.x), i32(gid.y));
-        if (run_initial_temporal(gid.xy, coord)) {
+        if (run_initial_temporal(gid.xy, coord, cand_count)) {
             atomicStore(&wg_any_emissive, 1u);
         }
     }

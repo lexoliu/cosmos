@@ -5,6 +5,7 @@
 // The HDR variant lives in composite_rgba16f.wgsl.
 
 //!include "common/types.wgsl"
+//!include "common/radiance.wgsl"
 //!include "common/tonemap.wgsl"
 //!include "common/selection.wgsl"
 
@@ -33,7 +34,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         return;
     }
     let coord = vec2<i32>(i32(gid.x), i32(gid.y));
-    let hdr = textureLoad(hdr_in, coord, 0).rgb;
+    let hdr = scene_light(textureLoad(hdr_in, coord, 0));
     // Hardware bilinear upsample of the half-res bloom and volumetric buffers,
     // clamped strictly inside the active DRS sub-viewport (2 TMU taps vs 8 loads).
     let half_size = vec2<f32>(

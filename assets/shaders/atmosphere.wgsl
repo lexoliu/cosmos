@@ -61,7 +61,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         let sun_disc = solar_disc(view, sun_dir(), atmo.solar_irradiance_alt.rgb);
         let celestials = composite_planet_impostors(view, sun_disc);
         let color = evaluate_atmosphere_sky(view, stars, celestials, pos_depth.x);
-        textureStore(hdr_out, coord, vec4<f32>(half_radiance(color), 1.0));
+        textureStore(hdr_out, coord, pack_scene(color));
         return;
     }
 

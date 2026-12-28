@@ -405,7 +405,7 @@ fn solar_disc_keeps_its_spectrum_through_air_and_hdr_storage() {
             h / 2 + 1,
         );
         assert!(
-            expected[0] > 65504.0 && live[0] > 65000.0,
+            expected[0] > 65504.0 && (live[0] / expected[0] - 1.0).abs() < 0.01,
             "live={live:?} reference={expected:?}"
         );
         for channel in 1..3 {
@@ -425,6 +425,91 @@ fn solar_disc_keeps_its_spectrum_through_air_and_hdr_storage() {
     assert!(
         grazing < clear * 0.65,
         "blue fraction in space={clear} vs horizon={grazing}"
+    );
+    check_solar_sampling(&gpu, &mut scene);
+}
+
+/// A disc one render pixel wide must feed the whole filter regardless
+/// of which of the four source texels contains its centre.
+fn check_solar_sampling(gpu: &TestGpu, scene: &mut ComputePresenter) {
+    let (device, queue) = (&gpu.device, &gpu.queue);
+    scene.set_atmosphere(PlanetAtmosphereConfig::airless());
+    scene.set_render_scale(device, cosmos_render::RenderScale::new(0.5));
+    scene.reset_exposure(queue, 0.25);
+    scene.set_delta_time_s(0.0);
+    let (_, height) = scene.render_dimensions();
+    let half_pixel = 30_f32.to_radians().tan() / height as f32;
+    let mut least = f32::INFINITY;
+    let mut most = 0.0_f32;
+    for sx in [-half_pixel, half_pixel] {
+        for sy in [-half_pixel, half_pixel] {
+            scene.set_sun_direction(sx, sy, -1.0);
+            let (width, height, halo) = scene.render_and_readback_bloom(device, queue);
+            let mut flux = 0.0;
+            let mut moment = [0.0_f32; 2];
+            for (index, &[red, green, blue, _]) in halo.iter().enumerate() {
+                let luminance = cosmos_render::reference::luminance([red, green, blue]);
+                let x = (index as u32 % width) as f32 + 0.5 - width as f32 * 0.5;
+                let y = (index as u32 / width) as f32 + 0.5 - height as f32 * 0.5;
+                flux += luminance;
+                moment[0] += luminance * x;
+                moment[1] += luminance * y;
+            }
+            assert!(
+                flux.is_finite() && flux > 1.0,
+                "sun went dark at {sx}, {sy}"
+            );
+            let [x, y] = moment.map(|v| v / flux);
+            // A half-pixel displacement in the scene is a quarter pixel
+            // in the halo. The viewport can crop the tails at its edges.
+            let dx = x - 0.25 * sx.signum();
+            let dy = y + 0.25 * sy.signum();
+            assert!(dx.hypot(dy) < 0.5, "halo offset {dx}, {dy}");
+            least = least.min(flux);
+            most = most.max(flux);
+        }
+    }
+    assert!(least > 0.95 * most, "solar bloom flux {least}..{most}");
+
+    // At wide FOV a pixel high in the lens subtends less solid angle
+    // than one at the centre. Both views must recover the same irradiance.
+    let fov = cosmos_render::DEFAULT_CAMERA_FOV_DEGREES;
+    scene.set_camera_fov_degrees(fov);
+    let expected = PlanetAtmosphereConfig::airless().solar_irradiance[0];
+    for elevation in [0.0_f32, 0.7] {
+        scene.set_sun_direction(0.0, elevation.sin(), -elevation.cos());
+        let (width, height, pixels) = scene.render_and_readback_hdr_buffer(device, queue);
+        let pitch = 2.0 * (0.5 * fov.to_radians()).tan() / height as f32;
+        let mut energy = 0.0;
+        for (index, pixel) in pixels.iter().enumerate() {
+            let x = (index as u32 % width) as f32 + 0.5 - width as f32 * 0.5;
+            let y = (index as u32 / width) as f32 + 0.5 - height as f32 * 0.5;
+            let cosine = (1.0 + pitch * pitch * (x * x + y * y)).sqrt().recip();
+            energy += pixel[0] * pitch * pitch * cosine.powi(3);
+        }
+        assert!(
+            (energy / expected - 1.0).abs() < 0.02,
+            "elevation={elevation} energy={energy}, expected {expected}"
+        );
+    }
+    scene.set_camera_fov_degrees(60.0);
+
+    // A dark body subtending two degrees fully occults the half-degree sun.
+    let moon = PlanetImpostorDesc {
+        center_m: [0, 20, -10_000],
+        radius_m: 175.0,
+        albedo: [0.12; 3],
+        atmosphere_height_m: 0.0,
+        atmosphere_tint: [0.0; 3],
+        atmosphere_intensity: 0.0,
+    };
+    let disc = PlanetImpostorGpu::from_desc(&moon, [0, 20, 0], [0.0; 3]);
+    scene.upload_planet_impostors(device, queue, &[disc]);
+    scene.set_sun_direction(0.0, 0.0, -1.0);
+    let (_, _, dark) = scene.render_and_readback_bloom(device, queue);
+    assert!(
+        dark.iter().all(|px| px[0] < 0.001),
+        "eclipsed sun still blooms"
     );
 }
 

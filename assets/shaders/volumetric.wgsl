@@ -91,9 +91,10 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let shaft_tint = atmo.solar_irradiance_alt.rgb * sun_trans * (rayleigh + mie)
         * integral * (visible * contribution);
 
-    // Adaptive step budget: 10 STBN-jittered steps toward the solar aureole,
-    // scaling down smoothly to 5 steps off-axis where phase intensity is low.
-    let steps = u32(clamp(round(5.0 + phase * 6.0), 5.0, 10.0));
+    // Use ten occlusion samples near the sun, five off-axis. At the
+    // sampling floor halve their count, still integrating the full segment.
+    let steps_full = u32(clamp(round(5.0 + phase * 6.0), 5.0, 10.0));
+    let steps = select(steps_full, (steps_full + 1u) / 2u, (params.scene_flags & SCENE_MIN_LIGHT_SAMPLES) != 0u);
     let jitter = stbn_scalar(gid.xy, params.frame_index, 3u);
     // Importance sample optical distance. Integrating the exponential
     // exactly removes temporal noise in unoccluded air. Only occlusion varies.

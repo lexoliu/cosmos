@@ -48,6 +48,7 @@ fn clear_interaction_probe() {
 
 /// Trace down the unjittered view axis and record what the player is looking at,
 /// so the client can target a block without re-tracing on the CPU.
+@compute @workgroup_size(1)
 fn update_interaction_probe() {
     clear_interaction_probe();
     // The free surface is visible, but only the solid behind it can be mined.
@@ -109,9 +110,6 @@ fn leaf_displacement(voxel: vec3<i32>, prev_t: f32) -> vec3<f32> {
 
 @compute @workgroup_size(8, 8, 1)
 fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
-    if (gid.x == 0u && gid.y == 0u) {
-        update_interaction_probe();
-    }
     if (gid.x >= params.width || gid.y >= params.height) {
         return;
     }

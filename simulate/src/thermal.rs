@@ -14,11 +14,14 @@ use cosmos_core::direction::Direction;
 use cosmos_core::material::{MaterialDef, MaterialRegistry, Phase};
 use cosmos_core::sim::{SimSalt, chunk_rng, next_unit_f32};
 use cosmos_core::voxel::{
-    MAX_ENCODABLE_TEMPERATURE_KELVIN, MaterialId, Voxel, encode_temperature_kelvin,
+    MAX_ENCODABLE_TEMPERATURE_KELVIN, MaterialId, Voxel, decode_temperature_kelvin,
+    encode_temperature_kelvin,
 };
 use cosmos_voxel::{ChunkData, VoxelWorld};
 
-use crate::active::{checkerboard_groups_from_slice, sort_chunks_morton};
+use crate::active::{
+    adjacent_chunk, checkerboard_groups_from_slice, sort_chunks_morton, step_face,
+};
 
 /// Stefan-Boltzmann constant σ in W/(m²·K⁴).
 pub const STEFAN_BOLTZMANN_SIGMA: f64 = 5.670_374_419e-8;
@@ -35,15 +38,14 @@ pub const DEFAULT_AMBIENT_TEMPERATURE_K: f32 = 2.725;
 /// 3D explicit FTCS stability factor: `0.9 * (1 / 6) = 0.15`.
 const FTCS_3D_SAFETY_FACTOR: f64 = 0.15;
 
+// Keep 10% of the local heat capacity in reserve at material interfaces.
+const INTERFACE_SAFETY_FACTOR: f64 = 0.9;
+
 /// Safety cap on per-tick conduction substeps for extreme synthetic conductivities.
 const MAX_CONDUCTION_SUBSTEPS: u32 = 4096;
 
 /// Voxel edge length `L` in metres (1 voxel = 1 m exactly).
 const VOXEL_LENGTH_M: f64 = 1.0;
-
-/// Chunk edge size as `i32` for sign-safe neighbour arithmetic.
-const CHUNK_SIZE_I32: i32 = 32;
-const _: () = assert!(CHUNK_SIZE == 32);
 
 /// Effective physical phase of a voxel's active thermal medium.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
@@ -171,6 +173,7 @@ pub struct ThermalProps {
 pub struct ChunkThermalCache {
     props: Box<[ThermalProps; CHUNK_VOLUME]>,
     non_vacuum_indices: Vec<u16>,
+    stable_step_s: f64,
     fingerprint: u64,
 }
 
@@ -193,7 +196,7 @@ impl ChunkThermalCache {
 /// Holds:
 /// - Per-active-chunk contiguous `[ThermalProps; CHUNK_VOLUME]` caches invalidated
 ///   only when chunk materials/fluids change.
-/// - Sparse sub-kelvin sensible enthalpy remainders (J) so fixed-point `Voxel`
+/// - Per-chunk sub-kelvin sensible enthalpy remainders (J) so fixed-point `Voxel`
 ///   temperature quantization never stalls small gradients or drifts total energy.
 /// - Sparse vapour/condensed phase flags and sub-quantum mass remainders for
 ///   strict mass and enthalpy conservation across Solid ↔ Liquid ↔ Gas.
@@ -204,7 +207,7 @@ impl ChunkThermalCache {
 pub struct ThermalState {
     pub(crate) melted: Vec<(WorldPos, Voxel)>,
     prop_caches: FxHashMap<ChunkCoord, ChunkThermalCache>,
-    sub_kelvin_energy_j: FxHashMap<ChunkCoord, FxHashMap<LocalPos, f64>>,
+    sub_kelvin_energy_j: FxHashMap<ChunkCoord, ChunkEnergy>,
     vapor_voxels: FxHashMap<ChunkCoord, FxHashSet<LocalPos>>,
     condensed_voxels: FxHashMap<ChunkCoord, FxHashSet<LocalPos>>,
     mass_remainder_kg: FxHashMap<ChunkCoord, FxHashMap<LocalPos, f64>>,
@@ -212,7 +215,112 @@ pub struct ThermalState {
     cache_rebuilds: u64,
 }
 
+pub(crate) fn exact_kelvin(base_k: f32, residual_j: f64, capacity_j_per_k: f64) -> f64 {
+    let base_k = f64::from(base_k);
+    if capacity_j_per_k > 0.0 {
+        (base_k + residual_j / capacity_j_per_k).max(0.0)
+    } else {
+        base_k
+    }
+}
+
+// Radiation can give nearly every cell in an active chunk a remainder,
+// including the gas. Allocate by chunk and release the last cleared slab.
+#[derive(Debug, Clone)]
+struct ChunkEnergy {
+    joules: Box<[f64; CHUNK_VOLUME]>,
+    occupied: usize,
+}
+
+impl Default for ChunkEnergy {
+    fn default() -> Self {
+        Self {
+            joules: vec![0.0; CHUNK_VOLUME]
+                .into_boxed_slice()
+                .try_into()
+                .expect("one entry per voxel"),
+            occupied: 0,
+        }
+    }
+}
+
+impl ChunkEnergy {
+    fn replace(&mut self, index: usize, joules: f64) -> f64 {
+        let old = std::mem::replace(&mut self.joules[index], joules);
+        self.occupied += usize::from(joules != 0.0);
+        self.occupied -= usize::from(old != 0.0);
+        old
+    }
+}
+
+fn sensible_remainder(joules: f64) -> f64 {
+    // Discard rounding noise below one picojoule.
+    if joules.abs() <= 1e-12 || !joules.is_finite() {
+        0.0
+    } else {
+        joules
+    }
+}
+
+// Phase overrides are private to ThermalState. Invalidate on a real edit
+// instead of reducing sets of positions to a sum on every cache lookup.
+fn set_phase_override(
+    chunks: &mut FxHashMap<ChunkCoord, FxHashSet<LocalPos>>,
+    coord: ChunkCoord,
+    local: LocalPos,
+    enabled: bool,
+) -> bool {
+    if enabled {
+        return chunks.entry(coord).or_default().insert(local);
+    }
+    let Some(set) = chunks.get_mut(&coord) else {
+        return false;
+    };
+    let removed = set.remove(&local);
+    if set.is_empty() {
+        chunks.remove(&coord);
+    }
+    removed
+}
+
 impl ThermalState {
+    pub(crate) fn temperature_with_capacity(
+        &self,
+        voxel: &Voxel,
+        coord: ChunkCoord,
+        local: LocalPos,
+        cap: f64,
+    ) -> f64 {
+        exact_kelvin(
+            voxel.temperature_kelvin(),
+            self.sub_kelvin_energy_j(coord, local),
+            cap,
+        )
+    }
+
+    pub(crate) fn mass_in_phase(
+        &self,
+        phase: VoxelPhase,
+        def: &MaterialDef,
+        level: u8,
+        coord: ChunkCoord,
+        local: LocalPos,
+    ) -> f64 {
+        let full_level = match phase {
+            VoxelPhase::Vacuum => return 0.0,
+            VoxelPhase::Solid => return f64::from(def.density) * VOXEL_LENGTH_M,
+            VoxelPhase::Liquid => 255.0,
+            // Gas at its reference density occupies half the level range.
+            VoxelPhase::Gas => 128.0,
+        };
+        f64::from(def.density)
+            .mul_add(
+                f64::from(level) / full_level,
+                self.mass_remainder_kg(coord, local),
+            )
+            .max(0.0)
+    }
+
     /// Creates an empty thermal state.
     #[must_use]
     pub fn new() -> Self {
@@ -263,30 +371,33 @@ impl ThermalState {
         self.prop_caches.get(&coord).map(ChunkThermalCache::props)
     }
 
-    /// Returns the sparse sub-kelvin sensible energy remainder (J) at `(coord, local)`.
-    #[must_use]
-    pub fn sub_kelvin_energy_j(&self, coord: ChunkCoord, local: LocalPos) -> f64 {
+    pub(crate) fn remainders(&self, coord: ChunkCoord) -> Option<&[f64; CHUNK_VOLUME]> {
         self.sub_kelvin_energy_j
             .get(&coord)
-            .and_then(|map| map.get(&local))
-            .copied()
-            .unwrap_or(0.0)
+            .map(|energy| energy.joules.as_ref())
     }
 
-    /// Sets the sparse sub-kelvin sensible energy remainder (J) at `(coord, local)`.
+    /// Returns the sub-kelvin sensible energy remainder (J) at `(coord, local)`.
+    #[must_use]
+    pub fn sub_kelvin_energy_j(&self, coord: ChunkCoord, local: LocalPos) -> f64 {
+        self.remainders(coord)
+            .map_or(0.0, |energy| energy[local.to_index()])
+    }
+
+    /// Sets the sub-kelvin sensible energy remainder (J) at `(coord, local)`.
     pub fn set_sub_kelvin_energy_j(&mut self, coord: ChunkCoord, local: LocalPos, joules: f64) {
-        if joules.abs() <= 1e-12 || !joules.is_finite() {
-            if let Some(map) = self.sub_kelvin_energy_j.get_mut(&coord) {
-                map.remove(&local);
-                if map.is_empty() {
-                    self.sub_kelvin_energy_j.remove(&coord);
-                }
-            }
+        let value = sensible_remainder(joules);
+        let energy = if value == 0.0 {
+            let Some(energy) = self.sub_kelvin_energy_j.get_mut(&coord) else {
+                return;
+            };
+            energy
         } else {
-            self.sub_kelvin_energy_j
-                .entry(coord)
-                .or_default()
-                .insert(local, joules);
+            self.sub_kelvin_energy_j.entry(coord).or_default()
+        };
+        energy.replace(local.to_index(), value);
+        if energy.occupied == 0 {
+            self.sub_kelvin_energy_j.remove(&coord);
         }
     }
 
@@ -302,12 +413,9 @@ impl ThermalState {
     pub fn set_vapor(&mut self, coord: ChunkCoord, local: LocalPos, is_vapor: bool) {
         if is_vapor {
             self.set_condensed_liquid(coord, local, false);
-            self.vapor_voxels.entry(coord).or_default().insert(local);
-        } else if let Some(set) = self.vapor_voxels.get_mut(&coord) {
-            set.remove(&local);
-            if set.is_empty() {
-                self.vapor_voxels.remove(&coord);
-            }
+        }
+        if set_phase_override(&mut self.vapor_voxels, coord, local, is_vapor) {
+            self.invalidate_chunk(coord);
         }
     }
 
@@ -323,15 +431,9 @@ impl ThermalState {
     pub fn set_condensed_liquid(&mut self, coord: ChunkCoord, local: LocalPos, is_liquid: bool) {
         if is_liquid {
             self.set_vapor(coord, local, false);
-            self.condensed_voxels
-                .entry(coord)
-                .or_default()
-                .insert(local);
-        } else if let Some(set) = self.condensed_voxels.get_mut(&coord) {
-            set.remove(&local);
-            if set.is_empty() {
-                self.condensed_voxels.remove(&coord);
-            }
+        }
+        if set_phase_override(&mut self.condensed_voxels, coord, local, is_liquid) {
+            self.invalidate_chunk(coord);
         }
     }
 
@@ -348,18 +450,25 @@ impl ThermalState {
     /// Sets the sub-quantum mass remainder (kg) for `(coord, local)`.
     pub fn set_mass_remainder_kg(&mut self, coord: ChunkCoord, local: LocalPos, kg: f64) {
         if kg.abs() <= 1e-12 || !kg.is_finite() {
-            if let Some(map) = self.mass_remainder_kg.get_mut(&coord) {
-                map.remove(&local);
-                if map.is_empty() {
-                    self.mass_remainder_kg.remove(&coord);
-                }
+            let Some(map) = self.mass_remainder_kg.get_mut(&coord) else {
+                return;
+            };
+            if map.remove(&local).is_none() {
+                return;
             }
-        } else {
-            self.mass_remainder_kg
-                .entry(coord)
-                .or_default()
-                .insert(local, kg);
+            if map.is_empty() {
+                self.mass_remainder_kg.remove(&coord);
+            }
+        } else if self
+            .mass_remainder_kg
+            .entry(coord)
+            .or_default()
+            .insert(local, kg)
+            == Some(kg)
+        {
+            return;
         }
+        self.invalidate_chunk(coord);
     }
 
     /// Clears all sparse thermal and phase metadata for `(coord, local)` (e.g. when voxel becomes vacuum).
@@ -407,7 +516,7 @@ impl ThermalState {
         materials: &MaterialRegistry,
     ) -> &ChunkThermalCache {
         let coord = chunk.coord();
-        let fingerprint = chunk_material_fingerprint(chunk, self);
+        let fingerprint = chunk_material_fingerprint(chunk);
         let hit = self
             .prop_caches
             .get(&coord)
@@ -467,17 +576,7 @@ pub fn voxel_mass_kg(
     let Some(def) = materials.get(species) else {
         return 0.0;
     };
-    let rem = state.mass_remainder_kg(coord, local);
-    match phase {
-        VoxelPhase::Vacuum => 0.0,
-        VoxelPhase::Solid => f64::from(def.density) * VOXEL_LENGTH_M,
-        VoxelPhase::Liquid => f64::from(def.density)
-            .mul_add(f64::from(voxel.fluid_level) / 255.0, rem)
-            .max(0.0),
-        VoxelPhase::Gas => f64::from(def.density)
-            .mul_add(f64::from(voxel.fluid_level) / 128.0, rem)
-            .max(0.0),
-    }
+    state.mass_in_phase(phase, def, voxel.fluid_level, coord, local)
 }
 
 /// Computes the exact continuous temperature (K) of a voxel including sub-kelvin
@@ -490,18 +589,26 @@ pub fn voxel_exact_temperature_k(
     local: LocalPos,
     materials: &MaterialRegistry,
 ) -> f64 {
-    let mass = voxel_mass_kg(voxel, state, coord, local, materials);
-    let (_, species) = effective_voxel_phase(voxel, state, coord, local, materials);
-    let cp = materials
-        .get(species)
-        .map_or(0.0, |d| f64::from(d.specific_heat));
-    let cap = mass * cp;
-    let base_k = f64::from(voxel.temperature_kelvin());
-    if cap > 0.0 {
-        (base_k + state.sub_kelvin_energy_j(coord, local) / cap).max(0.0)
-    } else {
-        base_k
-    }
+    thermal_parcel(voxel, state, coord, local, materials).2
+}
+
+fn thermal_parcel(
+    voxel: &Voxel,
+    state: &ThermalState,
+    coord: ChunkCoord,
+    local: LocalPos,
+    materials: &MaterialRegistry,
+) -> (VoxelPhase, MaterialId, f64) {
+    let (phase, species) = effective_voxel_phase(voxel, state, coord, local, materials);
+    let cap = materials.get(species).map_or(0.0, |def| {
+        state.mass_in_phase(phase, def, voxel.fluid_level, coord, local)
+            * f64::from(def.specific_heat)
+    });
+    (
+        phase,
+        species,
+        state.temperature_with_capacity(voxel, coord, local, cap),
+    )
 }
 
 /// Computes `ThermalProps` for a single voxel.
@@ -527,7 +634,7 @@ pub fn thermal_props_for_voxel(
         };
     };
 
-    let mass_kg = voxel_mass_kg(voxel, state, coord, local, materials);
+    let mass_kg = state.mass_in_phase(phase, def, voxel.fluid_level, coord, local);
     let heat_capacity_j_per_k = mass_kg * f64::from(def.specific_heat);
     if heat_capacity_j_per_k <= 0.0 {
         return ThermalProps {
@@ -693,7 +800,7 @@ pub fn total_thermal_and_latent_energy_j(
             let Some(def) = materials.get(species) else {
                 continue;
             };
-            let mass = voxel_mass_kg(&voxel, state, coord, local, materials);
+            let mass = state.mass_in_phase(phase, def, voxel.fluid_level, coord, local);
             let cap = mass * f64::from(def.specific_heat);
             let sensible = cap.mul_add(
                 f64::from(voxel.temperature_kelvin()),
@@ -889,6 +996,11 @@ fn compute_conduction_substeps(
     materials: &MaterialRegistry,
     dt_total: f64,
 ) -> u32 {
+    // A cache bound may certify a single step. A tighter limit still
+    // requires the actual neighbours, including inactive adjacent chunks.
+    if caches.iter().all(|cache| dt_total < cache.stable_step_s) {
+        return 1;
+    }
     let min_dt_sub = caches
         .par_iter()
         .enumerate()
@@ -928,18 +1040,16 @@ fn init_temperature_buffers(
                 return temps;
             };
             let props = caches[slot].props();
+            let remainders = state.remainders(coord);
             for &idx_u16 in caches[slot].non_vacuum_indices() {
                 let idx = usize::from(idx_u16);
                 let local = LocalPos::from_index(idx);
-                let voxel = chunk.get(local);
-                let cap = props[idx].heat_capacity_j_per_k;
-                let base_k = f64::from(voxel.temperature_kelvin());
-                let rem_j = state.sub_kelvin_energy_j(coord, local);
-                temps[idx] = if cap > 0.0 {
-                    (base_k + rem_j / cap).max(0.0)
-                } else {
-                    base_k
-                };
+                let rem_j = remainders.map_or(0.0, |energy| energy[idx]);
+                temps[idx] = exact_kelvin(
+                    chunk.temperature_kelvin(local),
+                    rem_j,
+                    props[idx].heat_capacity_j_per_k,
+                );
             }
             temps
         })
@@ -959,6 +1069,7 @@ fn commit_temperature_buffers(
     let mut changed_chunks = FxHashSet::default();
     let mut boundary_flux_faces = FxHashMap::default();
     let mut radiated_energy_j = 0.0f64;
+    let mut writes = Vec::new();
 
     for (slot, &coord) in sorted_coords.iter().enumerate() {
         radiated_energy_j += chunk_radiated_j[slot];
@@ -968,46 +1079,40 @@ fn commit_temperature_buffers(
         if !chunk_any_flux[slot] {
             continue;
         }
-        let Some(cache) = state.prop_caches.get(&coord) else {
-            continue;
-        };
-        let indices_copy = cache.non_vacuum_indices.clone();
+        let cache = &state.prop_caches[&coord];
+        let chunk = world.get_chunk(coord).expect("active thermal chunk");
+        let remainders = state.sub_kelvin_energy_j.entry(coord).or_default();
         let mut chunk_changed = false;
-
-        for idx_u16 in indices_copy {
+        for &idx_u16 in cache.non_vacuum_indices() {
             let idx = usize::from(idx_u16);
             let local = LocalPos::from_index(idx);
-            let Some(cap) = state
-                .prop_caches
-                .get(&coord)
-                .map(|c| c.props[idx].heat_capacity_j_per_k)
-            else {
-                continue;
-            };
-            if cap <= 0.0 {
-                continue;
-            }
+            let cap = cache.props[idx].heat_capacity_j_per_k;
             let exact_k =
                 temp_curr[slot][idx].clamp(0.0, f64::from(MAX_ENCODABLE_TEMPERATURE_KELVIN));
-            let world_pos = coord.to_world_pos(local);
-            let mut voxel = world.get_voxel(world_pos);
-            let prev_raw = encode_temperature_kelvin(voxel.temperature_kelvin());
-            voxel.set_temperature_kelvin(f64_to_f32(exact_k));
-            let quantized_k = f64::from(voxel.temperature_kelvin());
-            let next_raw = encode_temperature_kelvin(voxel.temperature_kelvin());
-            let residual_j = (exact_k - quantized_k) * cap;
+            let quantized_k =
+                decode_temperature_kelvin(encode_temperature_kelvin(f64_to_f32(exact_k)));
+            let residual_j = (exact_k - f64::from(quantized_k)) * cap;
+            let prev_rem = remainders.replace(idx, sensible_remainder(residual_j));
 
-            let prev_rem = state.sub_kelvin_energy_j(coord, local);
-            state.set_sub_kelvin_energy_j(coord, local, residual_j);
-
-            if next_raw != prev_raw {
-                let _ = world.set_voxel(world_pos, voxel);
-                updated_voxels += 1;
-                chunk_changed = true;
+            // Compare canonical SI values after quantization. Only changed cells
+            // need a full voxel read and a world write for storage tracking.
+            if quantized_k.to_bits() != chunk.temperature_kelvin(local).to_bits() {
+                let mut voxel = chunk.get(local);
+                voxel.set_temperature_kelvin(quantized_k);
+                writes.push((local, voxel));
             } else if (residual_j - prev_rem).abs() > 1e-9 {
                 chunk_changed = true;
             }
         }
+        if remainders.occupied == 0 {
+            state.sub_kelvin_energy_j.remove(&coord);
+        }
+        chunk_changed |= !writes.is_empty();
+        updated_voxels += writes.len();
+        for &(local, voxel) in &writes {
+            let _ = world.set_voxel(coord.to_world_pos(local), voxel);
+        }
+        writes.clear();
 
         if chunk_changed {
             changed_chunks.insert(coord);
@@ -1020,6 +1125,41 @@ fn commit_temperature_buffers(
         changed_chunks,
         boundary_flux_faces,
     )
+}
+
+// With the same medium on every face there is neither an interface
+// nor a radiation path. The harmonic mean reduces to k itself. Preserve
+// Direction::all() order and count opposing fluxes even when they cancel.
+fn interior_conduction(
+    local: LocalPos,
+    index: usize,
+    props: &[ThermalProps; CHUNK_VOLUME],
+    temps: &[f64],
+    dt_s: f64,
+) -> Option<(f64, bool)> {
+    if [local.x, local.y, local.z]
+        .into_iter()
+        .any(|v| v == 0 || usize::from(v) == CHUNK_SIZE - 1)
+    {
+        return None;
+    }
+    let faces = Direction::all().map(|dir| step_face(local, dir).0.to_index());
+    let cell = &props[index];
+    if faces
+        .iter()
+        .any(|&i| props[i].species != cell.species || props[i].phase != cell.phase)
+    {
+        return None;
+    }
+    let k = f64::from(cell.thermal_conductivity);
+    let mut net = 0.0;
+    let mut exchanged = false;
+    for i in faces {
+        let de = k * (temps[i] - temps[index]) / VOXEL_LENGTH_M * dt_s;
+        net += de;
+        exchanged |= de != 0.0;
+    }
+    Some((net, exchanged))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1049,35 +1189,46 @@ fn step_chunk_conduction_radiation(
         let p_self = props_arr[idx];
         let cap_self = p_self.heat_capacity_j_per_k;
         let t_self = curr_chunk[idx];
-        if cap_self <= 0.0 {
-            next_buf[idx] = t_self;
+        let local = LocalPos::from_index(idx);
+        if let Some((net, exchanged)) =
+            interior_conduction(local, idx, props_arr, curr_chunk, dt_sub)
+        {
+            next_buf[idx] = (t_self + net / cap_self).max(0.0);
+            any_flux |= exchanged;
             continue;
         }
-
-        let local = LocalPos::from_index(idx);
         let mut net_energy_j = 0.0f64;
 
         for (dir_bit, dir) in Direction::all().into_iter().enumerate() {
-            let (n_props, t_neighbor, crossed_boundary) = lookup_neighbor_thermal(
-                coord,
-                local,
-                dir,
-                all_caches,
-                coord_to_slot,
-                temp_curr,
-                world,
-                state,
-                materials,
+            let (n_local, outside) = face_neighbor(coord, local, dir);
+            let remote = outside.map(|other| {
+                boundary_temperature(
+                    other,
+                    n_local,
+                    all_caches,
+                    coord_to_slot,
+                    temp_curr,
+                    world,
+                    state,
+                    materials,
+                )
+            });
+            let (n_props, t_neighbor) = remote.as_ref().map_or_else(
+                || {
+                    let n_idx = n_local.to_index();
+                    (&props_arr[n_idx], curr_chunk[n_idx])
+                },
+                |(props, t)| (props, *t),
             );
-
-            // Fourier conduction across non-vacuum interfaces using harmonic mean conductivity.
-            if n_props.phase != VoxelPhase::Vacuum {
+            let crossed_boundary = outside.is_some();
+            let delta_k = t_neighbor - t_self;
+            if n_props.phase != VoxelPhase::Vacuum && delta_k != 0.0 {
                 let k_eff = harmonic_mean_conductivity(
                     f64::from(p_self.thermal_conductivity),
                     f64::from(n_props.thermal_conductivity),
                 );
                 if k_eff > 0.0 {
-                    let q_cond = k_eff * (t_neighbor - t_self) / VOXEL_LENGTH_M;
+                    let q_cond = k_eff * delta_k / VOXEL_LENGTH_M;
                     let de_cond = q_cond * dt_sub;
                     if de_cond != 0.0 {
                         net_energy_j += de_cond;
@@ -1090,9 +1241,9 @@ fn step_chunk_conduction_radiation(
             }
 
             // Stefan-Boltzmann radiation with surrounding gas-band absorption.
-            if radiation_enabled {
+            if radiation_enabled && p_self.radiates_through != n_props.radiates_through {
                 let (rad_net, rad_env, rad_crossed) =
-                    evaluate_face_radiation(p_self, t_self, n_props, t_neighbor, t_env_k, dt_sub);
+                    evaluate_face_radiation(p_self, t_self, *n_props, t_neighbor, t_env_k, dt_sub);
                 if rad_net != 0.0 || rad_env != 0.0 {
                     net_energy_j += rad_net;
                     radiated_j += rad_env;
@@ -1219,67 +1370,45 @@ fn surface_to_env_radiation_j(
     raw.clamp(-max_transfer, max_transfer)
 }
 
-#[allow(clippy::too_many_arguments)]
-fn lookup_neighbor_thermal(
+// The slot for the centre chunk is already known. Only exterior
+// faces need a lookup in the active set or the surrounding world.
+fn face_neighbor(
     coord: ChunkCoord,
     local: LocalPos,
     dir: Direction,
+) -> (LocalPos, Option<ChunkCoord>) {
+    let (next, crossed) = step_face(local, dir);
+    (next, crossed.then(|| adjacent_chunk(coord, dir)))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn boundary_temperature(
+    coord: ChunkCoord,
+    local: LocalPos,
     all_caches: &[&ChunkThermalCache],
     coord_to_slot: &FxHashMap<ChunkCoord, usize>,
     temp_curr: &[Vec<f64>],
     world: &VoxelWorld,
     state: &ThermalState,
     materials: &MaterialRegistry,
-) -> (ThermalProps, f64, bool) {
-    let (dx, dy, dz) = dir.offset();
-    let nx = i32::from(local.x) + dx;
-    let ny = i32::from(local.y) + dy;
-    let nz = i32::from(local.z) + dz;
-
-    if (0..CHUNK_SIZE_I32).contains(&nx)
-        && (0..CHUNK_SIZE_I32).contains(&ny)
-        && (0..CHUNK_SIZE_I32).contains(&nz)
-    {
-        let n_local = local_from_i32_wrapped(nx, ny, nz);
-        let n_idx = n_local.to_index();
-        let slot = coord_to_slot[&coord];
-        return (
-            all_caches[slot].props()[n_idx],
-            temp_curr[slot][n_idx],
-            false,
-        );
+) -> (ThermalProps, f64) {
+    if let Some(&slot) = coord_to_slot.get(&coord) {
+        let idx = local.to_index();
+        return (all_caches[slot].props()[idx], temp_curr[slot][idx]);
     }
-
-    let n_coord = ChunkCoord {
-        x: coord.x + dx,
-        y: coord.y + dy,
-        z: coord.z + dz,
-    };
-    let n_local = local_from_i32_wrapped(nx, ny, nz);
-    let n_idx = n_local.to_index();
-
-    if let Some(&n_slot) = coord_to_slot.get(&n_coord) {
-        return (
-            all_caches[n_slot].props()[n_idx],
-            temp_curr[n_slot][n_idx],
-            true,
-        );
-    }
-
-    let Some(n_chunk) = world.get_chunk(n_coord) else {
+    let Some(chunk) = world.get_chunk(coord) else {
         return (
             ThermalProps {
                 radiates_through: true,
                 ..ThermalProps::default()
             },
             0.0,
-            true,
         );
     };
-    let voxel = n_chunk.get(n_local);
-    let n_props = thermal_props_for_voxel(&voxel, state, n_coord, n_local, materials);
-    let n_temp = voxel_exact_temperature_k(&voxel, state, n_coord, n_local, materials);
-    (n_props, n_temp, true)
+    let voxel = chunk.get(local);
+    let props = thermal_props_for_voxel(&voxel, state, coord, local, materials);
+    let t = state.temperature_with_capacity(&voxel, coord, local, props.heat_capacity_j_per_k);
+    (props, t)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1315,39 +1444,29 @@ fn chunk_min_stable_dt(
         let local = LocalPos::from_index(idx);
         let mut sum_k_eff = 0.0f64;
         for dir in Direction::all() {
-            let (dx, dy, dz) = dir.offset();
-            let nx = i32::from(local.x) + dx;
-            let ny = i32::from(local.y) + dy;
-            let nz = i32::from(local.z) + dz;
-            let k_neighbor = if (0..CHUNK_SIZE_I32).contains(&nx)
-                && (0..CHUNK_SIZE_I32).contains(&ny)
-                && (0..CHUNK_SIZE_I32).contains(&nz)
-            {
-                let n_idx = local_from_i32_wrapped(nx, ny, nz).to_index();
-                f64::from(props_arr[n_idx].thermal_conductivity)
-            } else {
-                let n_coord = ChunkCoord {
-                    x: coord.x + dx,
-                    y: coord.y + dy,
-                    z: coord.z + dz,
-                };
-                let n_local = local_from_i32_wrapped(nx, ny, nz);
-                if let Some(&n_slot) = coord_to_slot.get(&n_coord) {
-                    f64::from(all_caches[n_slot].props()[n_local.to_index()].thermal_conductivity)
-                } else if let Some(n_chunk) = world.get_chunk(n_coord) {
-                    let v = n_chunk.get(n_local);
-                    f64::from(
-                        thermal_props_for_voxel(&v, state, n_coord, n_local, materials)
-                            .thermal_conductivity,
-                    )
-                } else {
-                    0.0
-                }
-            };
+            let (n_local, outside) = face_neighbor(coord, local, dir);
+            let k_neighbor = outside.map_or_else(
+                || f64::from(props_arr[n_local.to_index()].thermal_conductivity),
+                |n_coord| {
+                    if let Some(&n_slot) = coord_to_slot.get(&n_coord) {
+                        f64::from(
+                            all_caches[n_slot].props()[n_local.to_index()].thermal_conductivity,
+                        )
+                    } else if let Some(n_chunk) = world.get_chunk(n_coord) {
+                        let v = n_chunk.get(n_local);
+                        f64::from(
+                            thermal_props_for_voxel(&v, state, n_coord, n_local, materials)
+                                .thermal_conductivity,
+                        )
+                    } else {
+                        0.0
+                    }
+                },
+            );
             sum_k_eff += harmonic_mean_conductivity(k_self, k_neighbor);
         }
         if sum_k_eff > 0.0 {
-            let dt_iface = 0.9 * p.heat_capacity_j_per_k / sum_k_eff;
+            let dt_iface = INTERFACE_SAFETY_FACTOR * p.heat_capacity_j_per_k / sum_k_eff;
             if dt_iface < min_dt {
                 min_dt = dt_iface;
             }
@@ -1386,7 +1505,7 @@ fn run_radial_convection(
             .par_iter()
             .filter_map(|&coord| {
                 let (down, g_local) = chunk_radial_gravity(config.gravity, coord)?;
-                let up = opposite_direction(down);
+                let up = down.opposite();
                 let swaps = collect_chunk_convection_swaps(
                     world, state, coord, up, g_local, materials, config,
                 );
@@ -1467,7 +1586,32 @@ fn collect_chunk_convection_swaps(
     let Some(chunk) = world.get_chunk(coord) else {
         return Vec::new();
     };
-    let (ux, uy, uz) = up_dir.offset();
+    let Some(ext) = chunk.ext.as_deref() else {
+        return Vec::new();
+    };
+    // Every active chunk was checked before conduction. A swap in an
+    // earlier checkerboard group evicts both caches, so only intact local
+    // data can be reused. Neighbours may be outside the active set.
+    let cached = state.chunk_props(coord);
+    let remainders = state.remainders(coord);
+    let parcel = |source: &ChunkData, local: LocalPos| {
+        let at = source.coord();
+        let index = local.to_index();
+        if at == coord
+            && let Some(props) = cached
+        {
+            let p = &props[index];
+            if p.phase != VoxelPhase::Vacuum {
+                let t = exact_kelvin(
+                    source.temperature_kelvin(local),
+                    remainders.map_or(0.0, |energy| energy[index]),
+                    p.heat_capacity_j_per_k,
+                );
+                return (p.phase, p.species, t);
+            }
+        }
+        thermal_parcel(&source.get(local), state, at, local, materials)
+    };
     let mut rng = chunk_rng(config.world_seed, coord, config.tick, SimSalt::Convection);
     let mut swaps = Vec::new();
     let mut used = vec![false; CHUNK_VOLUME];
@@ -1479,7 +1623,7 @@ fn collect_chunk_convection_swaps(
     for parity_step in 0..2u8 {
         let target_parity = start_parity ^ parity_step;
         for index in 0..CHUNK_VOLUME {
-            if used[index] {
+            if ext.fluid_level[index] == 0 || chunk.material[index] != 0 || used[index] {
                 continue;
             }
             let local = LocalPos::from_index(index);
@@ -1492,40 +1636,26 @@ fn collect_chunk_convection_swaps(
                 continue;
             }
 
-            let lower = chunk.get(local);
-            let (phase_low, spec_low) =
-                effective_voxel_phase(&lower, state, coord, local, materials);
+            let (upper_local, outside) = face_neighbor(coord, local, up_dir);
+            let upper_chunk = if let Some(neighbour) = outside {
+                let Some(other) = world.get_chunk(neighbour) else {
+                    continue;
+                };
+                other
+            } else {
+                if used[upper_local.to_index()] {
+                    continue;
+                }
+                chunk
+            };
+            let (phase_low, spec_low, t_low) = parcel(chunk, local);
             if !matches!(phase_low, VoxelPhase::Liquid | VoxelPhase::Gas) || spec_low == 0 {
                 continue;
             }
-
-            let lower_pos = coord.to_world_pos(local);
-            let upper_pos = WorldPos {
-                x: lower_pos.x + i64::from(ux),
-                y: lower_pos.y + i64::from(uy),
-                z: lower_pos.z + i64::from(uz),
-            };
-            let (upper_coord, upper_local) = upper_pos.to_chunk_and_local();
-            if upper_coord == coord && used[upper_local.to_index()] {
+            let (phase_high, spec_high, t_high) = parcel(upper_chunk, upper_local);
+            if spec_high != spec_low || phase_high != phase_low || t_low - t_high <= threshold {
                 continue;
             }
-            let Some(upper_chunk) = world.get_chunk(upper_coord) else {
-                continue;
-            };
-            let upper = upper_chunk.get(upper_local);
-            let (phase_high, spec_high) =
-                effective_voxel_phase(&upper, state, upper_coord, upper_local, materials);
-            if spec_high != spec_low || phase_high != phase_low {
-                continue;
-            }
-
-            let t_low = voxel_exact_temperature_k(&lower, state, coord, local, materials);
-            let t_high =
-                voxel_exact_temperature_k(&upper, state, upper_coord, upper_local, materials);
-            if t_low - t_high <= threshold {
-                continue;
-            }
-
             let def = &materials[spec_low];
             let p_swap = rayleigh_swap_probability(
                 t_low,
@@ -1536,9 +1666,12 @@ fn collect_chunk_convection_swaps(
                 config.dt_seconds,
             );
             if p_swap > 0.0 && next_unit_f32(&mut rng) < p_swap {
-                swaps.push((lower_pos, upper_pos));
+                swaps.push((
+                    coord.to_world_pos(local),
+                    upper_chunk.coord().to_world_pos(upper_local),
+                ));
                 used[index] = true;
-                if upper_coord == coord {
+                if outside.is_none() {
                     used[upper_local.to_index()] = true;
                 }
             }
@@ -1564,13 +1697,37 @@ fn build_chunk_thermal_cache(
     ]
     .into_boxed_slice();
     let mut non_vacuum_indices = Vec::new();
-
+    let mut min_capacity_over_k = f64::INFINITY;
+    // Without phase or mass overrides the three occupancy fields fully
+    // determine the properties, including the gas absorption spectrum.
+    let no_overrides = !state.mass_remainder_kg.contains_key(&coord)
+        && !state.vapor_voxels.contains_key(&coord)
+        && !state.condensed_voxels.contains_key(&coord);
+    let mut previous = None;
     for index in 0..CHUNK_VOLUME {
-        let local = LocalPos::from_index(index);
-        let voxel = chunk.get(local);
-        let entry = thermal_props_for_voxel(&voxel, state, coord, local, materials);
+        let fluid = chunk
+            .ext
+            .as_deref()
+            .map(|ext| (ext.fluid_type[index], ext.fluid_level[index]));
+        let key = (chunk.material[index], fluid);
+        let entry = if let Some((prev, entry)) = previous
+            && prev == key
+        {
+            entry
+        } else {
+            let local = LocalPos::from_index(index);
+            let entry = thermal_props_for_voxel(&chunk.get(local), state, coord, local, materials);
+            if no_overrides {
+                previous = Some((key, entry));
+            }
+            entry
+        };
         if entry.phase != VoxelPhase::Vacuum {
             non_vacuum_indices.push(u16::try_from(index).expect("CHUNK_VOLUME fits u16"));
+            if entry.thermal_conductivity > 0.0 {
+                min_capacity_over_k = min_capacity_over_k
+                    .min(entry.heat_capacity_j_per_k / f64::from(entry.thermal_conductivity));
+            }
         }
         props[index] = entry;
     }
@@ -1579,17 +1736,23 @@ fn build_chunk_thermal_cache(
         .try_into()
         .expect("boxed slice has exact CHUNK_VOLUME length");
 
+    // Each face has harmonic conductivity 2 k k' / (k + k') <= 2 k.
+    // Bound the sum over all six faces without assuming a neighbour material.
+    let stable_step_s = min_capacity_over_k
+        * (FTCS_3D_SAFETY_FACTOR * VOXEL_LENGTH_M * VOXEL_LENGTH_M)
+            .min(INTERFACE_SAFETY_FACTOR / (6.0 * 2.0));
     ChunkThermalCache {
         props: boxed_array,
         non_vacuum_indices,
+        stable_step_s,
         fingerprint,
     }
 }
 
-/// Fast content fingerprint of material/fluid occupancy and phase overrides for cache invalidation.
+/// Fingerprint of material/fluid occupancy. Phase and mass edits evict the cache directly.
 ///
 /// Intentionally excludes temperature and pressure so pure thermal ticks reuse the `SoA` cache.
-fn chunk_material_fingerprint(chunk: &ChunkData, state: &ThermalState) -> u64 {
+fn chunk_material_fingerprint(chunk: &ChunkData) -> u64 {
     const FNV_OFFSET: u64 = 0xCBF2_9CE4_8422_2325;
     const FNV_PRIME: u64 = 0x0000_0100_0000_01B3;
 
@@ -1623,46 +1786,7 @@ fn chunk_material_fingerprint(chunk: &ChunkData, state: &ThermalState) -> u64 {
         }
     }
 
-    let coord = chunk.coord();
-    if let Some(vapors) = state.vapor_voxels.get(&coord) {
-        let mut sum = 0u64;
-        for &pos in vapors {
-            sum = sum.wrapping_add((pos.to_index() as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15));
-        }
-        hash ^= sum ^ (vapors.len() as u64);
-        hash = hash.wrapping_mul(FNV_PRIME);
-    }
-    if let Some(condensed) = state.condensed_voxels.get(&coord) {
-        let mut sum = 0u64;
-        for &pos in condensed {
-            sum = sum.wrapping_add((pos.to_index() as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9));
-        }
-        hash ^= sum ^ ((condensed.len() as u64) << 16);
-        hash = hash.wrapping_mul(FNV_PRIME);
-    }
-    if let Some(rems) = state.mass_remainder_kg.get(&coord) {
-        let mut sum = 0u64;
-        for (&pos, &kg) in rems {
-            sum = sum.wrapping_add(
-                (pos.to_index() as u64).wrapping_mul(0x94D0_49BB_1331_11EB) ^ kg.to_bits(),
-            );
-        }
-        hash ^= sum ^ ((rems.len() as u64) << 32);
-        hash = hash.wrapping_mul(FNV_PRIME);
-    }
-
     hash
-}
-
-const fn opposite_direction(dir: Direction) -> Direction {
-    match dir {
-        Direction::PosX => Direction::NegX,
-        Direction::NegX => Direction::PosX,
-        Direction::PosY => Direction::NegY,
-        Direction::NegY => Direction::PosY,
-        Direction::PosZ => Direction::NegZ,
-        Direction::NegZ => Direction::PosZ,
-    }
 }
 
 const fn direction_bit(dir: Direction) -> u8 {
@@ -1685,14 +1809,6 @@ pub fn thermal_diffusivity_m2_s(def: &MaterialDef) -> f64 {
     } else {
         0.0
     }
-}
-
-fn local_from_i32_wrapped(x: i32, y: i32, z: i32) -> LocalPos {
-    LocalPos::new(
-        u8::try_from(x.rem_euclid(CHUNK_SIZE_I32)).expect("wrapped x in 0..32"),
-        u8::try_from(y.rem_euclid(CHUNK_SIZE_I32)).expect("wrapped y in 0..32"),
-        u8::try_from(z.rem_euclid(CHUNK_SIZE_I32)).expect("wrapped z in 0..32"),
-    )
 }
 
 #[allow(clippy::cast_possible_truncation)]

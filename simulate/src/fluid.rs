@@ -24,7 +24,7 @@ use cosmos_core::voxel::{
 };
 use cosmos_voxel::{ChunkData, VoxelWorld};
 
-use crate::active::{sort_chunks_morton, world_pos_morton_code};
+use crate::active::{adjacent_chunk, sort_chunks_morton, step_face, world_pos_morton_code};
 use crate::phase::MOLAR_GAS_CONSTANT;
 use crate::thermal::{GRAVITATIONAL_CONSTANT, GravityField, MICROGRAVITY_THRESHOLD_M_S2};
 
@@ -426,47 +426,23 @@ const fn neighbor_pos(pos: WorldPos, dir: Direction) -> WorldPos {
 }
 
 fn fetch_face_neighbors(world: &VoxelWorld, coord: ChunkCoord) -> [Option<&ChunkData>; 6] {
-    Direction::all().map(|dir| {
-        let (dx, dy, dz) = dir.offset();
-        world.get_chunk(ChunkCoord {
-            x: coord.x + dx,
-            y: coord.y + dy,
-            z: coord.z + dz,
-        })
-    })
+    Direction::all().map(|dir| world.get_chunk(adjacent_chunk(coord, dir)))
 }
 
 // Use the same wrapping and face order for voxel and pressure stencils.
 fn face_sample<T>(
-    mut local: LocalPos,
+    local: LocalPos,
     dir: Direction,
     neighbor: Option<&ChunkData>,
     inside: impl FnOnce(LocalPos) -> Option<T>,
     outside: impl FnOnce(Voxel) -> Option<T>,
 ) -> Option<T> {
-    #[allow(clippy::cast_possible_truncation)]
-    const MAX_LOCAL: u8 = (CHUNK_SIZE - 1) as u8;
-    let (axis, positive) = match dir {
-        Direction::PosX => (&mut local.x, true),
-        Direction::NegX => (&mut local.x, false),
-        Direction::PosY => (&mut local.y, true),
-        Direction::NegY => (&mut local.y, false),
-        Direction::PosZ => (&mut local.z, true),
-        Direction::NegZ => (&mut local.z, false),
-    };
-    match (*axis, positive) {
-        (MAX_LOCAL, true) => *axis = 0,
-        (0, false) => *axis = MAX_LOCAL,
-        (_, true) => {
-            *axis += 1;
-            return inside(local);
-        }
-        (_, false) => {
-            *axis -= 1;
-            return inside(local);
-        }
+    let (at, crossed) = step_face(local, dir);
+    if crossed {
+        outside(neighbor?.get(at))
+    } else {
+        inside(at)
     }
-    outside(neighbor?.get(local))
 }
 
 fn neighbor_voxel_fast(
@@ -1268,6 +1244,7 @@ fn step_gas(
             let Some(chunk) = world.get_chunk(coord).filter(|c| c.ext.is_some()) else {
                 return plan;
             };
+            let mut min_pressure_pa = f32::INFINITY;
             let samples: Vec<_> = (0..CHUNK_VOLUME)
                 .map(|index| {
                     let local = LocalPos::from_index(index);
@@ -1281,10 +1258,19 @@ fn step_gas(
                             sample.source = is_gas_voxel(voxel, sample.species, materials);
                         }
                     }
+                    min_pressure_pa = min_pressure_pa.min(sample.pressure_pa);
                     Some(sample)
                 })
                 .collect();
-            plan.transfers = gas_transfers(world, coord, &samples, materials, config, tick);
+            plan.transfers = gas_transfers(
+                world,
+                coord,
+                &samples,
+                min_pressure_pa,
+                materials,
+                config,
+                tick,
+            );
             plan
         })
         .collect();
@@ -1317,6 +1303,7 @@ fn gas_transfers(
     world: &VoxelWorld,
     coord: ChunkCoord,
     samples: &[Option<PressureSample>],
+    min_pressure_pa: f32,
     materials: &MaterialRegistry,
     config: FluidStepConfig,
     tick: u64,
@@ -1346,6 +1333,15 @@ fn gas_transfers(
         // hydrostatic equilibrium instead of churning active chunks forever.
         let p_per_unit = p_self / f64::from(cell.level);
         let min_delta_p = (p_per_unit * 2.0).max(p_self * 0.05).max(16.0);
+        // Even the least pressurised cell cannot accept gas below this
+        // gradient. A boundary source can still discharge across the seam.
+        if p_self - f64::from(min_pressure_pa) <= min_delta_p
+            && [local.x, local.y, local.z]
+                .into_iter()
+                .all(|v| v > 0 && usize::from(v) < CHUNK_SIZE - 1)
+        {
+            continue;
+        }
 
         let pos = coord.to_world_pos(local);
         let mut targets: Vec<(WorldPos, f64, usize)> = Vec::new();
@@ -1541,6 +1537,36 @@ mod tests {
         assert_eq!(stats.gas_pressure_updates, 1);
         assert_eq!(stats.gas_transfers, 0);
         assert_eq!(compressed.fluid_level, hot.fluid_level);
+    }
+
+    #[test]
+    fn a_uniform_source_chunk_can_still_vent_across_a_seam() {
+        let materials = test_materials();
+        let air = materials.id_of("air").expect("air");
+        let mut world = VoxelWorld::new();
+        let source = WorldPos { x: -1, y: 7, z: 8 };
+        let target = WorldPos { x: 0, ..source };
+        let coord = source.to_chunk_and_local().0;
+        // Every non-solid cell inside this chunk has the source pressure.
+        // Only the vacuum across the positive X face can accept gas.
+        world
+            .get_or_create_chunk(coord)
+            .material
+            .fill(materials.id_of("stone").expect("stone"));
+        let _ = world.get_or_create_chunk(target.to_chunk_and_local().0);
+        let _ = world.set_voxel(source, Voxel::VACUUM.with_fluid(air, 128));
+        let stats = step_fluid(
+            &mut world,
+            &[coord],
+            &materials,
+            FluidStepConfig::default(),
+            1,
+        );
+        assert_eq!(stats.gas_transfers, 1);
+        let remaining = world.get_voxel(source).fluid_level;
+        let received = world.get_voxel(target).fluid_level;
+        assert!(received > 0);
+        assert_eq!(remaining + received, 128);
     }
 
     #[test]

@@ -137,6 +137,9 @@ impl Params {
     const DYNAMIC_BODIES: u32 = 2;
     const SUBMERGED: u32 = 4;
     const LIGHTING_HISTORY: u32 = 8;
+    const INTERLEAVED_ROWS: u32 = 16;
+    const WIDE_INTERFACE: u32 = 32;
+    const MIN_LIGHT_SAMPLES: u32 = 64;
 
     pub(crate) fn for_reference(
         width: u32,
@@ -1034,6 +1037,7 @@ impl GraphTextures {
 
 #[derive(Debug)]
 struct GraphPipelines {
+    interaction_probe: wgpu::ComputePipeline,
     raymarch: [wgpu::ComputePipeline; 2],
     raymarch_layout: wgpu::BindGroupLayout,
     shadow: wgpu::ComputePipeline,
@@ -1138,6 +1142,13 @@ impl GraphPipelines {
                 storage_buffer_entry(18, true),
             ],
         });
+        let interaction_probe = make_pipeline_entry(
+            device,
+            "graph interaction probe",
+            &raymarch_layout,
+            &raymarch_shader,
+            "update_interaction_probe",
+        );
         let raymarch = make_medium_pipelines(
             device,
             "graph raymarch",
@@ -1322,12 +1333,13 @@ impl GraphPipelines {
                     storage_buffer_entry(18, true),
                 ],
             });
-        let gi_temporal = make_pipeline_entry(
+        let gi_temporal = make_pipeline_with_constants(
             device,
             "graph gi_temporal",
             &gi_temporal_layout,
             &gi_shader,
             "main_temporal",
+            &[("CACHE_MIXED_LEAVES", 1.0)],
         );
         let gi_temporal_reproject = make_pipeline_entry(
             device,
@@ -1362,12 +1374,13 @@ impl GraphPipelines {
                 storage_buffer_entry(18, true),
             ],
         });
-        let gi_spatial = make_pipeline_entry(
+        let gi_spatial = make_pipeline_with_constants(
             device,
             "graph gi_spatial",
             &gi_spatial_layout,
             &gi_shader,
             "main_spatial",
+            &[("CACHE_MIXED_LEAVES", 1.0)],
         );
 
         let reflect_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -1634,6 +1647,7 @@ impl GraphPipelines {
         );
 
         Self {
+            interaction_probe,
             raymarch,
             raymarch_layout,
             shadow,
@@ -2478,13 +2492,35 @@ impl ComputePresenter {
         self.history_valid && !self.pending_history_reset && !self.lighting_changed
     }
 
+    const fn interleaved_rows(&self) -> bool {
+        // Halfway from full sampling to the floor, refresh one cell per
+        // 2×2 group. Reprojection needs a complete group on the GI grid.
+        self.reuse_lighting()
+            && self.sampling_budget_scale
+                <= f32::midpoint(1.0, DynamicResolutionController::MIN_SAMPLING)
+            && self.render_width >= 4
+            && self.render_height >= 4
+    }
+
+    const fn minimum_light_samples(&self) -> bool {
+        // A row of the staggered grid needs four half-resolution columns.
+        self.interleaved_rows()
+            && self.sampling_budget_scale <= DynamicResolutionController::MIN_SAMPLING
+            && self.render_width >= 8
+    }
+
+    const fn wide_interface(&self) -> bool {
+        self.sampling_budget_scale <= DynamicResolutionController::MIN_SAMPLING
+            && self.quality.reflection_bounces > 1
+    }
+
     fn build_params(&self) -> Params {
         let jitter = self.current_jitter(self.preset);
         Params {
             preset: self.preset,
             frame_index: self.frame_index,
             shadow_taps: self.effective_shadow_taps(),
-            // One ray pair per quad is always retained. Spread the remainder
+            // Retain one ray pair per group. Spread the remainder
             // across tiles so recovering a little headroom cannot double the
             // cost of all surface and submerged transport at once.
             water_pair_fraction: self.water_pair_fraction(),
@@ -2514,7 +2550,10 @@ impl ComputePresenter {
             scene_flags: (u32::from(self.target_voxel.is_some()) * Params::SELECTION)
                 | (u32::from(self.dynamic_bodies.active_body_count() > 0) * Params::DYNAMIC_BODIES)
                 | (u32::from(self.submerged) * Params::SUBMERGED)
-                | (u32::from(self.reuse_lighting()) * Params::LIGHTING_HISTORY),
+                | (u32::from(self.reuse_lighting()) * Params::LIGHTING_HISTORY)
+                | (u32::from(self.interleaved_rows()) * Params::INTERLEAVED_ROWS)
+                | (u32::from(self.wide_interface()) * Params::WIDE_INTERFACE)
+                | (u32::from(self.minimum_light_samples()) * Params::MIN_LIGHT_SAMPLES),
             ..self.scene_params(self.render_width, self.render_height, self.exposure)
         }
     }
@@ -2785,7 +2824,9 @@ impl ComputePresenter {
         }
         self.apply_render_scale(device, control.render_scale);
         self.sharpen_strength = control.sharpen_strength;
-        self.sampling_budget_scale = control.sampling_budget_scale.clamp(0.5, 1.0);
+        self.sampling_budget_scale = control
+            .sampling_budget_scale
+            .clamp(DynamicResolutionController::MIN_SAMPLING, 1.0);
         if control.reset_history {
             self.reset_temporal_history();
         }
@@ -3523,7 +3564,7 @@ impl ComputePresenter {
         &self,
         encoder: &mut wgpu::CommandEncoder,
         timestamp_writes: Option<wgpu::ComputePassTimestampWrites<'_>>,
-        extent: [u32; 2],
+        extent: Option<[u32; 2]>,
     ) {
         let bindings = self.graph_textures.bindings.scene[self.history_index]
             .as_ref()
@@ -3532,9 +3573,15 @@ impl ComputePresenter {
             label: Some("raymarch"),
             timestamp_writes,
         });
-        pass.set_pipeline(&self.graph_pipelines.raymarch[usize::from(self.submerged)]);
+        // The unjittered interaction ray crosses whole voxels. Keep
+        // its traversal out of the kernel that shades every pixel.
+        pass.set_pipeline(&self.graph_pipelines.interaction_probe);
         pass.set_bind_group(0, &bindings.raymarch, &[]);
-        pass.dispatch_workgroups(extent[0].div_ceil(8), extent[1].div_ceil(8), 1);
+        pass.dispatch_workgroups(1, 1, 1);
+        if let Some([width, height]) = extent {
+            pass.set_pipeline(&self.graph_pipelines.raymarch[usize::from(self.submerged)]);
+            pass.dispatch_workgroups(width.div_ceil(8), height.div_ceil(8), 1);
+        }
     }
 
     fn clear_probe(&self, queue: &wgpu::Queue) {
@@ -3570,20 +3617,30 @@ impl ComputePresenter {
         let light_table_changed =
             self.light_table
                 .sync_local(device, queue, &self.cached_palette, self.sun_dir, solar);
-        let spatial_taps = if self.quality.shadow_taps >= 8 { 5 } else { 3 };
+        let reduced = self.minimum_light_samples();
+        let spatial_taps = if self.quality.shadow_taps >= 8 && !reduced {
+            5
+        } else {
+            3
+        };
         let truncated = u32::from(self.light_table.is_truncated());
         let changed_u32 = u32::from(light_table_changed);
         let di_stride = self.graph_textures.allocated_width;
         let gi_stride = (self.graph_textures.allocated_width / 2).max(1);
-        // Parameters change only when a pool grows, a tier changes or
-        // the set of light sources changes. The sun itself lives in the table.
+        // The sun itself lives in the table. Only changes to the reservoir
+        // layout, light set or sample count require new parameters.
         let di = RestirParams {
             mode: 0,
             spatial_taps,
             reservoir_stride: di_stride,
             light_table_changed: changed_u32,
             max_temporal_m: DEFAULT_DI_MAX_TEMPORAL_M,
-            initial_candidates: DEFAULT_DI_INITIAL_CANDIDATES,
+            // Halve the four steady-state candidates at the sampling floor.
+            initial_candidates: if reduced {
+                2
+            } else {
+                DEFAULT_DI_INITIAL_CANDIDATES
+            },
             light_table_truncated: truncated,
             pad0: 0,
         };
@@ -3881,7 +3938,7 @@ impl ComputePresenter {
             self.encode_raymarch(
                 encoder,
                 timestamp_writes,
-                [self.render_width, self.render_height],
+                Some([self.render_width, self.render_height]),
             );
         }
 
@@ -3950,8 +4007,14 @@ impl ComputePresenter {
         let shade_air =
             lighting.is_some() || !self.submerged || self.graph_textures.lighting_pending;
         let paired = self.water_pair_fraction() > 0.0;
-        // Each lane owns a 2×2 quad within a 16×8 tile.
-        let interface_tiles = (extents.full.0.div_ceil(2), extents.full.1);
+        // Four rows of 2×3 groups cover twelve pixels instead of eight.
+        // Keep 2×2 groups for the underwater bed and dispersive exit rays.
+        let quads = (extents.full.0.div_ceil(2), extents.full.1);
+        let interface_tiles = if self.wide_interface() {
+            (quads.0, (quads.1 * 2).div_ceil(3))
+        } else {
+            quads
+        };
         let water = |graph: &mut G, encoder: &mut wgpu::CommandEncoder| {
             let pipeline =
                 &self.graph_pipelines.water[usize::from(paired)][usize::from(self.submerged)];
@@ -3959,7 +4022,11 @@ impl ComputePresenter {
                 "water",
                 pipeline,
                 &bindings.water,
-                interface_tiles,
+                if self.submerged {
+                    quads
+                } else {
+                    interface_tiles
+                },
             );
         };
         if self.atmosphere.has_clouds() {
@@ -3995,19 +4062,16 @@ impl ComputePresenter {
         if self.submerged {
             water(graph, encoder);
         }
-        if let Some(pipeline) = &self.graph_pipelines.crystal {
-            // Four rows of 2x3 groups cover twelve pixels at the high
-            // tier's sampling floor. Other crystal tiles use water's 2x2 layout.
-            let tiles = if !paired && self.quality.reflection_bounces > 1 {
-                (interface_tiles.0, (interface_tiles.1 * 2).div_ceil(3))
-            } else {
-                interface_tiles
-            };
+        // Only connected terrain volumes form crystal boundaries. A
+        // crystal in a moving body uses the regular surface shader.
+        if self.light_table.has_crystals()
+            && let Some(pipeline) = &self.graph_pipelines.crystal
+        {
             graph.batch(encoder, "ice and glass").tiles(
                 "crystal",
                 pipeline,
                 &bindings.water,
-                tiles,
+                interface_tiles,
             );
         }
         let denoise_passes = self.effective_denoise_passes() as usize;
@@ -4113,11 +4177,16 @@ impl ComputePresenter {
         denoise_passes: usize,
         shade_air: bool,
     ) {
-        let (label, trace_extent) = if self.reuse_lighting() {
+        let pairs = (extents.half.0.div_ceil(2), extents.half.1);
+        let (label, trace_extent) = if self.minimum_light_samples() {
             (
-                "gi_temporal_checker",
-                (extents.half.0.div_ceil(2), extents.half.1),
+                "gi_temporal_staggered",
+                (pairs.0.div_ceil(2), pairs.1.div_ceil(2)),
             )
+        } else if self.interleaved_rows() {
+            ("gi_temporal_quarter", (pairs.0, pairs.1.div_ceil(2)))
+        } else if self.reuse_lighting() {
+            ("gi_temporal_checker", pairs)
         } else {
             ("gi_temporal", extents.half)
         };
@@ -4132,7 +4201,7 @@ impl ComputePresenter {
                 "gi_temporal_reproject",
                 &self.graph_pipelines.gi_temporal_reproject,
                 &bindings.gi_temporal_res,
-                trace_extent,
+                pairs,
             );
         }
         pass.tiles(
@@ -4339,9 +4408,7 @@ impl ComputePresenter {
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("interaction probe"),
         });
-        // Invocation (0,0) traces the centre ray. Other invocations in the
-        // first group only touch the next frame's scratch G-buffer.
-        self.encode_raymarch(&mut encoder, None, [1, 1]);
+        self.encode_raymarch(&mut encoder, None, None);
         self.submit_with_probe(queue, encoder)
     }
 }

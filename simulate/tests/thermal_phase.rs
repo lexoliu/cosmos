@@ -1126,6 +1126,7 @@ fn partial_phase_change_latent_heat_persists_on_chunk_data_across_state_reset() 
         &cc_table,
     );
     assert_eq!(report.melted_voxels, 1);
+    assert_eq!(fresh_state.take_melted(), [(pos, v)]);
     assert_eq!(reloaded_world.get_voxel(pos).material, 0);
     assert_eq!(reloaded_world.get_voxel(pos).fluid_type, water);
     assert_eq!(

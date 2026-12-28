@@ -11,6 +11,7 @@ use rayon::prelude::*;
 use rustc_hash::FxHashSet;
 
 use cosmos_core::coord::{CHUNK_VOLUME, ChunkCoord, LocalPos, WorldPos};
+use cosmos_core::direction::Direction;
 use cosmos_core::material::{MaterialRegistry, Phase};
 use cosmos_core::reaction::{Reaction, ReactionRegistry};
 use cosmos_core::voxel::{MaterialId, VACUUM_MATERIAL_ID, Voxel};
@@ -63,17 +64,29 @@ fn step_chemistry_inner(
     reactions: &ReactionRegistry,
     materials: Option<&MaterialRegistry>,
 ) -> ChemistryStepStats {
-    if active.is_empty() {
+    if active.is_empty() || reactions.is_empty() {
         return ChemistryStepStats::default();
     }
 
+    // Both sides of an interface must reach a reaction's minimum
+    // temperature. Exclude inert and cold voxels before reading neighbours.
+    let mut thresholds: Vec<f32> = Vec::new();
+    for reaction in reactions.iter() {
+        for id in [reaction.reactant_a, reaction.reactant_b] {
+            let index = usize::from(id);
+            if index >= thresholds.len() {
+                thresholds.resize(index + 1, f32::INFINITY);
+            }
+            thresholds[index] = thresholds[index].min(reaction.min_temp_k);
+        }
+    }
     let sorted_coords = sort_chunks_morton(active);
     let active_set: FxHashSet<ChunkCoord> = sorted_coords.iter().copied().collect();
 
     // Stage A (parallel): collect each 6-connected active interface exactly once.
     let per_chunk: Vec<Vec<ReactionCandidate>> = sorted_coords
         .par_iter()
-        .map(|&coord| collect_chunk_reactions(world, coord, &active_set, reactions))
+        .map(|&coord| collect_chunk_reactions(world, coord, &active_set, reactions, &thresholds))
         .collect();
 
     let mut candidates: Vec<ReactionCandidate> = per_chunk.into_iter().flatten().collect();
@@ -179,6 +192,7 @@ fn collect_chunk_reactions(
     coord: ChunkCoord,
     active_set: &FxHashSet<ChunkCoord>,
     reactions: &ReactionRegistry,
+    thresholds: &[f32],
 ) -> Vec<ReactionCandidate> {
     let mut matches = Vec::new();
     let Some(chunk) = world.get_chunk(coord) else {
@@ -202,51 +216,24 @@ fn collect_chunk_reactions(
         let local = LocalPos::from_index(index);
         let a = chunk.get(local);
         let species_a = voxel_chemical_species(a);
-        if species_a == VACUUM_MATERIAL_ID {
+        let Some(&threshold) = thresholds.get(usize::from(species_a)) else {
+            continue;
+        };
+        if a.temperature_kelvin() < threshold {
             continue;
         }
         let a_pos = coord.to_world_pos(local);
-
-        let mut neighbors = Vec::with_capacity(6);
-        neighbors.push(WorldPos {
-            x: a_pos.x + 1,
-            y: a_pos.y,
-            z: a_pos.z,
-        });
-        neighbors.push(WorldPos {
-            x: a_pos.x,
-            y: a_pos.y + 1,
-            z: a_pos.z,
-        });
-        neighbors.push(WorldPos {
-            x: a_pos.x,
-            y: a_pos.y,
-            z: a_pos.z + 1,
-        });
-
-        if local.x == 0 && check_west_seam {
-            neighbors.push(WorldPos {
-                x: a_pos.x - 1,
-                y: a_pos.y,
-                z: a_pos.z,
-            });
-        }
-        if local.y == 0 && check_down_seam {
-            neighbors.push(WorldPos {
-                x: a_pos.x,
-                y: a_pos.y - 1,
-                z: a_pos.z,
-            });
-        }
-        if local.z == 0 && check_north_seam {
-            neighbors.push(WorldPos {
-                x: a_pos.x,
-                y: a_pos.y,
-                z: a_pos.z - 1,
-            });
-        }
-
-        for b_pos in neighbors {
+        for dir in Direction::all() {
+            let owns_pair = match dir {
+                Direction::PosX | Direction::PosY | Direction::PosZ => true,
+                Direction::NegX => local.x == 0 && check_west_seam,
+                Direction::NegY => local.y == 0 && check_down_seam,
+                Direction::NegZ => local.z == 0 && check_north_seam,
+            };
+            if !owns_pair {
+                continue;
+            }
+            let b_pos = dir.surface_offset(a_pos, 0, 1, 0);
             let b = world.get_voxel(b_pos);
             let species_b = voxel_chemical_species(b);
             if species_b == VACUUM_MATERIAL_ID {
@@ -338,8 +325,7 @@ mod tests {
 
     use super::{step_chemistry, step_chemistry_with_materials};
 
-    #[test]
-    fn chemistry_applies_neighbor_reaction_and_heat_delta() {
+    fn chemistry_assets() -> (MaterialRegistry, ReactionRegistry) {
         let materials = MaterialRegistry::from_toml_str(include_str!(concat!(
             env!("CARGO_MANIFEST_DIR"),
             "/../assets/materials.toml"
@@ -353,6 +339,46 @@ mod tests {
             &materials,
         )
         .expect("parse reactions");
+        (materials, reactions)
+    }
+
+    #[test]
+    fn chemistry_checks_both_temperatures_at_a_shared_chunk_edge() {
+        let (materials, reactions) = chemistry_assets();
+        let sand = materials.id_of("sand").unwrap();
+        let lava = materials.id_of("lava").unwrap();
+        let threshold = reactions.find(sand, lava, f32::MAX).unwrap().min_temp_k;
+        let left = WorldPos { x: -1, y: 3, z: 2 };
+        let right = WorldPos { x: 0, ..left };
+        let coords = [left, right].map(|pos| pos.to_chunk_and_local().0);
+        let mut world = VoxelWorld::new();
+        let mut step = |a, b| {
+            world.set_voxel(left, Voxel::solid(sand).with_temperature_kelvin(a));
+            world.set_voxel(
+                right,
+                Voxel::VACUUM
+                    .with_fluid(lava, u8::MAX)
+                    .with_temperature_kelvin(b),
+            );
+            step_chemistry_with_materials(&mut world, &coords, &reactions, &materials)
+                .applied_reactions
+        };
+        assert_eq!(step(threshold - 1., threshold), 0);
+        assert_eq!(step(threshold, threshold - 1.), 0);
+        assert_eq!(step(threshold, threshold), 1);
+        assert_eq!(
+            world.get_voxel(left).material,
+            materials.id_of("glass").unwrap()
+        );
+        assert_eq!(
+            world.get_voxel(right).material,
+            materials.id_of("stone").unwrap()
+        );
+    }
+
+    #[test]
+    fn chemistry_applies_neighbor_reaction_and_heat_delta() {
+        let (materials, reactions) = chemistry_assets();
         let lava = materials.id_of("lava").expect("lava");
         let water = materials.id_of("water").expect("water");
         let stone = materials.id_of("stone").expect("stone");
@@ -390,19 +416,7 @@ mod tests {
 
     #[test]
     fn chemistry_handles_negative_cross_chunk_boundary_and_symmetric_products() {
-        let materials = MaterialRegistry::from_toml_str(include_str!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../assets/materials.toml"
-        )))
-        .expect("parse materials");
-        let reactions = ReactionRegistry::from_toml_str_with_materials(
-            include_str!(concat!(
-                env!("CARGO_MANIFEST_DIR"),
-                "/../assets/reactions.toml"
-            )),
-            &materials,
-        )
-        .expect("parse reactions");
+        let (materials, reactions) = chemistry_assets();
         let lava = materials.id_of("lava").expect("lava");
         let water = materials.id_of("water").expect("water");
         let stone = materials.id_of("stone").expect("stone");

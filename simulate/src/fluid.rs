@@ -204,29 +204,50 @@ pub fn ideal_gas_pressure_pa(
     p_pa.clamp(0.0, f64::from(MAX_ENCODABLE_PRESSURE_PASCAL)) as f32
 }
 
-/// Updates `voxel` pressure in place using the ideal-gas law when `voxel` holds a gas
-/// (or zeroes pressure when `voxel` is empty/vacuum). Returns `true` if pressure changed.
+/// Thermodynamic state for one pressure stencil. A missing sample is an
+/// impermeable cell. A vacuum has no species and can accept any gas.
+#[derive(Clone, Copy, Default)]
+struct PressureSample {
+    species: MaterialId,
+    level: u8,
+    pressure_pa: f32,
+    source: bool,
+}
+
+impl PressureSample {
+    // The ideal value is used on both sides of each gradient. Only the
+    // persistent voxel pressure is rounded to the storage resolution.
+    fn read(voxel: Voxel, materials: &MaterialRegistry) -> Option<Self> {
+        let Some(species) = voxel_fluid_species(voxel, materials) else {
+            return (voxel.material == VACUUM_MATERIAL_ID).then(Self::default);
+        };
+        let def = &materials[species];
+        Some(Self {
+            species,
+            level: voxel.fluid_level,
+            pressure_pa: ideal_gas_pressure_pa(
+                voxel.fluid_level,
+                def.density,
+                def.molar_mass,
+                voxel.temperature_kelvin(),
+            ),
+            source: is_gas_voxel(voxel, species, materials),
+        })
+    }
+
+    fn refresh(self, voxel: &mut Voxel) -> bool {
+        if !self.source && voxel.fluid_level != 0 {
+            return false;
+        }
+        let before = *voxel;
+        voxel.set_pressure_pascal(self.pressure_pa);
+        *voxel != before
+    }
+}
+
+/// Refreshes the stored pressure of gas or vacuum. Returns whether it changed.
 pub fn update_gas_pressure(voxel: &mut Voxel, materials: &MaterialRegistry) -> bool {
-    let old = voxel.pressure_pascal();
-    if voxel.material == VACUUM_MATERIAL_ID && voxel.fluid_level == 0 {
-        voxel.set_pressure_pascal(0.0);
-        return (voxel.pressure_pascal() - old).abs() > 0.0;
-    }
-    let Some(species) = voxel_fluid_species(*voxel, materials) else {
-        return false;
-    };
-    if !is_gas_voxel(*voxel, species, materials) {
-        return false;
-    }
-    let def = &materials[species];
-    let p_pa = ideal_gas_pressure_pa(
-        voxel.fluid_level,
-        def.density,
-        def.molar_mass,
-        voxel.temperature_kelvin(),
-    );
-    voxel.set_pressure_pascal(p_pa);
-    (voxel.pressure_pascal() - old).abs() > 0.0
+    PressureSample::read(*voxel, materials).is_some_and(|sample| sample.refresh(voxel))
 }
 
 /// Advances the unified radial fluid and ideal-gas solver by one tick.
@@ -285,10 +306,8 @@ pub fn step_fluid_with_wakes(
         };
 
     // 5. Ideal-gas pressure update (`P = n * R * T / V`) and pressure-gradient gas flow.
-    let mut gas_pressure_updates = refresh_all_gas_pressures(world, &sorted_coords, materials);
-    let gas_proposals = collect_gas_pressure_moves(world, &sorted_coords, materials, config, tick);
-    let (gas_transfers, post_gas_updates) = apply_gas_transfers(world, &gas_proposals, materials);
-    gas_pressure_updates += post_gas_updates;
+    let (gas_transfers, gas_pressure_updates) =
+        step_gas(world, &sorted_coords, materials, config, tick);
 
     let mut wakes: Vec<ChunkCoord> = cross_chunk_wakes.into_iter().collect();
     wakes.sort_unstable_by_key(|c| (c.x, c.y, c.z));
@@ -367,11 +386,8 @@ pub(crate) fn is_solid_blocker(voxel: Voxel, materials: &MaterialRegistry) -> bo
 
 /// Returns `true` if a fluid voxel of `species` behaves as a gas/plasma at its current `(T, P)`.
 #[allow(clippy::cast_possible_truncation)]
-pub(crate) fn is_gas_voxel(
-    voxel: Voxel,
-    species: MaterialId,
-    materials: &MaterialRegistry,
-) -> bool {
+#[must_use]
+pub fn is_gas_voxel(voxel: Voxel, species: MaterialId, materials: &MaterialRegistry) -> bool {
     let Some(def) = materials.get(species) else {
         return false;
     };
@@ -420,6 +436,39 @@ fn fetch_face_neighbors(world: &VoxelWorld, coord: ChunkCoord) -> [Option<&Chunk
     })
 }
 
+// Use the same wrapping and face order for voxel and pressure stencils.
+fn face_sample<T>(
+    mut local: LocalPos,
+    dir: Direction,
+    neighbor: Option<&ChunkData>,
+    inside: impl FnOnce(LocalPos) -> Option<T>,
+    outside: impl FnOnce(Voxel) -> Option<T>,
+) -> Option<T> {
+    #[allow(clippy::cast_possible_truncation)]
+    const MAX_LOCAL: u8 = (CHUNK_SIZE - 1) as u8;
+    let (axis, positive) = match dir {
+        Direction::PosX => (&mut local.x, true),
+        Direction::NegX => (&mut local.x, false),
+        Direction::PosY => (&mut local.y, true),
+        Direction::NegY => (&mut local.y, false),
+        Direction::PosZ => (&mut local.z, true),
+        Direction::NegZ => (&mut local.z, false),
+    };
+    match (*axis, positive) {
+        (MAX_LOCAL, true) => *axis = 0,
+        (0, false) => *axis = MAX_LOCAL,
+        (_, true) => {
+            *axis += 1;
+            return inside(local);
+        }
+        (_, false) => {
+            *axis -= 1;
+            return inside(local);
+        }
+    }
+    outside(neighbor?.get(local))
+}
+
 fn neighbor_voxel_fast(
     chunk: &ChunkData,
     neighbors: &[Option<&ChunkData>; 6],
@@ -427,52 +476,43 @@ fn neighbor_voxel_fast(
     dir: Direction,
     dir_idx: usize,
 ) -> Option<Voxel> {
-    #[allow(clippy::cast_possible_truncation)]
-    const MAX_LOCAL: u8 = (CHUNK_SIZE - 1) as u8;
-    match dir {
-        Direction::PosX => {
-            if local.x < MAX_LOCAL {
-                Some(chunk.get(LocalPos::new(local.x + 1, local.y, local.z)))
-            } else {
-                neighbors[dir_idx].map(|c| c.get(LocalPos::new(0, local.y, local.z)))
-            }
-        }
-        Direction::NegX => {
-            if local.x > 0 {
-                Some(chunk.get(LocalPos::new(local.x - 1, local.y, local.z)))
-            } else {
-                neighbors[dir_idx].map(|c| c.get(LocalPos::new(MAX_LOCAL, local.y, local.z)))
-            }
-        }
-        Direction::PosY => {
-            if local.y < MAX_LOCAL {
-                Some(chunk.get(LocalPos::new(local.x, local.y + 1, local.z)))
-            } else {
-                neighbors[dir_idx].map(|c| c.get(LocalPos::new(local.x, 0, local.z)))
-            }
-        }
-        Direction::NegY => {
-            if local.y > 0 {
-                Some(chunk.get(LocalPos::new(local.x, local.y - 1, local.z)))
-            } else {
-                neighbors[dir_idx].map(|c| c.get(LocalPos::new(local.x, MAX_LOCAL, local.z)))
-            }
-        }
-        Direction::PosZ => {
-            if local.z < MAX_LOCAL {
-                Some(chunk.get(LocalPos::new(local.x, local.y, local.z + 1)))
-            } else {
-                neighbors[dir_idx].map(|c| c.get(LocalPos::new(local.x, local.y, 0)))
-            }
-        }
-        Direction::NegZ => {
-            if local.z > 0 {
-                Some(chunk.get(LocalPos::new(local.x, local.y, local.z - 1)))
-            } else {
-                neighbors[dir_idx].map(|c| c.get(LocalPos::new(local.x, local.y, MAX_LOCAL)))
-            }
-        }
-    }
+    face_sample(
+        local,
+        dir,
+        neighbors[dir_idx],
+        |at| Some(chunk.get(at)),
+        Some,
+    )
+}
+
+fn liquid_cells<'a>(
+    chunk: &'a ChunkData,
+    materials: &'a MaterialRegistry,
+) -> impl Iterator<Item = (LocalPos, Voxel, MaterialId)> + 'a {
+    chunk.ext.as_deref().into_iter().flat_map(move |ext| {
+        ext.fluid_level
+            .iter()
+            .enumerate()
+            .filter_map(move |(index, &level)| {
+                if level == 0 {
+                    return None;
+                }
+                // Permanent gases cannot be liquid at any pressure supported by
+                // is_gas_voxel. Avoid decoding atmosphere on every liquid sweep.
+                let fluid = ext.fluid_type[index];
+                if fluid != VACUUM_MATERIAL_ID
+                    && materials
+                        .get(fluid)
+                        .is_some_and(|def| matches!(def.phase_at_293k, Phase::Gas | Phase::Plasma))
+                {
+                    return None;
+                }
+                let local = LocalPos::from_index(index);
+                let voxel = chunk.get(local);
+                let species = voxel_fluid_species(voxel, materials)?;
+                (!is_gas_voxel(voxel, species, materials)).then_some((local, voxel, species))
+            })
+    })
 }
 
 #[allow(clippy::cast_possible_truncation)]
@@ -600,24 +640,10 @@ fn collect_inward_liquid_moves(
             let Some(chunk) = world.get_chunk(coord) else {
                 return local_moves;
             };
-            let Some(ext) = chunk.ext.as_deref() else {
-                return local_moves;
-            };
             let neighbors = fetch_face_neighbors(world, coord);
             let mut rng = chunk_rng(config.world_seed, coord, tick, SimSalt::FluidFlow);
 
-            for (index, &level) in ext.fluid_level.iter().enumerate() {
-                if level == 0 {
-                    continue;
-                }
-                let local = LocalPos::from_index(index);
-                let voxel = chunk.get(local);
-                let Some(species) = voxel_fluid_species(voxel, materials) else {
-                    continue;
-                };
-                if is_gas_voxel(voxel, species, materials) {
-                    continue;
-                }
+            for (local, voxel, species) in liquid_cells(chunk, materials) {
                 let pos = coord.to_world_pos(local);
                 let g_local = local_gravity_m_s2(pos, config.gravity);
                 if g_local < MICROGRAVITY_THRESHOLD_M_S2 {
@@ -729,9 +755,6 @@ fn collect_lateral_liquid_equalizations(
             let Some(chunk) = world.get_chunk(coord) else {
                 return local_moves;
             };
-            let Some(ext) = chunk.ext.as_deref() else {
-                return local_moves;
-            };
             let neighbors = fetch_face_neighbors(world, coord);
             let mut rng = chunk_rng(
                 config.world_seed ^ 0xA5A5_5A5A_1234_5678,
@@ -740,19 +763,7 @@ fn collect_lateral_liquid_equalizations(
                 SimSalt::FluidFlow,
             );
 
-            for (index, &level) in ext.fluid_level.iter().enumerate() {
-                if level == 0 {
-                    continue;
-                }
-                let local = LocalPos::from_index(index);
-                let voxel = chunk.get(local);
-                let Some(species) = voxel_fluid_species(voxel, materials) else {
-                    continue;
-                };
-                if is_gas_voxel(voxel, species, materials) {
-                    continue;
-                }
-
+            for (local, voxel, species) in liquid_cells(chunk, materials) {
                 let pos = coord.to_world_pos(local);
                 let g_local = local_gravity_m_s2(pos, config.gravity);
                 if g_local < MICROGRAVITY_THRESHOLD_M_S2 {
@@ -760,7 +771,8 @@ fn collect_lateral_liquid_equalizations(
                 }
 
                 let r_self = radial_altitude_m(pos, config.gravity);
-                let phi_self = decode_liquid_fraction(level).mul_add(VOXEL_LENGTH_M, r_self);
+                let phi_self =
+                    decode_liquid_fraction(voxel.fluid_level).mul_add(VOXEL_LENGTH_M, r_self);
                 let mut targets: Vec<(WorldPos, f64, usize)> = Vec::new();
                 let mut sum_phi_neighbors = 0.0f64;
                 let mut total_free_cap = 0usize;
@@ -865,22 +877,8 @@ fn collect_density_swaps(
             let Some(chunk) = world.get_chunk(coord) else {
                 return local_swaps;
             };
-            let Some(ext) = chunk.ext.as_deref() else {
-                return local_swaps;
-            };
             let neighbors = fetch_face_neighbors(world, coord);
-            for (index, &level) in ext.fluid_level.iter().enumerate() {
-                if level == 0 {
-                    continue;
-                }
-                let local = LocalPos::from_index(index);
-                let voxel = chunk.get(local);
-                let Some(species) = voxel_fluid_species(voxel, materials) else {
-                    continue;
-                };
-                if is_gas_voxel(voxel, species, materials) {
-                    continue;
-                }
+            for (local, _, species) in liquid_cells(chunk, materials) {
                 let pos = coord.to_world_pos(local);
                 let g_local = local_gravity_m_s2(pos, config.gravity);
                 if g_local < MICROGRAVITY_THRESHOLD_M_S2 {
@@ -1055,22 +1053,7 @@ fn collect_equipotential_sets(
         let Some(chunk) = world.get_chunk(coord) else {
             continue;
         };
-        let Some(ext) = chunk.ext.as_deref() else {
-            continue;
-        };
-        for (index, &level) in ext.fluid_level.iter().enumerate() {
-            if level == 0 {
-                continue;
-            }
-            let local = LocalPos::from_index(index);
-            let start_voxel = chunk.get(local);
-            let Some(species) = voxel_fluid_species(start_voxel, materials) else {
-                continue;
-            };
-            if is_gas_voxel(start_voxel, species, materials) {
-                continue;
-            }
-
+        for (local, _, species) in liquid_cells(chunk, materials) {
             let start = coord.to_world_pos(local);
             if !visited.insert(start) {
                 continue;
@@ -1128,6 +1111,54 @@ fn collect_equipotential_sets(
     sets
 }
 
+fn move_levels(
+    from: &mut Voxel,
+    to: &mut Voxel,
+    amount: u8,
+    species: MaterialId,
+    prev_to_level: u8,
+    displaced_gas: Option<(MaterialId, u8, f32, f32)>,
+) -> u8 {
+    let free_cap = u8::MAX.saturating_sub(prev_to_level);
+    let actual = amount.min(from.fluid_level).min(free_cap);
+    if actual == 0 {
+        return 0;
+    }
+
+    let from_temp = from.temperature_kelvin();
+    let to_temp = to.temperature_kelvin();
+
+    from.material = VACUUM_MATERIAL_ID;
+    from.fluid_level -= actual;
+    if from.fluid_level == 0 {
+        if let Some((gas_id, gas_level, gas_temp, gas_pressure)) = displaced_gas {
+            from.fluid_type = gas_id;
+            from.fluid_level = gas_level;
+            from.set_temperature_kelvin(gas_temp);
+            from.set_pressure_pascal(gas_pressure);
+        } else {
+            from.fluid_type = VACUUM_MATERIAL_ID;
+            from.set_pressure_pascal(0.0);
+        }
+    } else {
+        from.fluid_type = species;
+    }
+
+    let new_to_level = prev_to_level + actual;
+    let mixed_temp = if prev_to_level == 0 {
+        from_temp
+    } else {
+        f32::from(prev_to_level).mul_add(to_temp, f32::from(actual) * from_temp)
+            / f32::from(new_to_level)
+    };
+    to.material = VACUUM_MATERIAL_ID;
+    to.fluid_type = species;
+    to.fluid_level = new_to_level;
+    to.set_temperature_kelvin(mixed_temp);
+
+    actual
+}
+
 fn apply_liquid_transfers(
     world: &mut VoxelWorld,
     transfers: &[FluidTransfer],
@@ -1172,42 +1203,17 @@ fn apply_liquid_transfers(
         } else {
             0
         };
-        let free_cap = u8::MAX.saturating_sub(prev_to_level);
-        let actual = transfer.amount.min(from.fluid_level).min(free_cap);
-        if actual == 0 {
+        if move_levels(
+            &mut from,
+            &mut to,
+            transfer.amount,
+            transfer.species,
+            prev_to_level,
+            displaced_gas,
+        ) == 0
+        {
             continue;
         }
-
-        let from_temp = from.temperature_kelvin();
-        let to_temp = to.temperature_kelvin();
-
-        from.material = VACUUM_MATERIAL_ID;
-        from.fluid_level -= actual;
-        if from.fluid_level == 0 {
-            if let Some((gas_id, gas_level, gas_temp, gas_pressure)) = displaced_gas {
-                from.fluid_type = gas_id;
-                from.fluid_level = gas_level;
-                from.set_temperature_kelvin(gas_temp);
-                from.set_pressure_pascal(gas_pressure);
-            } else {
-                from.fluid_type = VACUUM_MATERIAL_ID;
-                from.set_pressure_pascal(0.0);
-            }
-        } else {
-            from.fluid_type = transfer.species;
-        }
-
-        let new_to_level = prev_to_level + actual;
-        let mixed_temp = if prev_to_level == 0 {
-            from_temp
-        } else {
-            f32::from(prev_to_level).mul_add(to_temp, f32::from(actual) * from_temp)
-                / f32::from(new_to_level)
-        };
-        to.material = VACUUM_MATERIAL_ID;
-        to.fluid_type = transfer.species;
-        to.fluid_level = new_to_level;
-        to.set_temperature_kelvin(mixed_temp);
 
         let _ = world.set_voxel(transfer.from, from);
         let _ = world.set_voxel(transfer.to, to);
@@ -1242,179 +1248,201 @@ fn apply_level_sets(world: &mut VoxelWorld, sets: &[FluidLevelSet]) {
     }
 }
 
-fn refresh_all_gas_pressures(
+#[derive(Default)]
+struct GasPlan {
+    updates: Vec<(LocalPos, Voxel)>,
+    transfers: Vec<FluidTransfer>,
+}
+
+fn step_gas(
     world: &mut VoxelWorld,
     sorted_coords: &[ChunkCoord],
     materials: &MaterialRegistry,
-) -> usize {
-    let mut updates = 0usize;
-    for &coord in sorted_coords {
-        let mut modified: Vec<(LocalPos, Voxel)> = Vec::new();
-        {
-            let Some(chunk) = world.get_chunk(coord) else {
-                continue;
+    config: FluidStepConfig,
+    tick: u64,
+) -> (usize, usize) {
+    let plans: Vec<_> = sorted_coords
+        .par_iter()
+        .map(|&coord| {
+            let mut plan = GasPlan::default();
+            let Some(chunk) = world.get_chunk(coord).filter(|c| c.ext.is_some()) else {
+                return plan;
             };
-            for index in 0..CHUNK_VOLUME {
-                let local = LocalPos::from_index(index);
-                let mut voxel = chunk.get(local);
-                if update_gas_pressure(&mut voxel, materials) {
-                    modified.push((local, voxel));
-                }
-            }
-        }
-        if !modified.is_empty() {
-            for (local, voxel) in modified {
-                let _ = world.set_voxel_non_visual(coord.to_world_pos(local), voxel);
-                updates += 1;
-            }
+            let samples: Vec<_> = (0..CHUNK_VOLUME)
+                .map(|index| {
+                    let local = LocalPos::from_index(index);
+                    let mut voxel = chunk.get(local);
+                    let mut sample = PressureSample::read(voxel, materials)?;
+                    if sample.refresh(&mut voxel) {
+                        plan.updates.push((local, voxel));
+                        // The refreshed pressure can raise the boiling point. Test
+                        // emission in the same state that the transfer will see.
+                        if sample.source {
+                            sample.source = is_gas_voxel(voxel, sample.species, materials);
+                        }
+                    }
+                    Some(sample)
+                })
+                .collect();
+            plan.transfers = gas_transfers(world, coord, &samples, materials, config, tick);
+            plan
+        })
+        .collect();
+
+    // Finish all pressure writes before applying any transfers. An adjacent
+    // chunk's ideal pressure depends only on its level, species and temperature,
+    // so even a cross-chunk proposal can be computed before these writes.
+    let mut updates = 0;
+    for (&coord, plan) in sorted_coords.iter().zip(&plans) {
+        updates += plan.updates.len();
+        for &(local, voxel) in &plan.updates {
+            let _ = world.set_voxel_non_visual(coord.to_world_pos(local), voxel);
         }
     }
-    updates
+    let mut moved = 0;
+    for plan in plans {
+        let (count, changed) = apply_gas_transfers(world, &plan.transfers, materials);
+        moved += count;
+        updates += changed;
+    }
+    (moved, updates)
 }
 
 #[allow(
     clippy::cast_precision_loss,
     clippy::cast_possible_truncation,
-    clippy::cast_sign_loss,
-    clippy::too_many_lines
+    clippy::cast_sign_loss
 )]
-fn collect_gas_pressure_moves(
+fn gas_transfers(
     world: &VoxelWorld,
-    sorted_coords: &[ChunkCoord],
+    coord: ChunkCoord,
+    samples: &[Option<PressureSample>],
     materials: &MaterialRegistry,
     config: FluidStepConfig,
     tick: u64,
 ) -> Vec<FluidTransfer> {
-    let per_chunk: Vec<Vec<FluidTransfer>> = sorted_coords
-        .par_iter()
-        .map(|&coord| {
-            let mut local_moves = Vec::new();
-            let Some(chunk) = world.get_chunk(coord) else {
-                return local_moves;
+    let mut local_moves = Vec::new();
+    let neighbors = fetch_face_neighbors(world, coord);
+    let mut rng = chunk_rng(
+        config.world_seed ^ 0x5151_A9A9_F00D_CAFE,
+        coord,
+        tick,
+        SimSalt::FluidFlow,
+    );
+
+    for (index, &sample) in samples.iter().enumerate() {
+        let Some(cell) = sample.filter(|cell| cell.source) else {
+            continue;
+        };
+        let local = LocalPos::from_index(index);
+        let species = cell.species;
+        let p_self = f64::from(cell.pressure_pa);
+        if p_self <= 0.0 {
+            continue;
+        }
+        // Require at least two discrete fluid-level quanta or a 5% pressure
+        // gradient so natural barometric altitude steps and small biome
+        // temperature gradients in open planetary atmosphere remain in
+        // hydrostatic equilibrium instead of churning active chunks forever.
+        let p_per_unit = p_self / f64::from(cell.level);
+        let min_delta_p = (p_per_unit * 2.0).max(p_self * 0.05).max(16.0);
+
+        let pos = coord.to_world_pos(local);
+        let mut targets: Vec<(WorldPos, f64, usize)> = Vec::new();
+        let mut sum_p_neighbors = 0.0f64;
+        let mut total_free_cap = 0usize;
+
+        for (dir_idx, dir) in Direction::all().into_iter().enumerate() {
+            let Some(other) = face_sample(
+                local,
+                dir,
+                neighbors[dir_idx],
+                |at| samples[at.to_index()],
+                |voxel| PressureSample::read(voxel, materials),
+            ) else {
+                continue;
             };
-            let Some(ext) = chunk.ext.as_deref() else {
-                return local_moves;
-            };
-            let neighbors = fetch_face_neighbors(world, coord);
-            let mut rng = chunk_rng(
-                config.world_seed ^ 0x5151_A9A9_F00D_CAFE,
-                coord,
-                tick,
-                SimSalt::FluidFlow,
-            );
-
-            for (index, &level) in ext.fluid_level.iter().enumerate() {
-                if level == 0 {
-                    continue;
-                }
-                let local = LocalPos::from_index(index);
-                let voxel = chunk.get(local);
-                let Some(species) = voxel_fluid_species(voxel, materials) else {
-                    continue;
-                };
-                if !is_gas_voxel(voxel, species, materials) {
-                    continue;
-                }
-                let def = &materials[species];
-                let p_self = f64::from(ideal_gas_pressure_pa(
-                    voxel.fluid_level,
-                    def.density,
-                    def.molar_mass,
-                    voxel.temperature_kelvin(),
-                ));
-                if p_self <= 0.0 {
-                    continue;
-                }
-                // Require at least two discrete fluid-level quanta or a 5% pressure
-                // gradient so natural barometric altitude steps and small biome
-                // temperature gradients in open planetary atmosphere remain in
-                // hydrostatic equilibrium instead of churning active chunks forever.
-                let p_per_unit = p_self / f64::from(voxel.fluid_level);
-                let min_delta_p = (p_per_unit * 2.0).max(p_self * 0.05).max(16.0);
-
-                let pos = coord.to_world_pos(local);
-                let mut targets: Vec<(WorldPos, f64, usize)> = Vec::new();
-                let mut sum_p_neighbors = 0.0f64;
-                let mut total_free_cap = 0usize;
-
-                for (dir_idx, dir) in Direction::all().into_iter().enumerate() {
-                    let Some(n_voxel) = neighbor_voxel_fast(chunk, &neighbors, local, dir, dir_idx)
-                    else {
-                        continue;
-                    };
-                    if is_solid_blocker(n_voxel, materials) {
-                        continue;
-                    }
-                    let n_species = voxel_fluid_species(n_voxel, materials);
-                    if n_species.is_some() && n_species != Some(species) {
-                        continue;
-                    }
-                    let n_level = if n_species == Some(species) {
-                        n_voxel.fluid_level
-                    } else {
-                        0
-                    };
-                    let p_n = if n_level == 0 {
-                        0.0
-                    } else {
-                        f64::from(ideal_gas_pressure_pa(
-                            n_level,
-                            def.density,
-                            def.molar_mass,
-                            n_voxel.temperature_kelvin(),
-                        ))
-                    };
-                    let delta_p = p_self - p_n;
-                    if delta_p <= min_delta_p {
-                        continue;
-                    }
-                    let free_cap = usize::from(u8::MAX.saturating_sub(n_level));
-                    if free_cap == 0 {
-                        continue;
-                    }
-                    let n_pos = neighbor_pos(pos, dir);
-                    sum_p_neighbors += p_n;
-                    total_free_cap += free_cap;
-                    targets.push((n_pos, delta_p, free_cap));
-                }
-
-                if targets.is_empty() {
-                    continue;
-                }
-
-                let k = targets.len() as f64;
-                let mean_p = (p_self + sum_p_neighbors) / (k + 1.0);
-                let frac_eq = ((p_self - mean_p) / p_self).clamp(0.0, 1.0);
-                let dt_scale = (f64::from(config.dt_seconds.max(0.0)) * 10.0).clamp(0.05, 0.5);
-                let desired_f = (f64::from(voxel.fluid_level) * frac_eq * dt_scale)
-                    .min(f64::from(voxel.fluid_level))
-                    .min(total_free_cap as f64);
-
-                let mut total_out = desired_f.floor() as usize;
-                let frac = desired_f - (total_out as f64);
-                if frac > 0.0 && f64::from(next_unit_f32(&mut rng)) < frac {
-                    total_out = (total_out + 1)
-                        .min(usize::from(voxel.fluid_level))
-                        .min(total_free_cap);
-                }
-                if total_out == 0 {
-                    continue;
-                }
-
-                for (to, amount) in split_outflow_unbiased(total_out, &targets, pos, tick, true) {
-                    local_moves.push(FluidTransfer {
-                        from: pos,
-                        to,
-                        species,
-                        amount,
-                    });
-                }
+            if other.species != VACUUM_MATERIAL_ID && other.species != species {
+                continue;
             }
-            local_moves
-        })
-        .collect();
+            let n_level = other.level;
+            let p_n = f64::from(other.pressure_pa);
+            let delta_p = p_self - p_n;
+            if delta_p <= min_delta_p {
+                continue;
+            }
+            let free_cap = usize::from(u8::MAX.saturating_sub(n_level));
+            if free_cap == 0 {
+                continue;
+            }
+            let n_pos = neighbor_pos(pos, dir);
+            sum_p_neighbors += p_n;
+            total_free_cap += free_cap;
+            targets.push((n_pos, delta_p, free_cap));
+        }
 
-    per_chunk.into_iter().flatten().collect()
+        if targets.is_empty() {
+            continue;
+        }
+
+        let k = targets.len() as f64;
+        let mean_p = (p_self + sum_p_neighbors) / (k + 1.0);
+        let frac_eq = ((p_self - mean_p) / p_self).clamp(0.0, 1.0);
+        let dt_scale = (f64::from(config.dt_seconds.max(0.0)) * 10.0).clamp(0.05, 0.5);
+        let desired_f = (f64::from(cell.level) * frac_eq * dt_scale)
+            .min(f64::from(cell.level))
+            .min(total_free_cap as f64);
+
+        let mut total_out = desired_f.floor() as usize;
+        let frac = desired_f - (total_out as f64);
+        if frac > 0.0 && f64::from(next_unit_f32(&mut rng)) < frac {
+            total_out = (total_out + 1)
+                .min(usize::from(cell.level))
+                .min(total_free_cap);
+        }
+        if total_out == 0 {
+            continue;
+        }
+
+        for (to, amount) in split_outflow_unbiased(total_out, &targets, pos, tick, true) {
+            local_moves.push(FluidTransfer {
+                from: pos,
+                to,
+                species,
+                amount,
+            });
+        }
+    }
+    local_moves
+}
+
+/// Transfer a single fluid into an empty or compatible cell.
+/// Returns the volume quanta moved and the number of pressure changes.
+pub fn transfer_fluid(
+    from: &mut Voxel,
+    to: &mut Voxel,
+    amount: u8,
+    materials: &MaterialRegistry,
+) -> (u8, usize) {
+    let Some(species) = voxel_fluid_species(*from, materials) else {
+        return (0, 0);
+    };
+    if is_solid_blocker(*to, materials) {
+        return (0, 0);
+    }
+    let prev = match voxel_fluid_species(*to, materials) {
+        None => 0,
+        Some(id) if id == species => to.fluid_level,
+        _ => return (0, 0),
+    };
+    let gas = is_gas_voxel(*from, species, materials);
+    let actual = move_levels(from, to, amount, species, prev, None);
+    if actual == 0 || !gas {
+        return (actual, 0);
+    }
+    let updates = usize::from(update_gas_pressure(from, materials))
+        + usize::from(update_gas_pressure(to, materials));
+    (actual, updates)
 }
 
 fn apply_gas_transfers(
@@ -1432,57 +1460,16 @@ fn apply_gas_transfers(
         let mut from = world.get_voxel(transfer.from);
         let mut to = world.get_voxel(transfer.to);
 
-        if voxel_fluid_species(from, materials) != Some(transfer.species) {
+        if voxel_fluid_species(from, materials) != Some(transfer.species)
+            || !is_gas_voxel(from, transfer.species, materials)
+        {
             continue;
         }
-        if is_solid_blocker(to, materials) {
+        let (moved, updates) = transfer_fluid(&mut from, &mut to, transfer.amount, materials);
+        if moved == 0 {
             continue;
         }
-        let to_species = voxel_fluid_species(to, materials);
-        if to_species.is_some() && to_species != Some(transfer.species) {
-            continue;
-        }
-
-        let prev_to_level = if to_species.is_some() {
-            to.fluid_level
-        } else {
-            0
-        };
-        let free_cap = u8::MAX.saturating_sub(prev_to_level);
-        let actual = transfer.amount.min(from.fluid_level).min(free_cap);
-        if actual == 0 {
-            continue;
-        }
-
-        let from_temp = from.temperature_kelvin();
-        let to_temp = to.temperature_kelvin();
-
-        from.material = VACUUM_MATERIAL_ID;
-        from.fluid_level -= actual;
-        if from.fluid_level == 0 {
-            from.fluid_type = VACUUM_MATERIAL_ID;
-            from.set_pressure_pascal(0.0);
-        } else {
-            from.fluid_type = transfer.species;
-        }
-        if update_gas_pressure(&mut from, materials) {
-            pressure_updates += 1;
-        }
-
-        let new_to_level = prev_to_level + actual;
-        let mixed_temp = if prev_to_level == 0 {
-            from_temp
-        } else {
-            f32::from(prev_to_level).mul_add(to_temp, f32::from(actual) * from_temp)
-                / f32::from(new_to_level)
-        };
-        to.material = VACUUM_MATERIAL_ID;
-        to.fluid_type = transfer.species;
-        to.fluid_level = new_to_level;
-        to.set_temperature_kelvin(mixed_temp);
-        if update_gas_pressure(&mut to, materials) {
-            pressure_updates += 1;
-        }
+        pressure_updates += updates;
 
         let _ = world.set_voxel_non_visual(transfer.from, from);
         let _ = world.set_voxel_non_visual(transfer.to, to);
@@ -1526,6 +1513,85 @@ mod tests {
         let p_hot = ideal_gas_pressure_pa(128, 1.225, 0.028_97, 586.30);
         assert!((p_cold - 103_468.0).abs() < 150.0, "got {p_cold}");
         assert!(((p_hot / p_cold) - 2.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn raised_boiling_point_stops_gas_outflow_before_planning() {
+        let materials = test_materials();
+        let water = materials.id_of("water").expect("water");
+        let mut world = VoxelWorld::new();
+        let source = WorldPos { x: 1, y: 1, z: 1 };
+        let hot = Voxel::VACUUM
+            .with_fluid(water, 128)
+            .with_temperature_kelvin(380.0);
+        assert!(super::is_gas_voxel(hot, water, &materials));
+        let _ = world.set_voxel(source, hot);
+        let stats = step_fluid(
+            &mut world,
+            &[source.to_chunk_and_local().0],
+            &materials,
+            FluidStepConfig {
+                gravity: super::GravityField::Microgravity,
+                ..FluidStepConfig::default()
+            },
+            1,
+        );
+        let compressed = world.get_voxel(source);
+        assert!(!super::is_gas_voxel(compressed, water, &materials));
+        assert_eq!(stats.gas_pressure_updates, 1);
+        assert_eq!(stats.gas_transfers, 0);
+        assert_eq!(compressed.fluid_level, hot.fluid_level);
+    }
+
+    #[test]
+    fn face_gradients_use_ideal_pressure_on_both_sides_of_a_seam() {
+        let materials = test_materials();
+        let air = materials.id_of("air").expect("air");
+        let wall = Voxel::solid(materials.id_of("stone").expect("stone"));
+        // The ideal drop exceeds 5% by 4.75 Pa. Rounding each pressure
+        // to 16 Pa before differencing would suppress the flow.
+        let high = Voxel::VACUUM
+            .with_fluid(air, 200)
+            .with_temperature_kelvin(294.625);
+        let low = Voxel::VACUUM
+            .with_fluid(air, 188)
+            .with_temperature_kelvin(297.75);
+        for dir in super::Direction::all() {
+            let corner = WorldPos { x: 0, y: 0, z: 0 };
+            let (source, target) = if matches!(
+                dir,
+                super::Direction::PosX | super::Direction::PosY | super::Direction::PosZ
+            ) {
+                (super::neighbor_pos(corner, dir.opposite()), corner)
+            } else {
+                (corner, super::neighbor_pos(corner, dir))
+            };
+            let mut world = VoxelWorld::new();
+            for pos in [source, target] {
+                for face in super::Direction::all() {
+                    let _ = world.set_voxel(super::neighbor_pos(pos, face), wall);
+                }
+            }
+            let _ = world.set_voxel(source, high);
+            let _ = world.set_voxel(target, low);
+            let coords = [target.to_chunk_and_local().0, source.to_chunk_and_local().0];
+            assert_ne!(coords[0], coords[1]);
+            let stats = step_fluid(
+                &mut world,
+                &coords,
+                &materials,
+                FluidStepConfig::default(),
+                1,
+            );
+            assert_eq!(stats.gas_transfers, 1, "{dir:?}");
+            let from = world.get_voxel(source);
+            let to = world.get_voxel(target);
+            assert!(from.fluid_level < high.fluid_level);
+            assert_eq!(
+                high.fluid_level - from.fluid_level,
+                to.fluid_level - low.fluid_level
+            );
+        }
     }
 
     #[test]

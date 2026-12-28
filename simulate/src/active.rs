@@ -79,6 +79,8 @@ impl SimKind {
 #[derive(Debug, Clone)]
 pub struct ActiveChunks {
     sets: EnumMap<SimKind, FxHashSet<ChunkCoord>>,
+    // A missing entry on an active chunk means an explicit whole-chunk pass.
+    grain_cells: FxHashMap<ChunkCoord, FxHashSet<LocalPos>>,
     idle_ticks: EnumMap<SimKind, FxHashMap<ChunkCoord, u32>>,
     sleep_after_idle_ticks: u32,
 }
@@ -103,6 +105,7 @@ impl ActiveChunks {
     pub fn with_idle_sleep_ticks(sleep_after_idle_ticks: u32) -> Self {
         Self {
             sets: EnumMap::default(),
+            grain_cells: FxHashMap::default(),
             idle_ticks: EnumMap::default(),
             sleep_after_idle_ticks: sleep_after_idle_ticks.max(1),
         }
@@ -121,12 +124,18 @@ impl ActiveChunks {
 
     /// Marks `coord` active for `kind` and resets its idle tick counter to zero.
     pub fn activate(&mut self, kind: SimKind, coord: ChunkCoord) {
+        if kind == SimKind::Granular {
+            self.grain_cells.remove(&coord);
+        }
         self.sets[kind].insert(coord);
         self.idle_ticks[kind].insert(coord, 0);
     }
 
     /// Removes `coord` from `kind`'s active set and clears its idle counter.
     pub fn deactivate(&mut self, kind: SimKind, coord: ChunkCoord) {
+        if kind == SimKind::Granular {
+            self.grain_cells.remove(&coord);
+        }
         self.sets[kind].remove(&coord);
         self.idle_ticks[kind].remove(&coord);
     }
@@ -164,13 +173,53 @@ impl ActiveChunks {
         self.activate_neighbors_6(kind, coord);
     }
 
-    /// Activates `coord` and any adjacent chunk sharing a boundary face with `local`.
+    /// Include a possible source if the changed cell could be its side,
+    /// inward neighbour, or diagonal slide destination. No slide in the
+    /// radial solver crosses a corner along all three axes at once.
+    fn wake_grain_neighbours(&mut self, p: WorldPos) {
+        let kind = SimKind::Granular;
+        for x in -1..=1 {
+            for y in -1..=1 {
+                for z in -1..=1 {
+                    if x != 0 && y != 0 && z != 0 {
+                        continue;
+                    }
+                    let (coord, local) = WorldPos {
+                        x: p.x + x,
+                        y: p.y + y,
+                        z: p.z + z,
+                    }
+                    .to_chunk_and_local();
+                    if self.sets[kind].insert(coord) {
+                        self.grain_cells.insert(coord, FxHashSet::default());
+                    }
+                    if let Some(cells) = self.grain_cells.get_mut(&coord) {
+                        cells.insert(local);
+                    }
+                    self.idle_ticks[kind].insert(coord, 0);
+                }
+            }
+        }
+    }
+
+    pub(crate) fn grain_cells(&self, coord: ChunkCoord) -> Option<Vec<LocalPos>> {
+        let mut cells: Vec<_> = self.grain_cells.get(&coord)?.iter().copied().collect();
+        cells.sort_unstable_by_key(|local| local.to_index());
+        Some(cells)
+    }
+
+    /// Activates the cells sharing a face with `local` and, for slope
+    /// relaxation, the possible diagonal sources as well.
     pub fn activate_with_boundary_neighbors(
         &mut self,
         kind: SimKind,
         coord: ChunkCoord,
         local: LocalPos,
     ) {
+        if kind == SimKind::Granular {
+            self.wake_grain_neighbours(coord.to_world_pos(local));
+            return;
+        }
         self.activate(kind, coord);
         let max_local = MAX_LOCAL_COORD;
         if local.x == 0 {

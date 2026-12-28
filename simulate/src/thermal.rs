@@ -202,6 +202,7 @@ impl ChunkThermalCache {
 /// on [`ChunkData::latent_heat_j`](cosmos_voxel::ChunkData::latent_heat_j).
 #[derive(Debug, Default, Clone)]
 pub struct ThermalState {
+    pub(crate) melted: Vec<(WorldPos, Voxel)>,
     prop_caches: FxHashMap<ChunkCoord, ChunkThermalCache>,
     sub_kelvin_energy_j: FxHashMap<ChunkCoord, FxHashMap<LocalPos, f64>>,
     vapor_voxels: FxHashMap<ChunkCoord, FxHashSet<LocalPos>>,
@@ -216,6 +217,12 @@ impl ThermalState {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Solids which lost their load-bearing phase in the last phase pass,
+    /// ordered by the solver's deterministic resolution order.
+    pub fn take_melted(&mut self) -> Vec<(WorldPos, Voxel)> {
+        std::mem::take(&mut self.melted)
     }
 
     /// Invalidates the cached `[ThermalProps; CHUNK_VOLUME]` for `coord`.

@@ -20,7 +20,7 @@ use cosmos_core::sim::{SimSalt, chunk_rng, rand_core::Rng};
 use cosmos_core::voxel::{VACUUM_MATERIAL_ID, Voxel};
 use cosmos_voxel::VoxelWorld;
 
-use crate::active::{sort_chunks_morton, world_pos_morton_code};
+use crate::active::{ActiveChunks, SimKind, world_pos_morton_code};
 use crate::fluid::{RADIAL_SHELL_HALF_WIDTH_M, local_gravity_m_s2, radial_altitude_m};
 use crate::thermal::{GravityField, MICROGRAVITY_THRESHOLD_M_S2};
 
@@ -70,16 +70,41 @@ pub fn step_granular_with_config(
     materials: &MaterialRegistry,
     config: GranularStepConfig,
 ) -> GranularStepStats {
-    if active.is_empty() || matches!(config.gravity, GravityField::Microgravity) {
+    let mut chunks = ActiveChunks::new();
+    for &coord in active {
+        chunks.activate(SimKind::Granular, coord);
+    }
+    step_granular_with_swaps(world, &chunks, materials, config, |_, _| true)
+}
+
+/// Commit displacements in deterministic order.
+///
+/// The owner receives both pre-swap cells. It may reject a destination
+/// occupied by a moving body or exchange the cells' auxiliary state.
+pub fn step_granular_with_swaps(
+    world: &mut VoxelWorld,
+    active: &ActiveChunks,
+    materials: &MaterialRegistry,
+    config: GranularStepConfig,
+    mut accept: impl FnMut((WorldPos, Voxel), (WorldPos, Voxel)) -> bool,
+) -> GranularStepStats {
+    let sorted_coords = active.sorted_morton(SimKind::Granular);
+    if sorted_coords.is_empty() || matches!(config.gravity, GravityField::Microgravity) {
         return GranularStepStats::default();
     }
-
-    let sorted_coords = sort_chunks_morton(active);
 
     // Stage A (parallel): each chunk independently proposes moves without mutating world.
     let per_chunk: Vec<Vec<GranularProposal>> = sorted_coords
         .par_iter()
-        .map(|&coord| collect_chunk_proposals(world, coord, materials, config))
+        .map(|&coord| {
+            collect_chunk_proposals(
+                world,
+                coord,
+                active.grain_cells(coord).as_deref(),
+                materials,
+                config,
+            )
+        })
         .collect();
 
     let mut proposals: Vec<GranularProposal> = per_chunk.into_iter().flatten().collect();
@@ -94,18 +119,13 @@ pub fn step_granular_with_config(
         )
     });
 
-    let mut claimed_sources: FxHashSet<WorldPos> = FxHashSet::default();
-    let mut claimed_destinations: FxHashSet<WorldPos> = FxHashSet::default();
+    let mut claimed = FxHashSet::default();
     let mut downward_swaps = 0usize;
     let mut diagonal_swaps = 0usize;
     let mut rejected_conflicts = 0usize;
 
     for proposal in proposals {
-        if claimed_sources.contains(&proposal.from)
-            || claimed_destinations.contains(&proposal.from)
-            || claimed_destinations.contains(&proposal.to)
-            || claimed_sources.contains(&proposal.to)
-        {
+        if claimed.contains(&proposal.from) || claimed.contains(&proposal.to) {
             rejected_conflicts += 1;
             continue;
         }
@@ -118,15 +138,21 @@ pub fn step_granular_with_config(
                 .get(from_voxel.material)
                 .is_some_and(|def| def.granular)
             || !can_fall_into(from_voxel, to_voxel, materials)
+            || !accept((proposal.from, from_voxel), (proposal.to, to_voxel))
         {
             rejected_conflicts += 1;
             continue;
         }
 
+        let from_heat = world.latent_heat_j(proposal.from);
+        let to_heat = world.latent_heat_j(proposal.to);
         let _ = world.set_voxel(proposal.from, to_voxel);
         let _ = world.set_voxel(proposal.to, from_voxel);
-        claimed_sources.insert(proposal.from);
-        claimed_destinations.insert(proposal.to);
+        if from_heat.to_bits() != to_heat.to_bits() {
+            world.set_latent_heat_j(proposal.to, from_heat);
+            world.set_latent_heat_j(proposal.from, to_heat);
+        }
+        claimed.extend([proposal.from, proposal.to]);
 
         if proposal.diagonal {
             diagonal_swaps += 1;
@@ -146,6 +172,7 @@ pub fn step_granular_with_config(
 fn collect_chunk_proposals(
     world: &VoxelWorld,
     coord: ChunkCoord,
+    cells: Option<&[LocalPos]>,
     materials: &MaterialRegistry,
     config: GranularStepConfig,
 ) -> Vec<GranularProposal> {
@@ -161,8 +188,8 @@ fn collect_chunk_proposals(
         SimSalt::GranularSlide,
     );
 
-    for index in 0..CHUNK_VOLUME {
-        let local = LocalPos::from_index(index);
+    for index in 0..cells.map_or(CHUNK_VOLUME, <[LocalPos]>::len) {
+        let local = cells.map_or_else(|| LocalPos::from_index(index), |slice| slice[index]);
         let voxel = chunk.get(local);
         if voxel.material == VACUUM_MATERIAL_ID {
             continue;
@@ -211,7 +238,11 @@ fn collect_chunk_proposals(
 
         let mut fell_inward = false;
         for &(_, target_pos, _) in &inward_candidates {
-            if can_fall_into(voxel, world.get_voxel(target_pos), materials) {
+            // Missing terrain has unknown support. Do not open a hole in
+            // the world merely by sliding a grain across the loaded edge.
+            if world.get_chunk(target_pos.to_chunk_and_local().0).is_some()
+                && can_fall_into(voxel, world.get_voxel(target_pos), materials)
+            {
                 proposals.push(GranularProposal {
                     from: pos,
                     to: target_pos,
@@ -244,7 +275,9 @@ fn collect_chunk_proposals(
             if slope_rad <= repose_rad {
                 continue;
             }
-            if can_fall_into(voxel, world.get_voxel(side_pos), materials)
+            if world.get_chunk(side_pos.to_chunk_and_local().0).is_some()
+                && world.get_chunk(diag_pos.to_chunk_and_local().0).is_some()
+                && can_fall_into(voxel, world.get_voxel(side_pos), materials)
                 && can_fall_into(voxel, world.get_voxel(diag_pos), materials)
             {
                 eligible_diagonals.push(diag_pos);
@@ -298,7 +331,10 @@ const fn tangent_directions(down: Direction) -> [Direction; 4] {
     }
 }
 
-fn can_fall_into(source: Voxel, target: Voxel, materials: &MaterialRegistry) -> bool {
+/// Whether a grain can displace this cell under local gravity. Shared by
+/// continuous detachment and the repose-angle solver.
+#[must_use]
+pub fn can_fall_into(source: Voxel, target: Voxel, materials: &MaterialRegistry) -> bool {
     let source_density = materials
         .get(source.material)
         .map_or(0.0, |def| def.density);
@@ -355,6 +391,66 @@ mod tests {
         assert!(stats.downward_swaps >= 1);
         assert_eq!(world.get_voxel(end).material, dirt);
         assert_eq!(world.get_voxel(start).material, 0);
+    }
+
+    #[test]
+    fn local_slide_crosses_an_edge_without_waking_a_distant_cavern() {
+        use crate::active::{ActiveChunks, SimKind};
+        let materials = test_materials();
+        let dirt = Voxel::solid(materials.id_of("sand").unwrap());
+        let mut world = VoxelWorld::new();
+        let open = WorldPos {
+            x: 31,
+            y: 31,
+            z: 10,
+        };
+        let loose = WorldPos {
+            x: 32,
+            y: 32,
+            z: 10,
+        };
+        let distant = WorldPos {
+            x: 48,
+            y: 39,
+            z: 10,
+        };
+        world.set_voxel(open, Voxel::VACUUM);
+        world.set_voxel(WorldPos { y: 32, ..open }, Voxel::VACUUM);
+        world.set_voxel(loose, dirt);
+        world.set_voxel(distant, dirt);
+        let mut active = ActiveChunks::new();
+        let (coord, local) = open.to_chunk_and_local();
+        active.activate_with_boundary_neighbors(SimKind::Granular, coord, local);
+        let step = |world: &mut VoxelWorld, active: &ActiveChunks| {
+            super::step_granular_with_swaps(
+                world,
+                active,
+                &materials,
+                GranularStepConfig::default(),
+                |_, _| true,
+            )
+        };
+        let stats = step(&mut world, &active);
+        assert_eq!(stats.diagonal_swaps, 1);
+        assert_eq!(world.get_voxel(open), dirt);
+        assert_eq!(world.get_voxel(distant), dirt);
+        active.activate(SimKind::Granular, distant.to_chunk_and_local().0);
+        step(&mut world, &active);
+        assert!(world.get_voxel(distant).is_vacuum());
+    }
+
+    #[test]
+    fn unloaded_terrain_cannot_receive_a_grain() {
+        let materials = test_materials();
+        let dirt = Voxel::solid(materials.id_of("dirt").unwrap());
+        let mut world = VoxelWorld::new();
+        let edge = WorldPos { x: 1, y: 32, z: 2 };
+        let coord = edge.to_chunk_and_local().0;
+        world.set_voxel(edge, dirt);
+        let stats = step_granular(&mut world, &[coord], &materials);
+        assert_eq!(stats.downward_swaps + stats.diagonal_swaps, 0);
+        assert_eq!(world.len(), 1);
+        assert_eq!(world.get_voxel(edge), dirt);
     }
 
     const REPOSE_TOML: &str = r#"

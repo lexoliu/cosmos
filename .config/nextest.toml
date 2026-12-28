@@ -1,0 +1,13 @@
+# Each full render shard has a small temporal test that builds the same
+# presenter as the water scenes. Populate the software driver cache before
+# several processes try to compile the same pipelines.
+[[profile.lavapipe.overrides]]
+filter = 'package(=cosmos-render) & binary(=gpu_stbn_taa_drs)'
+priority = 1
+threads-required = "num-test-threads"
+
+# The atmosphere suite also runs on its own. Give its compiler and render
+# worker a slot each, including on jobs with no temporal tests.
+[[profile.lavapipe.overrides]]
+filter = 'package(=cosmos-render) & binary(=gpu_atmo_water)'
+threads-required = 2

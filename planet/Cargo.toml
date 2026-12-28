@@ -13,7 +13,7 @@ rustc-hash.workspace = true
 fastnoise-lite.workspace = true
 rayon.workspace = true
 cosmos-core = { path = "../core" }
-cosmos-voxel = { path = "../voxel" }
+cosmos-voxel = { path = "../voxel", features = ["archive"] }
 cosmos-simulate = { path = "../simulate" }
 
 [dev-dependencies]

@@ -9,7 +9,7 @@ use cosmos_core::material::{MaterialRegistry, Phase};
 use cosmos_core::voxel::{DEFAULT_TEMPERATURE_KELVIN, MaterialId, VACUUM_MATERIAL_ID, Voxel};
 use cosmos_voxel::VoxelWorld;
 
-use crate::{GameWorld, PlanetDef};
+use crate::{GameWorld, PlanetDef, PlanetRegistry};
 
 /// Minimum interior air voxel count required to recognize an enclosed shelter.
 pub const MIN_SHELTER_VOLUME: usize = 27;
@@ -228,6 +228,35 @@ pub fn remove_voxel_or_liquid_for_player(
     None
 }
 
+impl PlanetRegistry {
+    /// Construct the same physical cell for player and processor placements.
+    /// An empty cell inherits the planet's local conditions. A fluid is
+    /// initially a full cubic metre, with no structural material.
+    #[must_use]
+    pub fn placement_voxel(
+        &self,
+        biomes: &cosmos_core::biome::BiomeRegistry,
+        materials: &MaterialRegistry,
+        pos: WorldPos,
+        material: MaterialId,
+        previous: Voxel,
+    ) -> Option<Voxel> {
+        let phase = materials.get(material)?.phase_at_293k;
+        let (temperature, pressure) = if previous.is_vacuum() {
+            self.local_ambient_at(biomes, pos)
+                .unwrap_or((DEFAULT_TEMPERATURE_KELVIN, 0.0))
+        } else {
+            (previous.temperature_kelvin(), previous.pressure_pascal())
+        };
+        Some(match phase {
+            Phase::Solid => Voxel::new(material, VACUUM_MATERIAL_ID, 0, temperature, pressure),
+            Phase::Liquid | Phase::Gas | Phase::Plasma => {
+                Voxel::new(VACUUM_MATERIAL_ID, material, u8::MAX, temperature, pressure)
+            }
+        })
+    }
+}
+
 /// Place a voxel of `material` at `pos` inheriting local ambient temperature
 /// and pressure, returning `true` if placement encloses a shelter.
 ///
@@ -240,38 +269,16 @@ pub fn place_voxel_for_player(
     pos: WorldPos,
     material: MaterialId,
 ) -> bool {
-    let def = &materials[material];
-    let is_fluid = matches!(
-        def.phase_at_293k,
-        Phase::Liquid | Phase::Gas | Phase::Plasma
-    );
     let previous = world.get_voxel_lazy(pos);
-    let (ambient_temp_k, ambient_pressure_pa) = if !previous.is_vacuum() {
-        (previous.temperature_kelvin(), previous.pressure_pascal())
-    } else if let Some(ambient) = world.local_ambient_at(pos) {
-        ambient
-    } else {
-        (DEFAULT_TEMPERATURE_KELVIN, 0.0)
-    };
-    let placed = if is_fluid {
-        Voxel::new(
-            VACUUM_MATERIAL_ID,
-            material,
-            u8::MAX,
-            ambient_temp_k,
-            ambient_pressure_pa,
-        )
-    } else {
-        Voxel::new(
-            material,
-            VACUUM_MATERIAL_ID,
-            0,
-            ambient_temp_k,
-            ambient_pressure_pa,
-        )
+    let Some(placed) =
+        world
+            .planets()
+            .placement_voxel(world.biomes(), materials, pos, material, previous)
+    else {
+        return false;
     };
     let _ = world.set_voxel_lazy(pos, placed);
-    if is_fluid {
+    if placed.material == VACUUM_MATERIAL_ID {
         return false;
     }
     placement_creates_shelter(

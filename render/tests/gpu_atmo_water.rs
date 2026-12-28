@@ -1146,24 +1146,59 @@ fn windy_water_keeps_its_phase_when_the_planet_moves_to_the_origin() {
     let gravity = PlanetAtmosphereConfig::earth_like().surface_gravity_m_s2;
     let displaced = surface(0, 6.0, gravity);
     let centred = surface(156, 6.0, gravity);
-    let mean_change = |pixels: &[[f32; 4]]| {
+    let mean_change = |pixels: &[[f32; 4]], other: &[[f32; 4]]| {
         let error: f32 = pixels
             .iter()
-            .zip(&centred)
+            .zip(other)
             .map(|(a, b)| (a[0] - b[0]).abs() + (a[1] - b[1]).abs() + (a[2] - b[2]).abs())
             .sum();
-        error / (3 * centred.len()) as f32
+        error / (3 * pixels.len()) as f32
     };
     // Allow half-float quantisation and sub-millimetre differences in ray hits.
-    let mean = mean_change(&displaced);
+    let mean = mean_change(&displaced, &centred);
     assert!(mean < 0.002, "translated water RGB error {mean}");
     // A one-centimetre-per-second breeze change must not move crests
     // kilometres around the planet. Gravity changes their speed at fixed time.
-    let breeze = mean_change(&surface(156, 6.01, gravity));
-    let slower = mean_change(&surface(156, 6.0, gravity * 0.5));
+    let breeze = mean_change(&surface(156, 6.01, gravity), &centred);
+    let slower = mean_change(&surface(156, 6.0, gravity * 0.5), &centred);
     assert!(
         breeze < 0.002 && slower > breeze * 5.0,
         "wind error {breeze}, gravity response {slower}"
+    );
+
+    // At x = 16 the eye is 64 m from the centre in X, where rounding
+    // rebases the 128 m ripple tile. Get close enough to resolve ripples.
+    presenter.set_atmosphere(PlanetAtmosphereConfig {
+        planet_center_m: [-48, 0, 0],
+        wind_velocity_m_s: [4.0, 0.0, 3.0],
+        ..PlanetAtmosphereConfig::earth_like()
+    });
+    presenter.set_camera_origin(16, 156 * 32 + 9, -10);
+    let [left, right, moved] = [-0.00001, 0.00001, 0.05].map(|x| {
+        presenter.set_camera_offset(x, 0.25, 0.5);
+        presenter.reset_temporal_history();
+        presenter.render_and_readback_hdr_buffer(d, q).2
+    });
+    let seam = mean_change(&left, &right);
+    let ripple = mean_change(&right, &moved);
+    // The 20 micrometre crossing must produce a fraction of the change
+    // from advancing 5 cm, about one full wavelength of the third band.
+    assert!(seam < 0.1 * ripple, "tile seam {seam}, ripple {ripple}");
+
+    // At the same point and time, turn the 5 m/s wind through a right
+    // angle. Both headings must drive waves and change the reflection.
+    let [across, calm] = [[-3.0, 0.0, 4.0], [0.0; 3]].map(|wind| {
+        presenter.set_wind_velocity(wind);
+        presenter.reset_temporal_history();
+        presenter.render_and_readback_hdr_buffer(d, q).2
+    });
+    let along = mean_change(&moved, &calm);
+    let turned = mean_change(&across, &calm);
+    let rotation = mean_change(&moved, &across);
+    // Compare with the change over one ripple, ignoring seam noise.
+    assert!(
+        along.min(turned).min(rotation) > seam.max(0.1 * ripple),
+        "wind response {along}, {turned}, rotation {rotation}, seam {seam}, ripple {ripple}"
     );
 }
 

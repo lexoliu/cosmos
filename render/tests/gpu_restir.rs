@@ -24,6 +24,8 @@
     reason = "test-only CPU path-tracer reference math mirrors WGSL f32 formulas and holds shared GPU lock for test duration"
 )]
 
+mod common;
+
 use std::future::Future;
 use std::pin::pin;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
@@ -1663,40 +1665,63 @@ fn gi_outdoor_sky_hemisphere_in_shadow_matches_reference() {
         "outdoor shadow patch must be illuminated by bluish sky hemisphere GI: {shadow_hdr:?}"
     );
 
-    // Compare against CPU path-traced outdoor reference.
-    let view = SceneView::new(presenter.scene_arena().arena().words());
-    let mut ref_hdr = [0.0f32; 3];
-    let mut n = 0.0f32;
-    for py in (36..48u32).step_by(3) {
-        for px in (20..36u32).step_by(4) {
-            let (_, _, tot) = trace_reference_pixel(
-                &view,
-                &palette,
-                &[],
-                [15.5, 13.5, 24.5],
-                0.0,
-                -0.45,
-                60.0,
-                [0.82, 0.57, 0.0],
-                64,
-                64,
-                px,
-                py,
-                128,
-            );
-            for c in 0..3 {
-                ref_hdr[c] += tot[c];
+    // Compare against the path tracer at each internal resolution.
+    let reference = |size| {
+        let view = SceneView::new(presenter.scene_arena().arena().words());
+        let mut ref_hdr = [0.0f32; 3];
+        let mut n = 0.0f32;
+        for py in (36..48u32).step_by(3) {
+            for px in (20..36u32).step_by(4) {
+                let (_, _, tot) = trace_reference_pixel(
+                    &view,
+                    &palette,
+                    &[],
+                    [15.5, 13.5, 24.5],
+                    0.0,
+                    -0.45,
+                    60.0,
+                    [0.82, 0.57, 0.0],
+                    size,
+                    size,
+                    px,
+                    py,
+                    128,
+                );
+                for c in 0..3 {
+                    ref_hdr[c] += tot[c];
+                }
+                n += 1.0;
             }
-            n += 1.0;
+        }
+        for ch in &mut ref_hdr {
+            *ch /= n;
+        }
+        ref_hdr
+    };
+    let check = |shadow_hdr: [f32; 3], ref_hdr: [f32; 3]| {
+        let rel_err =
+            (luminance(shadow_hdr) - luminance(ref_hdr)).abs() / luminance(ref_hdr).max(1e-3);
+        assert!(
+            rel_err < 0.30,
+            "gi_outdoor sky hemisphere indirect radiance must match path-traced reference: gpu={shadow_hdr:?}, ref={ref_hdr:?}, rel_err={rel_err:.3}"
+        );
+    };
+    check(shadow_hdr, reference(w));
+
+    // A 63×63 viewport leaves a 31×31 GI grid. Check a reset, every
+    // phase of the sparse updates and recovery on the same surfaces.
+    let odd = reference(63);
+    for (steps, phases) in [(5, 4), (10, 8)] {
+        common::reduce_sampling(&mut presenter, &gpu.device, &gpu.queue, 63, 63, steps);
+        for phase in 0..=phases + 1 {
+            if phase == phases + 1 {
+                presenter.set_render_scale(&gpu.device, cosmos_render::RenderScale::new(0.5));
+            }
+            presenter.set_frame_index(phase);
+            let (w, h, hdr) = presenter.render_and_readback_hdr_lit(&gpu.device, &gpu.queue);
+            assert_eq!((w, h), (63, 63));
+            assert!(hdr.iter().flatten().all(|v| v.is_finite()));
+            check(patch_mean(&hdr, w, 20, 36, 36, 48), odd);
         }
     }
-    for ch in &mut ref_hdr {
-        *ch /= n;
-    }
-
-    let rel_err = (luminance(shadow_hdr) - luminance(ref_hdr)).abs() / luminance(ref_hdr).max(1e-3);
-    assert!(
-        rel_err < 0.30,
-        "gi_outdoor sky hemisphere indirect radiance must match path-traced reference: gpu={shadow_hdr:?}, ref={ref_hdr:?}, rel_err={rel_err:.3}"
-    );
 }

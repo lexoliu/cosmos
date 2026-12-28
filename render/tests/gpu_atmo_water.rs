@@ -1400,6 +1400,57 @@ fn glass_and_ice_transmit_a_displaced_image_but_remain_solid_to_the_probe() {
 }
 
 #[test]
+fn transparent_terrain_tracks_streamed_chunks_and_palette_changes() {
+    use cosmos_render::S64Lod;
+
+    let gpu = shared_test_gpu();
+    let (d, q) = (&gpu.device, &gpu.queue);
+    let (registry, palette, _) = crystal_palette();
+    let glass = registry.id_of("glass").unwrap();
+    let panel = registry.id_of("solar_panel").unwrap();
+    let mut p = crystal_presenter(&gpu, &palette, 16, 16);
+    let mut cells = [0; CHUNK_VOLUME];
+    let pane = LocalPos::new(16, 16, 14).to_index();
+    cells[pane] = glass;
+    let mut builder = S64Builder::new();
+    let clear = builder.build_for_chunk_material(&cells);
+    cells[pane] = panel;
+    let opaque = builder.build_for_chunk_material(&cells);
+    let near = ChunkCoord { x: 0, y: 0, z: 0 };
+    let far = ChunkCoord { x: 1, ..near };
+    let check = |presenter: &mut ComputePresenter, hit, crystals| {
+        presenter.flush_scene_arena(d, q);
+        let probe = read_probe(presenter, &gpu);
+        assert_eq!(probe.material, u32::from(hit));
+        if d.features().contains(wgpu::Features::TIMESTAMP_QUERY) {
+            let passes = presenter.profile_pass_timings(d, q, 1);
+            assert!(passes.iter().any(|(name, _)| name == "raymarch"));
+            assert_eq!(passes.iter().any(|(name, _)| name == "crystal"), crystals);
+        }
+    };
+
+    p.upsert_chunk_s64(near, &opaque).unwrap();
+    check(&mut p, panel, false);
+    for lod in [S64Lod::L2, S64Lod::L1, S64Lod::L0] {
+        p.upsert_chunk_s64(near, &clear.to_lod(lod)).unwrap();
+        check(&mut p, glass, true);
+        p.upsert_chunk_s64(near, &opaque).unwrap();
+        check(&mut p, panel, false);
+    }
+    // Reclassify an off-axis pane without changing its voxel id.
+    p.upsert_chunk_s64(far, &clear).unwrap();
+    check(&mut p, panel, true);
+    let mut changed = palette.clone();
+    changed[usize::from(glass)] = palette[usize::from(panel)];
+    p.upload_material_palette(d, q, &changed);
+    check(&mut p, panel, false);
+    p.upload_material_palette(d, q, &palette);
+    check(&mut p, panel, true);
+    assert!(p.remove_chunk_s64(far));
+    check(&mut p, panel, false);
+}
+
+#[test]
 fn covered_glacier_receives_side_light_only_through_an_opening() {
     let gpu = shared_test_gpu();
     let (d, q) = (&gpu.device, &gpu.queue);

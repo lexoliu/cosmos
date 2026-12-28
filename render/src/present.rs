@@ -1037,6 +1037,7 @@ impl GraphTextures {
 
 #[derive(Debug)]
 struct GraphPipelines {
+    interaction_probe: wgpu::ComputePipeline,
     raymarch: [wgpu::ComputePipeline; 2],
     raymarch_layout: wgpu::BindGroupLayout,
     shadow: wgpu::ComputePipeline,
@@ -1141,6 +1142,13 @@ impl GraphPipelines {
                 storage_buffer_entry(18, true),
             ],
         });
+        let interaction_probe = make_pipeline_entry(
+            device,
+            "graph interaction probe",
+            &raymarch_layout,
+            &raymarch_shader,
+            "update_interaction_probe",
+        );
         let raymarch = make_medium_pipelines(
             device,
             "graph raymarch",
@@ -1639,6 +1647,7 @@ impl GraphPipelines {
         );
 
         Self {
+            interaction_probe,
             raymarch,
             raymarch_layout,
             shadow,
@@ -3555,7 +3564,7 @@ impl ComputePresenter {
         &self,
         encoder: &mut wgpu::CommandEncoder,
         timestamp_writes: Option<wgpu::ComputePassTimestampWrites<'_>>,
-        extent: [u32; 2],
+        extent: Option<[u32; 2]>,
     ) {
         let bindings = self.graph_textures.bindings.scene[self.history_index]
             .as_ref()
@@ -3564,9 +3573,15 @@ impl ComputePresenter {
             label: Some("raymarch"),
             timestamp_writes,
         });
-        pass.set_pipeline(&self.graph_pipelines.raymarch[usize::from(self.submerged)]);
+        // The unjittered interaction ray crosses whole voxels. Keep
+        // its traversal out of the kernel that shades every pixel.
+        pass.set_pipeline(&self.graph_pipelines.interaction_probe);
         pass.set_bind_group(0, &bindings.raymarch, &[]);
-        pass.dispatch_workgroups(extent[0].div_ceil(8), extent[1].div_ceil(8), 1);
+        pass.dispatch_workgroups(1, 1, 1);
+        if let Some([width, height]) = extent {
+            pass.set_pipeline(&self.graph_pipelines.raymarch[usize::from(self.submerged)]);
+            pass.dispatch_workgroups(width.div_ceil(8), height.div_ceil(8), 1);
+        }
     }
 
     fn clear_probe(&self, queue: &wgpu::Queue) {
@@ -3923,7 +3938,7 @@ impl ComputePresenter {
             self.encode_raymarch(
                 encoder,
                 timestamp_writes,
-                [self.render_width, self.render_height],
+                Some([self.render_width, self.render_height]),
             );
         }
 
@@ -4047,7 +4062,11 @@ impl ComputePresenter {
         if self.submerged {
             water(graph, encoder);
         }
-        if let Some(pipeline) = &self.graph_pipelines.crystal {
+        // Only connected terrain volumes form crystal boundaries. A
+        // crystal in a moving body uses the regular surface shader.
+        if self.light_table.has_crystals()
+            && let Some(pipeline) = &self.graph_pipelines.crystal
+        {
             graph.batch(encoder, "ice and glass").tiles(
                 "crystal",
                 pipeline,
@@ -4389,9 +4408,7 @@ impl ComputePresenter {
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("interaction probe"),
         });
-        // Invocation (0,0) traces the centre ray. Other invocations in the
-        // first group only touch the next frame's scratch G-buffer.
-        self.encode_raymarch(&mut encoder, None, [1, 1]);
+        self.encode_raymarch(&mut encoder, None, None);
         self.submit_with_probe(queue, encoder)
     }
 }

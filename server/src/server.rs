@@ -334,7 +334,7 @@ pub struct ServerConfig {
 
 impl ServerConfig {
     /// Current network protocol version expected from connecting clients.
-    pub const CURRENT_PROTOCOL: u32 = 1;
+    pub const CURRENT_PROTOCOL: u32 = 2;
 
     /// Chunks to prewarm around spawn. Horizontal reach follows the configured
     /// view distance; vertical reach stays short because players stand on a
@@ -984,7 +984,6 @@ pub struct Server {
     storage: StorageDatabase,
     next_player_id: u64,
     machine_blocks: FxHashMap<WorldPos, ServerMachineState>,
-    placed_voxels: FxHashSet<WorldPos>,
     mechanical_blocks: FxHashMap<WorldPos, MechanicalState>,
     processor_thrusters: FxHashMap<WorldPos, ThrusterSample>,
     processor_orbits: FxHashMap<WorldPos, OrbitContextSample>,
@@ -1006,12 +1005,40 @@ impl Server {
     /// Panics if `storage_path` has no parent directory, the start planet definition is
     /// missing, or simulation, scripting, or storage initialization fails.
     pub fn new(storage_path: impl Into<PathBuf>) -> Self {
-        let storage_path = storage_path.into();
+        Self::open(storage_path.into(), None)
+    }
+
+    /// Opens or initializes a server backed by `storage_path` with an explicit [`ServerConfig`].
+    ///
+    /// # Panics
+    ///
+    /// Panics if `config.prewarm_radius` is negative, `storage_path` has no parent directory,
+    /// or simulation, scripting, or storage initialization fails.
+    pub fn with_config(storage_path: impl Into<PathBuf>, config: ServerConfig) -> Self {
+        Self::open(storage_path.into(), Some(config))
+    }
+
+    fn open(storage_path: PathBuf, override_config: Option<ServerConfig>) -> Self {
         let config_path = storage_path
             .parent()
             .unwrap_or_else(|| panic!("storage path must have parent: {}", storage_path.display()))
             .join("server.toml");
-        let file_config = load_server_file_config(&config_path);
+        let mut file_config = load_server_file_config(&config_path);
+        let (config, area) = if let Some(config) = override_config {
+            file_config.access.clone_from(&config.access);
+            file_config.world.clone_from(&config.world);
+            file_config.server.max_players = config.max_players.get();
+            file_config.server.tick_rate = config.tick_rate_hz.get();
+            file_config.server.pvp = config.pvp_enabled;
+            file_config.server.game_mode = config.default_player_mode;
+            file_config.server.view_distance =
+                u32::try_from(config.prewarm_radius).expect("prewarm radius overflowed u32");
+            let area = config.spawn_area();
+            (config, area)
+        } else {
+            // File-configured servers stream the larger view on subscription.
+            (ServerConfig::from_file(&file_config), SpawnArea::new(1, 1))
+        };
         let invite_signing_key = load_or_create_invite_signing_key(&storage_path);
         let planets = compiled_assets::planets();
         let materials = compiled_assets::materials();
@@ -1030,14 +1057,22 @@ impl Server {
             .expect("missing start planet definition")
             .clone();
         let mut world = GameWorld::new(planets, biomes, vegetation, pois, creatures, behaviors);
-        world.prewarm_spawn_area(&active_planet, SpawnArea::new(1, 1));
-        let simulation = AuthoritativeSimulation::new(&materials, &active_planet, world.biomes())
-            .expect("init authoritative simulation");
+        world.prewarm_spawn_area(&active_planet, area);
+        let sim_config = SimulationConfig::default();
+        let simulation = AuthoritativeSimulation::new(
+            &materials,
+            &active_planet,
+            world.biomes(),
+            world.vegetation(),
+            world.planets(),
+            &sim_config,
+        )
+        .expect("init authoritative simulation");
         let script_validator = ScriptValidator::new().expect("create script validator");
         let script_runtime = ScriptRuntime::new(script_validator.engine().clone());
         let storage = StorageDatabase::open(storage_path).expect("open server storage");
         let mut server = Self {
-            config: ServerConfig::from_file(&file_config),
+            config,
             tick: Tick(0),
             weather: ServerWeatherKind::Clear,
             invite_signing_key,
@@ -1047,7 +1082,7 @@ impl Server {
             fauna: HabitatBehaviour::new(&world),
             world,
             simulation,
-            sim_config: SimulationConfig::default(),
+            sim_config,
             active_planet,
             items,
             materials,
@@ -1067,7 +1102,6 @@ impl Server {
             storage,
             next_player_id: 1,
             machine_blocks: FxHashMap::default(),
-            placed_voxels: FxHashSet::default(),
             mechanical_blocks: FxHashMap::default(),
             processor_thrusters: FxHashMap::default(),
             processor_orbits: FxHashMap::default(),
@@ -1080,56 +1114,9 @@ impl Server {
             next_robot_id: 1,
         };
         server.restore_chunks();
-        server.restore_placed_voxels();
         server.restore_machine_blocks();
         server.restore_robots();
         server.restore_scripts();
-        server.restore_or_bootstrap_creatures();
-        server
-    }
-
-    /// Opens or initializes a server backed by `storage_path` with an explicit [`ServerConfig`].
-    ///
-    /// # Panics
-    ///
-    /// Panics if `config.prewarm_radius` is negative, `storage_path` has no parent directory,
-    /// or simulation, scripting, or storage initialization fails.
-    pub fn with_config(storage_path: impl Into<PathBuf>, config: ServerConfig) -> Self {
-        let mut server = Self::new(storage_path);
-        server.config = config;
-        server.file_config.access = server.config.access.clone();
-        server.file_config.world = server.config.world.clone();
-        server.file_config.server.max_players = server.config.max_players.get();
-        server.file_config.server.tick_rate = server.config.tick_rate_hz.get();
-        server.file_config.server.pvp = server.config.pvp_enabled;
-        server.file_config.server.game_mode = server.config.default_player_mode;
-        server.file_config.server.view_distance =
-            u32::try_from(server.config.prewarm_radius).expect("prewarm radius overflowed u32");
-        server.world = GameWorld::new(
-            compiled_assets::planets(),
-            compiled_assets::biomes(),
-            compiled_assets::vegetation(),
-            compiled_assets::pois(),
-            compiled_assets::creatures(),
-            compiled_assets::behaviors(),
-        );
-        server
-            .world
-            .prewarm_spawn_area(&server.active_planet, server.config.spawn_area());
-        server.simulation = AuthoritativeSimulation::new(
-            &server.materials,
-            &server.active_planet,
-            server.world.biomes(),
-        )
-        .expect("reinit authoritative simulation");
-        server.restore_chunks();
-        server.restore_placed_voxels();
-        server.machine_blocks.clear();
-        server.restore_machine_blocks();
-        server.restore_robots();
-        server.restore_scripts();
-        server.creatures.clear();
-        server.next_creature_id = 1;
         server.restore_or_bootstrap_creatures();
         server
     }
@@ -1394,7 +1381,8 @@ impl Server {
     /// Advances the authoritative simulation by one tick and returns the resulting [`ServerFrame`].
     #[must_use]
     pub fn tick_frame(&mut self) -> ServerFrame {
-        ServerFrame::from_routed_packets(self.tick, self.tick_once())
+        let packets = self.tick_once();
+        ServerFrame::from_routed_packets(self.tick, packets)
     }
 
     fn connect(
@@ -1481,6 +1469,9 @@ impl Server {
             }
             .into_routed(),
         );
+        if let Some(update) = self.simulation.terrain.initial_update() {
+            outgoing.push(ServerPacket::Terrain(update).into_routed());
+        }
         outgoing.extend(self.creatures.iter().map(|creature| {
             ServerPacket::CreatureSpawn(Self::creature_spawn_packet(creature)).into_routed()
         }));
@@ -1670,11 +1661,16 @@ impl Server {
         else {
             return vec![ServerPacket::error("unknown session").into_routed()];
         };
-        client.subscribed_region = Some(region.clone());
-        self.chunk_packets_for_region(region)
-            .into_iter()
-            .map(|packet| ServerPacket::ChunkData(packet).into_routed())
-            .collect()
+        match Self::chunk_packets_for_region(&mut self.world, region) {
+            Ok(packets) => {
+                client.subscribed_region = Some(region.clone());
+                packets
+                    .into_iter()
+                    .map(|packet| ServerPacket::ChunkData(packet).into_routed())
+                    .collect()
+            }
+            Err(error) => vec![ServerPacket::error(error).into_routed()],
+        }
     }
 
     fn handle_input(
@@ -1716,16 +1712,23 @@ impl Server {
         material: u16,
     ) -> Vec<RoutedPacket<ServerPacket>> {
         let player = self.player_for_session(session).player;
+        if self.simulation.terrain.occupies(pos) {
+            return vec![
+                ServerPacket::error("moving terrain occupies the placement").into_routed(),
+            ];
+        }
         let built = if material == self.robot_material() {
             self.spawn_robot(pos);
             false
         } else {
+            let previous = self.world.get_voxel_lazy(pos);
             let built = place_voxel_for_player(&mut self.world, &self.materials, pos, material);
-            self.placed_voxels.insert(pos);
+            self.simulation.terrain.placed.insert(pos);
+            self.terrain_edited(pos, previous);
             built
         };
         if material == self.robot_material() {
-            self.placed_voxels.insert(pos);
+            self.simulation.terrain.placed.insert(pos);
         }
         if self.machines.get_by_material(material).is_some() {
             self.machine_blocks
@@ -1734,6 +1737,7 @@ impl Server {
         let mut outgoing = vec![
             ServerPacket::VoxelChange(cosmos_net::VoxelChange { pos, material }).into_routed(),
         ];
+        self.publish_terrain(&mut outgoing);
         if built {
             outgoing.extend(self.apply_player_event(player, "build_shelter", 1));
         }
@@ -1773,6 +1777,7 @@ impl Server {
                 return Vec::new();
             };
             outgoing.push(self.voxel_change(pos));
+            self.publish_terrain(&mut outgoing);
             self.collect_material(player, material, 1, &mut outgoing);
         }
         outgoing.push(
@@ -2199,7 +2204,6 @@ impl Server {
         self.persist_machines();
         self.persist_creatures();
         self.persist_players();
-        self.persist_placed_voxels();
         self.persist_all_scripts();
         let backup_path = self
             .create_backup_file()
@@ -2332,8 +2336,14 @@ impl Server {
             })
             .collect::<Vec<_>>();
         self.storage
-            .write_chunk_batch(&batch)
-            .expect("persist dirty chunks");
+            .write_terrain(
+                self.tick.0,
+                &batch,
+                &self.simulation.terrain.placed_positions(),
+                self.simulation.terrain.motion(),
+                0,
+            )
+            .expect("persist terrain and moving fragments");
         self.world.voxels_mut().clear_storage_dirty();
     }
 
@@ -2381,18 +2391,6 @@ impl Server {
             .expect("persist machine snapshot");
     }
 
-    fn snapshot_placed_voxels(&self) -> Vec<WorldPos> {
-        let mut positions = self.placed_voxels.iter().copied().collect::<Vec<_>>();
-        positions.sort_unstable_by_key(|pos| (pos.x, pos.y, pos.z));
-        positions
-    }
-
-    fn persist_placed_voxels(&self) {
-        self.storage
-            .replace_placed_voxels(&self.snapshot_placed_voxels())
-            .expect("persist placed voxel snapshot");
-    }
-
     fn persist_player(&self, player: PlayerId) {
         let state = self
             .players
@@ -2427,7 +2425,7 @@ impl Server {
 
     fn can_player_remove_voxel(&self, player: PlayerId, pos: WorldPos) -> bool {
         !matches!(self.player(player).mode, ServerPlayerMode::Adventure)
-            || self.placed_voxels.contains(&pos)
+            || self.simulation.terrain.placed.contains(&pos)
     }
 
     fn restore_creatures(&mut self) -> bool {
@@ -2466,19 +2464,23 @@ impl Server {
     }
 
     fn chunk_packets_for_region(
-        &mut self,
+        world: &mut GameWorld,
         region: &cosmos_net::SubscribeRegion,
-    ) -> Vec<ChunkDataPacket> {
-        let mut packets = Vec::new();
-        for coord in chunk_coords_in_radius(region.center, region.radius) {
-            let chunk = self
-                .world
-                .ensure_chunk(coord)
-                .expect("subscribe region must map to a generated chunk");
-            packets.push(ChunkDataPacket::encode_chunk(chunk).expect("encode subscribed chunk"));
-        }
-        packets.sort_by_key(|packet| manhattan_distance(packet.coord, region.center));
-        packets
+    ) -> Result<Vec<ChunkDataPacket>, String> {
+        let mut coords = chunk_coords_in_radius(region.center, region.radius);
+        coords.sort_by_key(|&coord| manhattan_distance(coord, region.center));
+        world.ensure_chunks(&coords);
+        coords
+            .into_iter()
+            .map(|coord| {
+                let chunk = world
+                    .voxels()
+                    .get_chunk(coord)
+                    .ok_or_else(|| format!("chunk {coord:?} unavailable"))?;
+                ChunkDataPacket::encode_chunk(chunk)
+                    .map_err(|error| format!("encode chunk {coord:?}: {error}"))
+            })
+            .collect()
     }
 
     fn player_for_session(&self, session: SessionId) -> &PlayerState {
@@ -2565,7 +2567,7 @@ impl Server {
             "server robot spawn at {pos:?} replaced non-empty voxel {}",
             replaced.material
         );
-        self.placed_voxels.insert(pos);
+        self.simulation.terrain.placed.insert(pos);
         self.robots.push(ServerRobotState {
             id: self.next_robot_id,
             pose: ActorPose {
@@ -2603,19 +2605,34 @@ impl Server {
         .into_routed()
     }
 
+    fn terrain_edited(&mut self, pos: WorldPos, previous: Voxel) {
+        self.simulation
+            .terrain_edited(self.world.voxels_mut(), &self.materials, pos, previous);
+    }
+
+    fn publish_terrain(&mut self, outgoing: &mut Vec<RoutedPacket<ServerPacket>>) {
+        if let Some(update) = self.simulation.terrain.take_update(self.world.voxels()) {
+            outgoing.push(ServerPacket::Terrain(update).into_routed());
+        }
+    }
+
     fn remove_world_actor_or_voxel(&mut self, pos: WorldPos) -> Option<MaterialId> {
         if let Some(index) = self.robot_at(pos) {
+            let previous = self.world.get_voxel_lazy(pos);
             let robot = self.robots.remove(index);
             let _ = self
                 .world
                 .set_voxel_lazy(robot.pose.position, Voxel::VACUUM);
-            self.placed_voxels.remove(&robot.pose.position);
+            self.simulation.terrain.placed.remove(&robot.pose.position);
+            self.terrain_edited(pos, previous);
             return Some(robot.material);
         }
+        let previous = self.world.get_voxel_lazy(pos);
         let occupant = self.creature_at(pos).map(|c| c.material);
         let removed = terrain::excavate(&mut self.world, &self.materials, pos, occupant);
         if removed.is_some() {
-            self.placed_voxels.remove(&pos);
+            self.simulation.terrain.placed.remove(&pos);
+            self.terrain_edited(pos, previous);
             self.machine_blocks.remove(&pos);
             self.mechanical_blocks.remove(&pos);
             if let Some(processor) = self.script_runtime.get_by_pos(pos).cloned() {
@@ -2639,10 +2656,13 @@ impl Server {
         }
         self.world.voxels_mut().clear_render_dirty();
         self.world.voxels_mut().clear_storage_dirty();
-    }
-
-    fn restore_placed_voxels(&mut self) {
-        self.placed_voxels = self
+        self.tick = Tick(self.storage.world_tick().expect("load terrain tick"));
+        self.simulation.terrain.restore(
+            self.storage
+                .load_falling_terrain()
+                .expect("load moving terrain"),
+        );
+        self.simulation.terrain.placed = self
             .storage
             .load_placed_voxels()
             .expect("load placed voxel snapshot")
@@ -3302,14 +3322,16 @@ impl Server {
             return Err(format!("script placed unknown material {material}"));
         }
         let target = offset_world_pos(pos, offset);
-        if self.world.get_voxel_lazy(target).material != 0 {
+        let previous = self.world.get_voxel_lazy(target);
+        if self.simulation.terrain.occupies(target) || previous.material != 0 {
             return Err(format!("script place target {target:?} is occupied"));
         }
         if material == self.robot_material() {
             self.spawn_robot(target);
         } else {
             let _ = place_voxel_for_player(&mut self.world, &self.materials, target, material);
-            self.placed_voxels.insert(target);
+            self.simulation.terrain.placed.insert(target);
+            self.terrain_edited(target, previous);
             if self.machines.get_by_material(material).is_some() {
                 self.machine_blocks
                     .insert(target, self.default_machine_state(material));
@@ -3461,7 +3483,7 @@ impl Server {
                 .map_err(|error| {
                     format!("script agri.harvest target {target:?} failed: {error}")
                 })?;
-                self.placed_voxels.remove(&target);
+                self.simulation.terrain.placed.remove(&target);
             }
             ScriptEffect::AgriculturePlant {
                 offset,
@@ -3476,7 +3498,7 @@ impl Server {
                     seed_material,
                 )
                 .map_err(|error| format!("script agri.plant target {target:?} failed: {error}"))?;
-                self.placed_voxels.insert(target);
+                self.simulation.terrain.placed.insert(target);
             }
             ScriptEffect::AgricultureFertilize { offset } => {
                 let target = offset_world_pos(pos, offset);
@@ -3695,7 +3717,7 @@ impl Server {
     fn tick_once(&mut self) -> Vec<RoutedPacket<ServerPacket>> {
         self.tick = Tick(self.tick.0 + 1);
         let _ = self.simulation.step_physics(
-            self.world.voxels(),
+            self.world.voxels_mut(),
             &self.materials,
             &self.active_planet,
             &self.sim_config,
@@ -3717,6 +3739,7 @@ impl Server {
         let mut outgoing = self.maintain_creature_population();
         outgoing.extend(self.tick_creatures());
         outgoing.extend(self.tick_scripts());
+        self.publish_terrain(&mut outgoing);
         self.tick_agriculture();
         for machine in self.machine_blocks.values_mut() {
             let _ = machine.state.tick(&self.recipes, &self.items);
@@ -3726,7 +3749,6 @@ impl Server {
             self.persist_machines();
             self.persist_creatures();
             self.persist_players();
-            self.persist_placed_voxels();
         }
         outgoing
     }
@@ -3914,7 +3936,7 @@ impl Server {
         &mut self,
         endpoint: cosmos_net::ServerEndpoint,
         max_ticks: Option<u64>,
-        mut shutdown: Option<oneshot::Receiver<()>>,
+        shutdown: Option<oneshot::Receiver<()>>,
     ) -> Result<(), ServerRuntimeError> {
         let (event_tx, mut event_rx) = mpsc::unbounded_channel();
         let accept_endpoint = endpoint.endpoint.clone();
@@ -3923,69 +3945,47 @@ impl Server {
             accept_connections(accept_endpoint, event_tx, connection_config).await;
         });
         let mut connections: FxHashMap<SessionId, RuntimeConnection> = FxHashMap::default();
-        let mut interval = tokio::time::interval(self.config.tick_interval());
+        let period = self.config.tick_interval();
+        let mut interval = tokio::time::interval(period);
         interval.set_missed_tick_behavior(MissedTickBehavior::Skip);
-        loop {
-            if let Some(shutdown_rx) = shutdown.as_mut() {
-                tokio::select! {
-                    _ = shutdown_rx => break,
-                    _ = interval.tick() => {
-                        let frame = ServerFrame::from_routed_packets(self.tick, self.tick_once());
-                        if !frame.is_empty() {
-                            info!(
-                                tick = self.tick.0,
-                                routed_packets = frame.packet_count(),
-                                chat_packets = frame.chat.len(),
-                                entity_packets = frame.entity_state.len(),
-                                chunk_packets = frame.chunk_data.len(),
-                                voxel_packets = frame.voxel_ops.len(),
-                                "authoritative server tick produced updates"
-                            );
-                            broadcast_frame(&mut connections, &frame);
-                        }
-                        if max_ticks.is_some_and(|limit| self.tick.0 >= limit) {
-                            break;
-                        }
+        let shutdown = async move {
+            if let Some(signal) = shutdown {
+                let _ = signal.await;
+            } else {
+                std::future::pending::<()>().await;
+            }
+        };
+        tokio::pin!(shutdown);
+        let outcome = loop {
+            tokio::select! {
+                () = &mut shutdown => break Ok(()),
+                scheduled = interval.tick() => {
+                    let frame = self.runtime_frame();
+                    if !frame.is_empty() {
+                        broadcast_frame(&mut connections, &frame);
                     }
-                    maybe_event = event_rx.recv() => {
-                        let Some(event) = maybe_event else {
-                            break;
-                        };
-                        self.handle_runtime_event(event, &mut connections);
+                    if max_ticks.is_some_and(|limit| self.tick.0 >= limit) {
+                        break Ok(());
+                    }
+                    // An overdue simulation can leave the timer permanently
+                    // ready. Let QUIC receive inputs and flush this tick even
+                    // on a single-threaded runtime.
+                    if scheduled.elapsed() >= period {
+                        tokio::task::yield_now().await;
                     }
                 }
-            } else {
-                tokio::select! {
-                    _ = interval.tick() => {
-                        let frame = ServerFrame::from_routed_packets(self.tick, self.tick_once());
-                        if !frame.is_empty() {
-                            info!(
-                                tick = self.tick.0,
-                                routed_packets = frame.packet_count(),
-                                chat_packets = frame.chat.len(),
-                                entity_packets = frame.entity_state.len(),
-                                chunk_packets = frame.chunk_data.len(),
-                                voxel_packets = frame.voxel_ops.len(),
-                                "authoritative server tick produced updates"
-                            );
-                            broadcast_frame(&mut connections, &frame);
-                        }
-                        if max_ticks.is_some_and(|limit| self.tick.0 >= limit) {
-                            break;
-                        }
-                    }
-                    maybe_event = event_rx.recv() => {
-                        let Some(event) = maybe_event else {
-                            break;
-                        };
-                        self.handle_runtime_event(event, &mut connections);
-                    }
+                event = event_rx.recv() => {
+                    let Some(event) = event else {
+                        break Err(ServerRuntimeError::ChannelClosed);
+                    };
+                    self.handle_runtime_event(event, &mut connections);
                 }
             }
-        }
+        };
+        self.persist_dirty_chunks();
         endpoint.endpoint.close(0u32.into(), b"server shutdown");
         accept_task.abort();
-        Ok(())
+        outcome
     }
 
     /// Runs the headless tick loop until `max_ticks` is reached, or indefinitely when `None`.
@@ -3994,22 +3994,28 @@ impl Server {
         interval.set_missed_tick_behavior(MissedTickBehavior::Skip);
         loop {
             interval.tick().await;
-            let frame = ServerFrame::from_routed_packets(self.tick, self.tick_once());
-            if !frame.is_empty() {
-                info!(
-                    tick = self.tick.0,
-                    routed_packets = frame.packet_count(),
-                    chat_packets = frame.chat.len(),
-                    entity_packets = frame.entity_state.len(),
-                    chunk_packets = frame.chunk_data.len(),
-                    voxel_packets = frame.voxel_ops.len(),
-                    "authoritative server tick produced updates"
-                );
-            }
+            self.runtime_frame();
             if max_ticks.is_some_and(|limit| self.tick.0 >= limit) {
                 break;
             }
         }
+        self.persist_dirty_chunks();
+    }
+
+    fn runtime_frame(&mut self) -> ServerFrame {
+        let frame = self.tick_frame();
+        if !frame.is_empty() {
+            info!(
+                tick = self.tick.0,
+                routed_packets = frame.packet_count(),
+                chat_packets = frame.chat.len(),
+                entity_packets = frame.entity_state.len(),
+                chunk_packets = frame.chunk_data.len(),
+                voxel_packets = frame.voxel_ops.len(),
+                "authoritative server tick produced updates"
+            );
+        }
+        frame
     }
 
     fn handle_runtime_event(
@@ -4507,6 +4513,7 @@ const fn packet_is_broadcast(packet: &ServerPacket) -> bool {
         | ServerPacket::CreatureUpdate(_)
         | ServerPacket::CreatureDeath(_)
         | ServerPacket::VoxelChange(_)
+        | ServerPacket::Terrain(_)
         | ServerPacket::PlayerJoined { .. }
         | ServerPacket::PlayerLeft { .. }
         | ServerPacket::ChatBroadcast { .. }
@@ -4607,7 +4614,11 @@ mod tests {
     }
 
     fn test_hello(session: SessionId) -> ClientPacket {
-        ClientPacket::hello(session, 1, test_auth(session, [0; AUTH_CHALLENGE_BYTES]))
+        ClientPacket::hello(
+            session,
+            ServerConfig::CURRENT_PROTOCOL,
+            test_auth(session, [0; AUTH_CHALLENGE_BYTES]),
+        )
     }
 
     fn test_presence(session: SessionId, player: PlayerId) -> PlayerPresence {
@@ -4656,6 +4667,119 @@ mod tests {
                 return frame;
             }
         }
+    }
+
+    fn only_terrain_update(frame: &ServerFrame) -> &cosmos_core::terrain::TerrainUpdate {
+        let mut updates = frame.voxel_ops.iter().filter_map(|p| match p {
+            ServerPacket::Terrain(change) => Some(change),
+            _ => None,
+        });
+        let update = updates.next().expect("missing terrain update");
+        assert!(
+            updates.next().is_none(),
+            "multiple terrain updates in one frame"
+        );
+        update
+    }
+
+    #[test]
+    fn a_late_joiner_receives_the_crown_once_and_retires_it_with_the_landing() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("forest.redb");
+        let mut server = Server::with_config(&path, ServerConfig::new(1));
+        let player = SessionId(21);
+        let old = server.handle_local_packet(
+            player,
+            ClientPacket::hello(player, 1, test_auth(player, [0; AUTH_CHALLENGE_BYTES])),
+        );
+        assert!(matches!(old.chat.as_slice(), [ServerPacket::Error { .. }]));
+        let hello = server.handle_local_packet(player, test_hello(player));
+        assert!(
+            !hello
+                .voxel_ops
+                .iter()
+                .any(|p| matches!(p, ServerPacket::Terrain(_)))
+        );
+        let feet = server.player_for_session(player).position;
+        let at = |height| Direction::PosY.surface_offset(feet, 2, height, 0);
+        let tree = cosmos_compiled_assets::vegetation()
+            .get_by_name("birch")
+            .unwrap()
+            .clone();
+        let wood = Voxel::solid(tree.trunk_material);
+        let leaf = Voxel::solid(tree.leaf_material).with_temperature_kelvin(279.);
+        let stone = Voxel::solid(server.materials.id_of("stone").unwrap());
+        for (height, voxel) in [(-1, stone), (0, wood), (1, wood), (2, wood), (3, leaf)] {
+            server.world.set_voxel_lazy(at(height), voxel);
+        }
+        let cut = server.handle_local_packet(player, ClientPacket::RemoveVoxel { pos: at(0) });
+        let cut = ServerFrame::decode(&cut.encode()).unwrap();
+        let spawn = only_terrain_update(&cut);
+        assert_eq!(spawn.spawned.len(), 1);
+        assert_eq!(spawn.edits.len(), 3);
+        assert_eq!(spawn.spawned[0].cells.len(), 3);
+        let id = spawn.spawned[0].pose.id;
+        let blocked = server.handle_local_packet(
+            player,
+            ClientPacket::PlaceVoxel {
+                pos: at(1),
+                material: stone.material,
+            },
+        );
+        assert!(matches!(
+            blocked.chat.as_slice(),
+            [ServerPacket::Error { .. }]
+        ));
+        let moving = server.tick_frame();
+        assert_eq!(moving.tick, Tick(1));
+        let update = only_terrain_update(&moving);
+        assert_eq!(update.spawned, [] as [cosmos_core::terrain::FallingBody; 0]);
+        assert_eq!(update.moved.len(), 1, "{update:?}");
+        assert_eq!(update.moved[0].id, id);
+        let late = SessionId(22);
+        let view = server.handle_local_packet(late, test_hello(late));
+        let view = ServerFrame::decode(&view.encode()).unwrap();
+        let initial = only_terrain_update(&view);
+        assert_eq!(initial.spawned, server.simulation.terrain.motion().bodies);
+        assert_eq!(initial.moved, [] as [cosmos_core::terrain::FallingPose; 0]);
+
+        server.persist_dirty_chunks();
+        let saved = server.simulation.terrain.motion().clone();
+        drop(server);
+        let mut server = Server::with_config(&path, ServerConfig::new(1));
+        assert_eq!(server.tick, moving.tick);
+        assert_eq!(*server.simulation.terrain.motion(), saved);
+        for h in 0..=3 {
+            assert_eq!(server.world.get_voxel_lazy(at(h)).material, 0);
+        }
+        let mut retired = false;
+        for _ in 0..15 {
+            let frame = ServerFrame::decode(&server.tick_frame().encode()).unwrap();
+            for packet in frame.voxel_ops {
+                let ServerPacket::Terrain(t) = packet else {
+                    continue;
+                };
+                assert_eq!(t.spawned, [] as [cosmos_core::terrain::FallingBody; 0]);
+                if !t.settled.is_empty() {
+                    assert_eq!(t.settled, [id]);
+                    assert!(!retired);
+                    assert!(t.edits.iter().any(|c| c.pos == at(0) && c.voxel == wood));
+                    assert!(t.edits.iter().any(|c| c.pos == at(2) && c.voxel == leaf));
+                    retired = true;
+                }
+            }
+        }
+        assert!(retired);
+        assert_eq!(
+            server.simulation.terrain.motion().bodies,
+            [] as [cosmos_core::terrain::FallingBody; 0]
+        );
+        server.persist_dirty_chunks();
+        assert_eq!(
+            server.storage.load_falling_terrain().unwrap().bodies,
+            [] as [cosmos_core::terrain::FallingBody; 0]
+        );
+        assert_eq!(server.world.get_voxel_lazy(at(2)), leaf);
     }
 
     #[test]
@@ -4895,7 +5019,7 @@ mod tests {
             SessionId(61),
             ClientPacket::hello(
                 SessionId(61),
-                1,
+                ServerConfig::CURRENT_PROTOCOL,
                 test_auth_with_invitation(SessionId(61), [0; AUTH_CHALLENGE_BYTES], None),
             ),
         );
@@ -4913,7 +5037,7 @@ mod tests {
             SessionId(61),
             ClientPacket::hello(
                 SessionId(61),
-                1,
+                ServerConfig::CURRENT_PROTOCOL,
                 test_auth_with_invitation(
                     SessionId(61),
                     [0; AUTH_CHALLENGE_BYTES],
@@ -4950,7 +5074,7 @@ mod tests {
             SessionId(63),
             ClientPacket::hello(
                 SessionId(63),
-                1,
+                ServerConfig::CURRENT_PROTOCOL,
                 test_auth_with_invitation(
                     SessionId(63),
                     [0; AUTH_CHALLENGE_BYTES],
@@ -4968,7 +5092,7 @@ mod tests {
             SessionId(64),
             ClientPacket::hello(
                 SessionId(64),
-                1,
+                ServerConfig::CURRENT_PROTOCOL,
                 test_auth_with_invitation(
                     SessionId(64),
                     [0; AUTH_CHALLENGE_BYTES],
@@ -7304,10 +7428,14 @@ mod tests {
     fn chunk_packets_round_trip_chunk_data() {
         let dir = tempdir().expect("tempdir");
         let mut server = Server::with_config(dir.path().join("server.redb"), ServerConfig::new(1));
-        let packets = server.chunk_packets_for_region(&cosmos_net::SubscribeRegion {
-            center: ChunkCoord { x: 0, y: 0, z: 0 },
-            radius: 0,
-        });
+        let packets = Server::chunk_packets_for_region(
+            &mut server.world,
+            &cosmos_net::SubscribeRegion {
+                center: ChunkCoord { x: 0, y: 0, z: 0 },
+                radius: 0,
+            },
+        )
+        .unwrap();
         let chunk = packets[0].decode_chunk().expect("decode chunk");
         let round_trip = ChunkDataPacket::encode_chunk(&chunk).expect("re-encode chunk");
         assert_eq!(round_trip.coord, packets[0].coord);
@@ -7692,7 +7820,12 @@ mod tests {
             Duration::from_secs(5),
             write_message_bytes(
                 &mut send,
-                &ClientPacket::hello(SessionId(44), 1, test_auth(SessionId(44), nonce)).encode(),
+                &ClientPacket::hello(
+                    SessionId(44),
+                    ServerConfig::CURRENT_PROTOCOL,
+                    test_auth(SessionId(44), nonce),
+                )
+                .encode(),
             ),
         )
         .await
@@ -7702,14 +7835,14 @@ mod tests {
             frame.chat.iter().any(|packet| {
                 matches!(
                     packet,
-                    ServerPacket::Welcome { protocol } if *protocol == 1
+                    ServerPacket::Welcome { protocol } if *protocol == ServerConfig::CURRENT_PROTOCOL
                 )
             }) && !frame.entity_state.is_empty()
         })
         .await;
         assert!(hello.chat.iter().any(|packet| matches!(
             packet,
-            ServerPacket::Welcome { protocol } if *protocol == 1
+            ServerPacket::Welcome { protocol } if *protocol == ServerConfig::CURRENT_PROTOCOL
         )));
         assert_ne!(hello.entity_state, []);
 

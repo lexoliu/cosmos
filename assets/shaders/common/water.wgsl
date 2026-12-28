@@ -50,76 +50,67 @@ fn wave_profile(wave: WaveBand, p: vec3<f32>, wind: vec3<f32>, axis: vec3<f32>) 
     );
 }
 
-// Rotate the four tetrahedral directions (±1, ±1, ±1) with an even
-// number of minus signs by the unit quaternion (1, -2, 2, 2) / sqrt(13)
-// in wxyz order. Scaling by 13 gives integer tile frequencies without
-// aligning two bands. For any wind w, sum(dot(unit_axis, w)^2) = 4|w|²/3.
-const RIPPLE_AXES = mat4x3<f32>(
-    vec3<f32>(-19.0,   5.0, -11.0),
-    vec3<f32>( 13.0, -13.0, -13.0),
-    vec3<f32>( -5.0, -11.0,  19.0),
-    vec3<f32>( 11.0,  19.0,   5.0)
+// Six antipodal axes per octave. Approximate the golden ratio of an
+// icosahedron by 21/13 so every wave closes on the 128 m tile. Rotate
+// each set a half turn about a different body diagonal. For (1,1,1)
+// the integer rotation is 2 * sum(v) - 3 * v, with a scale of three.
+const SHORT_EDGE = 13.0;
+const LONG_EDGE = 21.0;
+const TRIPLET_A = vec3<f32>(2.0 * (LONG_EDGE + SHORT_EDGE))
+    - 3.0 * vec3<f32>(0.0, SHORT_EDGE, LONG_EDGE);
+const TRIPLET_B = vec3<f32>(2.0 * (LONG_EDGE - SHORT_EDGE))
+    - 3.0 * vec3<f32>(0.0, -SHORT_EDGE, LONG_EDGE);
+const RIPPLE_AXES_A = mat3x3<f32>(TRIPLET_A, TRIPLET_A.zxy, TRIPLET_A.yzx);
+const RIPPLE_AXES_B = mat3x3<f32>(TRIPLET_B, TRIPLET_B.zxy, TRIPLET_B.yzx);
+const PACKET_SIGN = array<vec3<f32>, 4>(
+    vec3<f32>(1.0), vec3<f32>(1.0, -1.0, -1.0),
+    vec3<f32>(-1.0, 1.0, -1.0), vec3<f32>(-1.0, -1.0, 1.0),
 );
-const RIPPLE_AXIS_SCALE = 13.0;
-const RIPPLE_AXIS_LENGTH = RIPPLE_AXIS_SCALE * sqrt(3.0);
-// The wind projection tensor must be a multiple of the identity. Check
-// its three diagonal entries and the three independent cross terms.
-const_assert all(
-    RIPPLE_AXES[0] * RIPPLE_AXES[0] + RIPPLE_AXES[1] * RIPPLE_AXES[1] +
-    RIPPLE_AXES[2] * RIPPLE_AXES[2] + RIPPLE_AXES[3] * RIPPLE_AXES[3]
-    == vec3<f32>(4.0 * RIPPLE_AXIS_SCALE * RIPPLE_AXIS_SCALE));
-const_assert all(
-    RIPPLE_AXES[0] * RIPPLE_AXES[0].yzx + RIPPLE_AXES[1] * RIPPLE_AXES[1].yzx +
-    RIPPLE_AXES[2] * RIPPLE_AXES[2].yzx + RIPPLE_AXES[3] * RIPPLE_AXES[3].yzx
-    == vec3<f32>(0.0));
+const EDGE_SQUARED = SHORT_EDGE * SHORT_EDGE + LONG_EDGE * LONG_EDGE;
+const RIPPLE_AXIS_LENGTH = 3.0 * sqrt(EDGE_SQUARED);
+// Wind energy is isotropic before saturation. Projecting slopes onto
+// the tangent plane also depends on the fourth moment. For an exact
+// icosahedron the mixed moment (ab/(a²+b²))² is 1/5. Its error bounds
+// the relative spread of projected energy to below one part in 1000.
+const EDGE_PRODUCT = SHORT_EDGE * LONG_EDGE / EDGE_SQUARED;
+const_assert abs(1.0 - 5.0 * EDGE_PRODUCT * EDGE_PRODUCT) < 0.0015;
 const RIPPLE_WAVELENGTH_M = vec4<f32>(0.24, 0.11, 0.052, 0.024);
-// Target steepness in a moderate breeze, divided by sqrt(4) so that
-// four independent directions retain each band's mean-square slope.
-const RIPPLE_STEEPNESS = vec4<f32>(0.081, 0.069, 0.054, 0.039) * 0.5;
+// Six independent waves share each band's mean-square slope.
+const RIPPLE_STEEPNESS = vec4<f32>(0.081, 0.069, 0.054, 0.039) / sqrt(6.0);
 
 struct WaterInterface {
     normal: vec3<f32>,
     roughness: f32,
 }
 
-// Integer cycles per 128 m along each lattice axis keep the phase continuous
-// across tiles. Reduce the camera anchor before adding sub-pixel offsets.
+// Six logarithmic midpoints per octave, 2^((i - 2.5) / 6).
 const RIPPLE_TILE_M = 128.0;
 const RIPPLE_CYCLES = RIPPLE_TILE_M / RIPPLE_AXIS_LENGTH / RIPPLE_WAVELENGTH_M;
-// Each packet covers one band, with four directions at ±1/8 and ±3/8 octave.
-const OCTAVE_FACTORS = vec4<f32>(0.7711054, 0.9170040, 1.0905077, 1.2968396);
-const PACKET_CYCLES = array<vec4<f32>, 4>(
-    round(RIPPLE_CYCLES.x * OCTAVE_FACTORS), round(RIPPLE_CYCLES.y * OCTAVE_FACTORS),
-    round(RIPPLE_CYCLES.z * OCTAVE_FACTORS), round(RIPPLE_CYCLES.w * OCTAVE_FACTORS),
-);
-const SHORTEST_RIPPLE_M = RIPPLE_TILE_M / (RIPPLE_AXIS_LENGTH * PACKET_CYCLES[3].w);
-const AX = vec3<f32>(1.0, 0.0, 0.0);
-const AY = AX.zxy;
-const AZ = AX.yzx;
-const PACKET_FRAME = array<mat3x3<f32>, 4>(
-    mat3x3<f32>(AX, AY, AZ), mat3x3<f32>(AZ, AX, AY),
-    mat3x3<f32>(AY, AZ, AX), mat3x3<f32>(AY, -AX, AZ),
-);
+const OCTAVE_EVEN = vec3<f32>(0.74915354, 0.94387431, 1.18920712);
+const OCTAVE_ODD = vec3<f32>(0.84089642, 1.05946309, 1.33483985);
+const SHORTEST_RIPPLE_M = RIPPLE_TILE_M / (RIPPLE_AXIS_LENGTH * round(RIPPLE_CYCLES.w * OCTAVE_ODD.z));
 
 fn ripple_packet(p: vec3<f32>, wind: vec3<f32>, up: vec3<f32>, footprint: f32,
-                 band: u32, offset: vec4<f32>) -> vec4<f32> {
-    let cycles = PACKET_CYCLES[band];
-    let axes = RIPPLE_AXES * (1.0 / RIPPLE_AXIS_LENGTH);
+                 lattice: mat3x3<f32>, cycles: vec3<f32>, steepness: f32, offset: vec3<f32>) -> vec4<f32> {
+    let axes = lattice * (1.0 / RIPPLE_AXIS_LENGTH);
     let along = transpose(axes);
     let projected = along * wind;
-    let driven = RIPPLE_STEEPNESS[band] * min(abs(projected) / 5.5, vec4<f32>(1.0));
+    let driven = steepness * min(abs(projected) / 5.5, vec3<f32>(1.0));
     let radial = along * up;
-    let tangent2 = max(vec4<f32>(1.0) - radial * radial, vec4<f32>(0.0));
+    let tangent2 = max(vec3<f32>(1.0) - radial * radial, vec3<f32>(0.0));
     let k = cycles * (6.283185307 * RIPPLE_AXIS_LENGTH / RIPPLE_TILE_M);
-    // Filter from four to two pixels per projected wavelength. Carry the
-    // lost mean-square slope into the glint instead of losing its energy.
+    // Transfer unresolved slopes into the glint from four to two pixels
+    // per projected wavelength. Only resolved waves need a phase.
     let phase_span = k * sqrt(tangent2) * footprint;
-    let resolved = vec4<f32>(1.0) - smoothstep(vec4<f32>(1.570796327), vec4<f32>(3.141592654), phase_span);
-    let variance = 0.5 * dot(driven * driven, tangent2 * (vec4<f32>(1.0) - resolved * resolved));
-    let space = (transpose(RIPPLE_AXES) * p) * (cycles * (6.283185307 / RIPPLE_TILE_M));
-    let omega = sqrt(k * (vec4<f32>(atmo.spin_gravity.w) + CAPILLARY_DISPERSION * k * k));
+    let resolved = vec3<f32>(1.0) - smoothstep(vec3<f32>(1.570796327), vec3<f32>(3.141592654), phase_span);
+    let variance = 0.5 * dot(driven * driven, tangent2 * (vec3<f32>(1.0) - resolved * resolved));
+    if (all(resolved == vec3<f32>(0.0))) {
+        return vec4<f32>(0.0, 0.0, 0.0, variance);
+    }
+    let space = (transpose(lattice) * p) * (cycles * (6.283185307 / RIPPLE_TILE_M));
+    let omega = sqrt(k * (vec3<f32>(atmo.spin_gravity.w) + CAPILLARY_DISPERSION * k * k));
     let time = params.time_s * omega;
-    let phase = space + offset + select(time, -time, projected >= vec4<f32>(0.0));
+    let phase = space + offset + select(time, -time, projected >= vec3<f32>(0.0));
     return vec4<f32>(axes * (resolved * driven * cos(phase)), variance);
 }
 
@@ -127,12 +118,16 @@ fn ripple_slope(relative: vec3<f32>, wind: vec3<f32>, up: vec3<f32>, footprint: 
     let centre = atmo.planet_center_radius.xyz;
     let p = relative - (centre - round(centre / RIPPLE_TILE_M) * RIPPLE_TILE_M);
     // Advance phases by the golden angle to avoid a common crest at the pole.
+    const angle = 2.39996323;
     var slope = vec4<f32>(0.0);
     for (var i = 0u; i < 4u; i++) {
-        let phase = (vec4<f32>(0.0, 1.0, 2.0, 3.0) + f32(i * 4u)) * 2.39996323;
-        let frame = PACKET_FRAME[i];
-        let packet = ripple_packet(frame * p, frame * wind, frame * up, footprint, i, phase);
-        slope += vec4<f32>(packet.xyz * frame, packet.w);
+        let phase = (vec3<f32>(0.0, 2.0, 4.0) + f32(i * 6u)) * angle;
+        let frame = PACKET_SIGN[i];
+        let a = ripple_packet(frame * p, frame * wind, frame * up, footprint, RIPPLE_AXES_A,
+            round(RIPPLE_CYCLES[i] * OCTAVE_EVEN), RIPPLE_STEEPNESS[i], phase);
+        let b = ripple_packet(frame * p, frame * wind, frame * up, footprint, RIPPLE_AXES_B,
+            round(RIPPLE_CYCLES[i] * OCTAVE_ODD), RIPPLE_STEEPNESS[i], phase + angle);
+        slope += (a + b) * vec4<f32>(frame, 1.0);
     }
     return slope;
 }

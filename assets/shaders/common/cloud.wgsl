@@ -160,6 +160,10 @@ fn cloud_sun_tau(point: vec3<f32>, sun: vec3<f32>) -> f32 {
     return optical_depth * CLOUD_EXTINCTION;
 }
 
+// The direct beam needs the low extinction cutoff over the entire
+// solar footprint, including the pixel filter at low resolution.
+const CLOUD_SOLAR_COS = 0.999;
+
 // Premultiplied radiance and opacity of only the obscuring cloud layer.
 fn cloud_transport(view: vec3<f32>, hit_depth: f32, steps: u32, jitter: f32) -> vec4<f32> {
     if (atmo.wind_and_flags.w < 0.5 || atmo.cloud_shell.w <= 1e-4) {
@@ -178,7 +182,8 @@ fn cloud_transport(view: vec3<f32>, hit_depth: f32, steps: u32, jitter: f32) -> 
     let cosine = clamp(dot(view, sun), -1.0, 1.0);
     let solar = atmo.solar_irradiance_alt.rgb;
     // The solar disc is thousands of times brighter than a typical cloud.
-    let cutoff = select(0.01, 1e-6, cosine > 0.999);
+    let direct = cosine > CLOUD_SOLAR_COS;
+    let cutoff = select(0.01, 1e-6, direct);
     var trans = 1.0;
     var light = vec3<f32>(0.0);
     var distance_moment = 0.0;
@@ -188,7 +193,7 @@ fn cloud_transport(view: vec3<f32>, hit_depth: f32, steps: u32, jitter: f32) -> 
         if (trans < cutoff || t >= path.y) {
             break;
         }
-        let coarse = CLOUD_SKIP_EMPTY && empty >= 3u;
+        let coarse = CLOUD_SKIP_EMPTY && !direct && empty >= 3u;
         let p = origin + view * t;
         let density = sample_cloud_density_ex(p, !coarse);
         if (density <= 1e-4) {

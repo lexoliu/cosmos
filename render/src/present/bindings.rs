@@ -814,13 +814,17 @@ impl ComputePresenter {
             "graph bloom_extract bg",
             &self.graph_pipelines.bloom_extract_layout,
             [
-                (0, self.overlay_params.as_entire_binding()),
+                (0, self.bloom_params[0].as_entire_binding()),
                 (1, wgpu::BindingResource::TextureView(final_hdr_view)),
                 (
                     2,
                     wgpu::BindingResource::TextureView(&self.graph_textures.bloom_down_views[0]),
                 ),
                 (3, self.exposure_state.as_entire_binding()),
+                (
+                    4,
+                    wgpu::BindingResource::Sampler(self.atmosphere.linear_clamp_sampler()),
+                ),
             ],
         );
         let down_bg = (0..(bloom_mips - 1))
@@ -842,7 +846,11 @@ impl ComputePresenter {
                                 &self.graph_textures.bloom_down_views[level + 1],
                             ),
                         ),
-                        (2, self.bloom_down_params[level].as_entire_binding()),
+                        (2, self.bloom_params[level + 1].as_entire_binding()),
+                        (
+                            3,
+                            wgpu::BindingResource::Sampler(self.atmosphere.linear_clamp_sampler()),
+                        ),
                     ],
                 )
             })
@@ -872,7 +880,7 @@ impl ComputePresenter {
                                 &self.graph_textures.bloom_up_views[level],
                             ),
                         ),
-                        (3, self.bloom_up_params[level].as_entire_binding()),
+                        (3, self.bloom_params[level + 1].as_entire_binding()),
                         (
                             4,
                             wgpu::BindingResource::Sampler(self.atmosphere.linear_clamp_sampler()),

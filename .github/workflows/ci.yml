@@ -186,6 +186,7 @@ jobs:
       - name: Run Nextest on affected member crates
         env:
           NEXTEST_CMDS: ${{ toJson(matrix.commands) }}
+          NEXTEST_PROFILE: lavapipe
           # Nextest already runs one process per available CPU. Keep
           # Lavapipe from creating another full worker pool in each one.
           LP_NUM_THREADS: "1"

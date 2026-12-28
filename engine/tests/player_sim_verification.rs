@@ -265,6 +265,80 @@ fn spherical_great_circle_traversal_crosses_all_six_hemispheres_without_gimbal_l
 }
 
 #[test]
+fn a_swimmer_can_grip_a_bank_and_release_it_before_landing() {
+    let mats = materials();
+    let sand = mats.id_of("sand").unwrap();
+    let water = mats.id_of("water").unwrap();
+    let mut world = VoxelWorld::new();
+    for z in -18..=1 {
+        for y in -5..=0 {
+            let pos = WorldPos { x: 0, y, z };
+            if z <= -2 {
+                world.set_voxel(pos, solid(sand));
+            } else if y < 0 {
+                world.set_voxel(pos, Voxel::new(0, water, 255, 293.0, 101_325.0));
+            }
+        }
+    }
+    let gravity = GravitySource {
+        center: WorldPos {
+            x: 0,
+            y: -5000,
+            z: 0,
+        },
+        surface_radius_m: 5000.0,
+        surface_gravity_mps2: 9.81,
+        soi_radius_m: 20_000.0,
+    };
+    let mut body = PlayerBody::spawn_at(WorldPos { x: 0, y: -3, z: 0 }, Some(&gravity));
+    body.set_forward_tangent(DVec3::NEG_Z);
+    let mut advance = |stroke| {
+        let previous = body.world_position();
+        let result = body.step(
+            &world,
+            &mats,
+            Some(&gravity),
+            &[],
+            PlayerMoveInput {
+                forward: 1.0,
+                jump: stroke,
+                crouch: !stroke,
+                ..PlayerMoveInput::default()
+            },
+            BodyMovementModifiers::default(),
+            1.0 / 60.0,
+        );
+        assert!(
+            body.world_position().distance(previous)
+                <= cosmos_engine::player_sim::BASE_WALK_SPEED_MPS / 60.0 + 0.001,
+            "{previous:?} -> {body:?}"
+        );
+        assert_eq!(result.auto_steps_performed, 0);
+        assert!(result.fall_damage.abs() < f32::EPSILON);
+        body
+    };
+    let grip = (0..180)
+        .map(|_| advance(true))
+        .find(|state| state.movement().climbing && state.world_position().y > 0.1)
+        .expect("did not grip bank");
+    assert!(grip.world_position().z > -1.0);
+    for _ in 0..90 {
+        advance(false);
+    }
+    assert!(advance(false).movement().head_submerged);
+    for _ in 0..210 {
+        advance(true);
+    }
+    let ashore = advance(true);
+    assert!(
+        ashore.movement().grounded && !ashore.movement().swimming,
+        "{ashore:?}"
+    );
+    assert_eq!(ashore.voxel().y, 1);
+    assert!(ashore.voxel().z < -5);
+}
+
+#[test]
 fn auto_step_swimming_climbing_zero_g_eva_and_leg_first_fall_damage() {
     let mats = materials();
     let stone_mat = mats.id_of("stone").expect("stone");

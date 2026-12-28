@@ -3103,6 +3103,149 @@ mod tests {
     }
 
     #[test]
+    fn wade_onto_the_starter_planets_sand_bank() {
+        use crate::app::{
+            AppScreen,
+            tests::{test_app, test_session},
+        };
+        use cosmos_core::coord::WorldPos;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let mut app = test_app(tmp.path());
+        let mut session = test_session(&app);
+        // Approach the west bank obliquely from two water cells out.
+        let start = WorldPos {
+            x: 102,
+            y: 4990,
+            z: -31,
+        };
+        let bank = WorldPos {
+            x: start.x - 2,
+            ..start
+        };
+        let water = session.materials().id_of("water").unwrap();
+        let sand = session.materials().id_of("sand").unwrap();
+        assert_eq!(session.world_mut().get_voxel_lazy(start).fluid_type, water);
+        assert_eq!(session.world_mut().get_voxel_lazy(bank).material, sand);
+        session.world_mut().get_voxel_lazy(WorldPos {
+            y: bank.y + 2,
+            ..bank
+        });
+        app.screen = AppScreen::InGame(session);
+        let mut client = super::ClientRuntime::new(app);
+        for jump in [false, true] {
+            let AppScreen::InGame(session) = &mut client.app.screen else {
+                panic!()
+            };
+            session.teleport_player_to(start);
+            let mut camera = super::CameraState::from_spawn(start);
+            camera.yaw_radians = 280.0_f32.to_radians();
+            client.camera = Some(camera);
+            client.player_body = None;
+            client.held_movement.forward = true;
+            client.held_movement.jump = jump;
+            let mut previous = None;
+            for _ in 0..120 {
+                client.advance_player_body(1.0 / 60.0);
+                let body = client.player_body.unwrap();
+                let camera = client.camera.unwrap();
+                assert_eq!(camera.position, body.voxel());
+                assert_eq!(camera.eye_offset, body.eye().1.to_array());
+                let pos = body.world_position_dvec3();
+                if let Some(last) = previous {
+                    // 4.8 m/s at 60 Hz, with 1 mm for the radial slope.
+                    assert!(
+                        pos.distance(last) <= 0.081,
+                        "jump={jump}: {last:?} -> {pos:?}"
+                    );
+                }
+                previous = Some(pos);
+                if body.is_on_ground() && body.voxel().x <= bank.x {
+                    break;
+                }
+            }
+            let body = client.player_body.unwrap();
+            assert!(
+                body.is_on_ground() && body.voxel().x <= bank.x,
+                "jump={jump}: {body:?}"
+            );
+            assert_eq!(body.voxel().y, bank.y + 1);
+        }
+    }
+
+    #[test]
+    fn held_forward_and_swim_up_walk_onto_a_sand_bank_without_a_second_jump() {
+        use crate::app::{
+            AppScreen,
+            tests::{test_app, test_session},
+        };
+        use cosmos_core::{coord::WorldPos, voxel::Voxel};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let mut app = test_app(tmp.path());
+        let mut session = test_session(&app);
+        let mut start = session.player_position();
+        start.y += 6;
+        let sand = session.materials().id_of("sand").unwrap();
+        let water = session.materials().id_of("water").unwrap();
+        let air = session.materials().id_of("air").unwrap();
+        for z in -14..=1 {
+            for y in -1..=7 {
+                let cell = WorldPos {
+                    y: start.y + y,
+                    z: start.z + z,
+                    ..start
+                };
+                let voxel = if z <= -2 && y <= 3 {
+                    Voxel::solid(sand)
+                } else {
+                    let fluid = if y < 3 { water } else { air };
+                    Voxel::new(0, fluid, 255, 293.0, 101_325.0)
+                };
+                session.world_mut().set_voxel_lazy(cell, voxel);
+            }
+        }
+        let body = super::PlayerBody::spawn_at(start);
+        session.sync_player_body(&body);
+        assert!(session.survival_environment().head_submerged);
+        app.screen = AppScreen::InGame(session);
+        let mut client = super::ClientRuntime::new(app);
+        client.player_body = Some(body);
+        client.held_movement.forward = true;
+        client.held_movement.jump = true;
+        let mut landed = false;
+        let mut last = body.world_position_dvec3();
+        for _ in 0..210 {
+            client.advance_player_body(1.0 / 60.0);
+            let body = client.player_body.unwrap();
+            let camera = client.camera.unwrap();
+            let AppScreen::InGame(session) = &client.app.screen else {
+                panic!()
+            };
+            assert_eq!(session.player_position(), body.voxel());
+            assert_eq!(camera.position, body.voxel());
+            assert_eq!(camera.eye_offset, body.eye().1.to_array());
+            let pos = body.world_position_dvec3();
+            // 4.8 m/s at 60 Hz, with 1 mm for the radial slope.
+            assert!(pos.distance(last) <= 0.081, "{last:?} -> {pos:?}");
+            assert!(!landed || body.is_on_ground());
+            landed |= body.is_on_ground();
+            last = pos;
+        }
+        let body = client.player_body.unwrap();
+        let AppScreen::InGame(session) = &mut client.app.screen else {
+            panic!()
+        };
+        assert!(
+            landed && body.is_on_ground() && !body.is_flying(),
+            "{body:?}"
+        );
+        assert!(session.survival_environment().breathable_gas);
+        assert_eq!(body.voxel().y, start.y + 4);
+        assert!(body.voxel().z < start.z - 4);
+    }
+
+    #[test]
     fn remote_swimming_sends_only_submerged_steps_with_headroom() {
         use crate::app::{
             AppScreen,

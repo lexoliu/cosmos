@@ -1184,6 +1184,22 @@ fn windy_water_keeps_its_phase_when_the_planet_moves_to_the_origin() {
     // The 20 micrometre crossing must produce a fraction of the change
     // from advancing 5 cm, about one full wavelength of the third band.
     assert!(seam < 0.1 * ripple, "tile seam {seam}, ripple {ripple}");
+
+    // At the same point and time, turn the 5 m/s wind through a right
+    // angle. Both headings must drive waves and change the reflection.
+    let [across, calm] = [[-3.0, 0.0, 4.0], [0.0; 3]].map(|wind| {
+        presenter.set_wind_velocity(wind);
+        presenter.reset_temporal_history();
+        presenter.render_and_readback_hdr_buffer(d, q).2
+    });
+    let along = mean_change(&moved, &calm);
+    let turned = mean_change(&across, &calm);
+    let rotation = mean_change(&moved, &across);
+    // Compare with the change over one ripple, ignoring seam noise.
+    assert!(
+        along.min(turned).min(rotation) > seam.max(0.1 * ripple),
+        "wind response {along}, {turned}, rotation {rotation}, seam {seam}, ripple {ripple}"
+    );
 }
 
 fn layered_water(gpu: &TestGpu) -> (ComputePresenter, cosmos_render::material_gpu::LiquidLayers) {

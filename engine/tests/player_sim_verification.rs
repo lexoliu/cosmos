@@ -265,6 +265,77 @@ fn spherical_great_circle_traversal_crosses_all_six_hemispheres_without_gimbal_l
 }
 
 #[test]
+fn grid_player_checks_the_entire_stride_in_every_gravity_frame() {
+    use cosmos_core::direction::Direction;
+    use cosmos_engine::{AuthoritativeSimulation, SimulationConfig};
+
+    let materials = materials();
+    let planets = compiled_assets::planets();
+    let planet = planets.get_by_name("start").unwrap();
+    let sim = AuthoritativeSimulation::new(
+        &materials,
+        planet,
+        &compiled_assets::biomes(),
+        &compiled_assets::vegetation(),
+        &planets,
+        &SimulationConfig::default(),
+    )
+    .unwrap();
+    let stone = Voxel::solid(materials.id_of("stone").unwrap());
+    let liquid = Voxel::VACUUM.with_fluid(materials.id_of("water").unwrap(), u8::MAX);
+    let air = Voxel::VACUUM.with_fluid(materials.id_of("air").unwrap(), u8::MAX);
+    for up in Direction::all() {
+        // Straddle a chunk boundary, including negative coordinates.
+        let from = up.surface_offset(planet.center, -1, planet.radius, 0);
+        let at = |x, h| up.surface_offset(from, x, h, 0);
+        let east = up.surface_direction(Direction::PosX);
+        let mut world = VoxelWorld::new();
+        let step = |world: &VoxelWorld, pos, dir| sim.player_step(world, &materials, pos, dir);
+        for h in -2..=3 {
+            world.set_voxel(at(0, h), if h <= 0 { liquid } else { air });
+        }
+        assert_eq!(step(&world, from, east), None);
+        for h in -2..=3 {
+            world.set_voxel(at(1, h), if h <= 0 { stone } else { air });
+        }
+        assert_eq!(step(&world, from, up), None);
+        assert_eq!(step(&world, from, up.opposite()), Some(at(0, -1)));
+        for level in [1, 64, 128, u8::MAX] {
+            world.set_voxel(from, liquid.with_fluid(liquid.fluid_type, level));
+            assert_eq!(step(&world, at(0, -1), up), Some(from));
+            assert_eq!(step(&world, from, up), None);
+            assert_eq!(step(&world, from, up.opposite()), Some(at(0, -1)));
+            assert_eq!(step(&world, from, east), Some(at(1, 1)));
+        }
+        world.set_voxel(from, Voxel::solid(liquid.fluid_type));
+        assert_eq!(step(&world, at(0, -1), up), None);
+        world.set_voxel(from, liquid);
+        assert_eq!(step(&world, from, east), Some(at(1, 1)));
+        assert_eq!(step(&world, at(1, 1), east.opposite()), Some(from));
+        assert_eq!(step(&world, at(1, 1), up), None);
+        for blocker in [at(0, 2), at(1, 2), at(1, 1)] {
+            world.set_voxel(blocker, stone);
+            assert_eq!(step(&world, from, east), None, "{up:?} {blocker:?}");
+            world.set_voxel(blocker, air);
+        }
+        // Air density provides no buoyancy. A wader can still push off the bed.
+        world.set_voxel(from, air);
+        world.set_voxel(at(0, -1), air);
+        assert_eq!(step(&world, from, east), None);
+        world.set_voxel(at(0, -1), stone);
+        assert_eq!(step(&world, from, east), Some(at(1, 1)));
+        for h in [-2, -1, 0] {
+            world.set_voxel(at(1, h), air);
+        }
+        assert_eq!(step(&world, from, east), None);
+        world.set_voxel(at(1, -2), stone);
+        assert_eq!(step(&world, from, east), Some(at(1, -1)));
+        world.set_voxel(at(1, 1), stone);
+        assert_eq!(step(&world, from, east), None);
+    }
+}
+
+#[test]
 fn a_swimmer_can_grip_a_bank_and_release_it_before_landing() {
     let mats = materials();
     let sand = mats.id_of("sand").unwrap();

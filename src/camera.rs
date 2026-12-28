@@ -88,7 +88,7 @@ impl CameraState {
         (right, right.cross(forward), forward)
     }
 
-    /// Return the nearest cardinal direction corresponding to `movement` from the current yaw.
+    /// Map a yaw-relative step into the cardinal axes of the world.
     #[must_use]
     pub fn direction(self, movement: CameraMove) -> Direction {
         let basis = match movement {
@@ -97,7 +97,20 @@ impl CameraState {
             CameraMove::Left => self.yaw_radians - std::f32::consts::FRAC_PI_2,
             CameraMove::Right => self.yaw_radians + std::f32::consts::FRAC_PI_2,
         };
-        cardinal_direction(basis)
+        let (x, y, z) = cardinal_direction(basis).offset();
+        let heading = self.frame * glam::IVec3::new(x, y, z).as_vec3();
+        let projection = |direction: Direction| {
+            let (x, y, z) = direction.offset();
+            heading.dot(glam::IVec3::new(x, y, z).as_vec3())
+        };
+        let [first, others @ ..] = Direction::all();
+        others.into_iter().fold(first, |best, next| {
+            if projection(next) > projection(best) {
+                next
+            } else {
+                best
+            }
+        })
     }
 
     /// Apply raw pointer deltas using default sensitivity and non-inverted pitch.

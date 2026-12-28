@@ -1406,13 +1406,16 @@ fn temporal_crystal_paths_keep_the_ice_glass_seam_in_air_and_water() {
     presenter.set_camera_offset(0.0, 0.5, 0.5);
     // The sun at the nadir leaves a constant night sky behind the panes.
     let mut builder = S64Builder::new();
-    for medium in [0, liquid] {
+    // At 37 pixels and 60 degrees the centres of adjacent pixels are
+    // 8 cm apart on the near sheet and 30 cm apart on the distant one.
+    // The latter exercises the projected footprint beyond the 25 cm limit.
+    for (medium, pane) in [(0, 14), (liquid, 14), (0, 7), (liquid, 7)] {
         let cells = std::array::from_fn::<_, CHUNK_VOLUME, _>(|i| {
             let p = LocalPos::from_index(i);
             match p.z {
-                14 if p.x < 16 => ice,
-                14 => glass,
-                15..=20 => medium,
+                z if z == pane && p.x < 16 => ice,
+                z if z == pane => glass,
+                z if z > pane && z <= 20 => medium,
                 _ => 0,
             }
         });
@@ -1482,7 +1485,7 @@ fn temporal_crystal_paths_keep_the_ice_glass_seam_in_air_and_water() {
                     // Match the temporal water test's tenth-of-a-stop tolerance.
                     assert!(
                         (a / b).log2().abs() < 0.1,
-                        "medium {medium} {tier:?} phase {phase}: {colour:?} vs {tint:?}, {sampled:?} vs {full:?}"
+                        "pane {pane} medium {medium} {tier:?} phase {phase}: {colour:?} vs {tint:?}, {sampled:?} vs {full:?}"
                     );
                 }
             }
@@ -1587,7 +1590,8 @@ fn partial_water_refracts_only_below_the_free_surface() {
         .with_resolution(64, 64)
         .with_spp(8)
         .with_max_bounces(4);
-    let views = [1.75, 1.15].map(|height| {
+    let heights = [1.75, 1.15];
+    let views = heights.map(|height| {
         presenter.set_camera_offset(0.5, height, 0.5);
         presenter.reset_temporal_history();
         let (w, h, live) = presenter.render_and_readback_hdr_buffer(d, q);
@@ -1602,6 +1606,21 @@ fn partial_water_refracts_only_below_the_free_surface() {
     });
     for (air, water) in views[0].into_iter().zip(views[1]) {
         assert!(air > 1.0 && air > water * 2.0, "air and water: {views:?}");
+    }
+
+    // Let the renderer detect each crossing. Stay underwater for an extra
+    // frame so the first air and water views exercise both history slots.
+    for medium in [0, 1, 1, 0, 1] {
+        presenter.set_camera_offset(0.5, heights[medium], 0.5);
+        let (w, h, pixels) = presenter.render_and_readback_hdr_buffer(d, q);
+        let actual = central_luminance(&pixels, w, h);
+        let expected = views[medium][0];
+        // With jitter off, allow a binary16 rounding step in the HDR signal.
+        assert!(
+            (actual - expected).abs() <= expected * 0.001,
+            "eye at {} m, expected {expected}, got {actual}",
+            heights[medium]
+        );
     }
 }
 
@@ -1738,6 +1757,191 @@ fn central_luminance<const N: usize>(hdr: &[[f32; N]], w: u32, h: u32) -> f32 {
         w / 2 + 4,
         h / 2 + 4,
     ))
+}
+
+fn lamp_tank(gpu: &TestGpu, mut palette: Vec<MaterialGpu>) -> ComputePresenter {
+    let _ = cosmos_render::material_gpu::LiquidLayers::append(&mut palette, 5);
+    let mut presenter =
+        ComputePresenter::new(&gpu.device, wgpu::TextureFormat::Rgba16Float, 64, 64);
+    presenter.upload_material_palette(&gpu.device, &gpu.queue, &palette);
+    presenter.set_temporal_upscaling_enabled(false);
+    presenter.set_camera_origin(16, 10, 16);
+    presenter.set_camera_offset(0.5, 0.5, 0.5);
+    presenter.set_camera_angles(0.0, -std::f32::consts::FRAC_PI_2);
+    presenter.set_sun_direction(0.0, -1.0, 0.0);
+    presenter
+}
+
+// The bed spans y=8, the ceiling y=13. Seal the sides too, otherwise
+// shallow bounce rays can reach the night sky when the lamp is off.
+fn fill_lamp_tank(
+    gpu: &TestGpu,
+    presenter: &mut ComputePresenter,
+    ceiling: u16,
+    lamp_y: Option<u8>,
+    divider_top: u8,
+) {
+    let mut tank = [0u16; CHUNK_VOLUME];
+    for (index, material) in tank.iter_mut().enumerate() {
+        let pos = LocalPos::from_index(index);
+        *material = match (pos.x, pos.y, pos.z) {
+            (_, 8, _) => 1,
+            (_, 13, _) => ceiling,
+            (0 | 31, 9..=12, _) | (_, 9..=12, 0 | 31) => 2,
+            (19, y, 16) if lamp_y == Some(y) => 3,
+            (18, y @ 9..=12, _) if y <= divider_top => 2,
+            (_, 9..=12, _) => 5,
+            _ => 0,
+        };
+    }
+    let chunk = S64Builder::new().build_for_chunk_material(&tank);
+    presenter
+        .upsert_chunk_s64(ChunkCoord { x: 0, y: 0, z: 0 }, &chunk)
+        .unwrap();
+    presenter.flush_scene_arena(&gpu.device, &gpu.queue);
+}
+
+#[test]
+fn submerged_lamp_lights_the_bed_until_blocked_or_removed() {
+    let gpu = shared_test_gpu();
+    let (d, q) = (&gpu.device, &gpu.queue);
+    let mut presenter = lamp_tank(&gpu, water_and_scene_palette());
+    let tracer = ReferenceRenderer::new(d);
+    // The path tracer must bounce off the bed to see the off-axis lamp.
+    let config = ReferenceConfig::default()
+        .with_resolution(64, 64)
+        .with_spp(128)
+        .with_max_bounces(1);
+    let mut sample = |frame, lamp, divider| {
+        fill_lamp_tank(&gpu, &mut presenter, 2, lamp, divider);
+        presenter.set_frame_index(frame);
+        let (w, h, pixels) = presenter.render_and_readback_hdr_buffer(d, q);
+        assert_eq!(
+            presenter.emissive_light_count(),
+            usize::from(lamp.is_some())
+        );
+        let reference = tracer
+            .render_presenter_scene(d, q, &presenter, &config)
+            .unwrap();
+        assert!(reference.all_finite());
+        let live = mean_rgb(&pixels, w, w / 2 - 8, h / 2 - 8, w / 2 + 8, h / 2 + 8);
+        let expected = mean_rgb(
+            &reference.pixels,
+            w,
+            w / 2 - 8,
+            h / 2 - 8,
+            w / 2 + 8,
+            h / 2 + 8,
+        );
+        [live, expected]
+    };
+
+    let bright = sample(0, Some(11), 8);
+    let shadow = sample(1, Some(11), 12);
+    let removed = sample(2, None, 8);
+    let [live, target] = bright;
+    for (value, reference) in live.into_iter().zip(target) {
+        // The tracer samples the finite square. Allow the direct pass
+        // the same angular approximation error as the dry room.
+        assert!(
+            (value - reference).abs() < reference * 0.15,
+            "lamp on a submerged bed: live={live:?}, reference={target:?}"
+        );
+    }
+    assert!(
+        shadow
+            .into_iter()
+            .chain(removed)
+            .flatten()
+            .all(|v| v.abs() < 1e-4),
+        "light in a sealed tank: wall={shadow:?}, off={removed:?}"
+    );
+}
+
+#[test]
+fn submerged_bed_receives_the_colour_of_a_lit_ceiling() {
+    let gpu = shared_test_gpu();
+    let (d, q) = (&gpu.device, &gpu.queue);
+    let mut palette = water_and_scene_palette();
+    palette[3].albedo_roughness = [1.0, 1.0, 1.0, 0.8];
+    for tint in [[0.90, 0.32, 0.04, 0.95], [0.04, 0.32, 0.90, 0.95]] {
+        palette.push(MaterialGpu {
+            albedo_roughness: tint,
+            ..palette[1]
+        });
+    }
+    let mut presenter = lamp_tank(&gpu, palette);
+    let tracer = ReferenceRenderer::new(d);
+    let config = ReferenceConfig::default()
+        .with_resolution(64, 64)
+        .with_spp(256)
+        .with_max_bounces(2);
+    // The divider hides the lamp from the whole visible bed. A two-bounce
+    // ray can reach the white source by reflecting off the coloured ceiling.
+    let mut frame = 0;
+    let mut sample = |ceiling, lamp, divider| {
+        fill_lamp_tank(&gpu, &mut presenter, ceiling, lamp, divider);
+        let dark = divider == 12 || lamp.is_none();
+        let mut live = [0.0; 3];
+        // Allow one reservoir lifetime for convergence and measure half
+        // a blue-noise cycle. Dark controls must pass on the very first frame.
+        let count = if dark { 1 } else { 48 };
+        for step in 0..count {
+            presenter.set_frame_index(frame);
+            frame += 1;
+            if !dark && step < 16 {
+                let mut encoder =
+                    d.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+                presenter.encode_compute_only(d, q, &mut encoder, 1);
+                q.submit([encoder.finish()]);
+                continue;
+            }
+            let (w, _, hdr) = presenter.render_and_readback_hdr_buffer(d, q);
+            let color = mean_rgb(&hdr, w, 16, 16, 48, 48);
+            for (sum, v) in live.iter_mut().zip(color) {
+                *sum += if dark { v } else { v / 32.0 };
+            }
+        }
+        presenter.set_frame_index(frame);
+        frame += 1;
+        let (w, _, direct) = presenter.render_and_readback_di(d, q);
+        let straight = mean_rgb(&direct, w, 16, 16, 48, 48);
+        assert!(
+            straight.into_iter().all(|v| v.abs() < 1e-5),
+            "direct {straight:?}"
+        );
+        let reference = tracer
+            .render_presenter_scene(d, q, &presenter, &config)
+            .unwrap();
+        assert!(reference.all_finite());
+        let expected = mean_rgb(&reference.pixels, w, 16, 16, 48, 48);
+        [live, expected]
+    };
+    let warm = sample(6, Some(10), 10);
+    let cool = sample(7, Some(10), 10);
+    let closed = sample(7, Some(10), 12);
+    let removed = sample(7, None, 10);
+    for [live, reference] in [warm, cool] {
+        let peak = reference.iter().copied().fold(0.0, f32::max);
+        assert!(peak > 1e-3);
+        for (v, expected) in live.into_iter().zip(reference) {
+            assert!(
+                (v - expected).abs() < peak * 0.20,
+                "ceiling bounce: live={live:?}, reference={reference:?}"
+            );
+        }
+    }
+    for (a, b) in warm.into_iter().zip(cool) {
+        assert!(a[0] > b[0] * 4.0 && b[2] > a[2] * 4.0);
+    }
+    assert!(
+        closed
+            .into_iter()
+            .chain(removed)
+            .flatten()
+            .all(|v| v.abs() < 1e-4),
+        "indirect light in a sealed tank: wall={closed:?}, off={removed:?}"
+    );
 }
 
 #[test]

@@ -31,7 +31,7 @@ Because a chunk has edge length `32 = 2 × 4 × 4` (`32³ = 32 768` voxels, wher
 - **Level 1 (branch, `4×4×4` = 64 children of `4³` voxels per `16³` octant; 512 sub-blocks per chunk)**: `u64` child occupancy bitmask + population-count rank offset + per-branch dominant `MaterialId` table for L1 LOD shading.
 - **Level 2 (leaf, `4×4×4` = 64 voxels)**: either a single uniform-leaf descriptor (`UNIFORM_LEAF_FLAG | MaterialId`) when all 64 voxels match, or 16 `u64` words packing 64 `u16` `MaterialId`s. Bits 48–55 in the mixed descriptor flag uniform 2×2×2 octants in x, y, z bit order. Skip those octants in one step only for empty space and full water. Resolve partial liquid levels and foliage per voxel.
 - **Memory**: ≈ `0.19–0.5 B/voxel` (`~6–16 KB` per non-trivial terrain chunk; uniform chunks collapse to a handful of words).
-- **Traversal**: GPU ray march skips empty `32³` chunks, empty `16³` octants, and empty `4³` blocks in a single DDA jump.
+- **Traversal**: CPU and GPU traversal skip empty 32 m chunks, 16 m octants and 4 m leaves in one DDA step. When all eight bits for an aligned 2×2×2 group of leaves are clear in the branch mask, skip the entire 8 m cube.
 
 ### CPU/GPU split
 
@@ -103,29 +103,14 @@ Ray-traced shadows, reflections, and ReSTIR GI bounce rays routinely strike geom
 
 ## Rendering pipeline (real-time mode)
 
-The compute pipeline executes passes in strict dependency order within pre-allocated max-resolution render targets:
+The real-time graph uses preallocated render targets. Each group of dependent dispatches shares a compute pass. Profiled frames isolate individual dispatches for timestamp queries.
 
-```
-Ray March (primary world S64 + dynamic VoxelBody instances, sub-pixel jitter)
-    → G-buffer (position_depth rgba32float, normal_material rgba32uint, motion rg16float)
-        → Water Surface & Refraction Trace (radial Gerstner waves, Fresnel + secondary Snell ray to seabed)
-            → ReSTIR DI & Shadow Visibility (sun + emissive voxel reservoirs, S64 visibility ray)
-                → ReSTIR GI (half-resolution diffuse paths, light visibility and reservoir reuse)
-                    → Temporal-Spatial Denoise (motion-vector reprojection + disocclusion clamp + à-trous)
-                        → Reflections (half-res STBN GGX importance sampling + Kulla-Conty LUT)
-                            → Subsurface Scattering (inward -N S64 thickness + wrap diffuse)
-                                → Direct & Indirect Shade Resolve (Cook-Torrance GGX + voxel AO + water Beer-Lambert)
-                                    → Atmosphere & Aerial Perspective (Bruneton LUT sky + 3D froxel inscatter)
-                                        → Volumetric Clouds (reading CPU weather field) & Volumetric Light Shafts
-                                            → Celestial Background (1024² star cubemap + distant planet spheres)
-                                                → Compute Particles (emit → S64/wind update → screen-tile-binned sorted blend)
-                                                    → Bloom (tier-scaled 4/6-mip 13-tap chain) & Eye Adaptation (64-bin histogram, dt pupil model)
-                                                        → Tone Mapping (AgX to sRGB on LDR surfaces; linear scRGB bypass on Rgba16Float HDR)
-                                                            → Temporal Upscale (ComputeTAAU / MetalFX / DLSS at current DRS RenderScale)
-                                                                → Final egui-wgpu Raster UI Overlay → Swapchain Surface
-```
-
-All 3D passes are compute shaders composed at compile time.
+1. Trace the primary ray through terrain and moving bodies. Write camera-relative position, depth, normal, material and motion. Prepare the cloud illumination map.
+2. Above water, launch the surface reflection and refraction paths as soon as cloud lighting is available. They can overlap the air-side shadow rays.
+3. Evaluate direct lighting and cache the visible surface finish. Underwater, use this cache to light the bed and trace the eye’s access to the sun and sky. Ice and glass use the current surface cache on both sides of the waterline.
+4. Trace and denoise indirect light at half resolution. In air, also resolve GGX reflections and subsurface scattering. These paths can run independently of the interface rays.
+5. Combine the lighting with the interface transport at full resolution. Capture linear lighting for verification here. Above water, apply aerial perspective, celestial background and clouds. Resolve volumetric light shafts.
+6. Simulate, bin and composite particles. Adapt exposure, apply bloom, composite in the selected display range and run the temporal upscaler. Rasterize the UI onto the swapchain last.
 
 ### Primary ray march — `raymarch.wgsl`
 
@@ -168,24 +153,21 @@ Output: `storage texture 2d<rgba16float>` (HDR intermediate buffer).
 
 ### Direct illumination — ReSTIR DI
 
-The shade pass uses **ReSTIR DI** for direct lighting in scenes with many emissive voxels (torches, lava, neon signs, glowing creature parts). The same per-pixel reservoir machinery used for GI is reused for DI:
+Trace the solar disc separately. For emissive voxels, draw candidates proportional to light power. Reproject the previous temporal reservoir with motion vectors. Reject occluded winners before reuse. Combine surface-compatible neighbours and check the final connection against the current scene.
 
-- Each pixel maintains a reservoir over candidate light samples (sun + N point lights).
-- Initial candidates are drawn proportional to light power.
-- Temporal reuse pulls reservoirs from the previous frame via motion vectors.
-- Reject fully occluded winners before reuse. Spatial reuse samples 3–5 neighbours and checks the final connection against the current scene.
-
-Sample the exposed square of the emitter and integrate RGB extinction along the segment to the receiver. Water contributes only its occupied length. Glass, ice and foliage filter the light by wavelength. Apply transmission once to the selected direct or secondary light sample, including shadows from moving bodies.
+For each exposed face toward the receiver, compute its projected solid angle from that face’s distance, area and orientation. Sum the first angular moments to obtain the incident direction and weight. Sample a face in proportion to its solid angle, then sample a point on its square. Integrate RGB extinction along the segment to the receiver. Water contributes only its occupied length. Glass, ice and foliage filter the light by wavelength. Apply transmission once to the selected direct or secondary light sample, including shadows from moving bodies.
 
 Detached terrain keeps its source grid for procedural materials and wind. Resolve leaf gaps, spectral extinction, bark orientation and inward scattering thickness in the moving shape. Combine rigid displacement with wind for reprojection. Interaction rays still target whole cells.
 
 ### Shadows — `shadow.wgsl`
 
-Per G-buffer pixel: cast ray toward the ReSTIR-chosen light direction using S64-accelerated march → shadow mask texture. STBN-jittered sun sample direction provides soft shadows for the disc-area sun.
+Trace from the visible surface toward the solar disc through the S64 scene. Jitter the direction with spatiotemporal blue noise to resolve soft shadows in the RGB visibility mask.
 
 ### Global illumination — `gi.wgsl` (ReSTIR GI)
 
 Trace one cosine-weighted diffuse path per sampled half-resolution pixel. At the first surface evaluate direct sunlight, emissive lights and a second cosine-weighted direction. A continuation can reach the sky above the local horizon through clouds or strike another sunlit surface. This lets skylight reach vertical walls even when the sun is hidden and lets bright ground illuminate overhangs. The sky term excludes the solar disc.
+
+For both direct and indirect light, keep only the temporal reservoirs across frames. The spatial pass resolves directly to radiance. Replacing or removing resident terrain or changing the material palette invalidates lighting and denoiser history even when the visible surface and emitter list stay fixed. A surface crossing also resets temporal reconstruction. Trace the full half-resolution GI grid when lighting history resets, then alternate checkerboard samples with validated reprojection.
 
 Reproject each reservoir with the motion vector and validate the previous surface before reusing the weight and sample count. Reject secondary hits on moving parts across frames. Resample neighbouring reservoirs with a change of solid angle and verify visibility against the scene. Resolve indirect irradiance against the full-resolution geometry.
 
@@ -210,7 +192,7 @@ Reproject each reservoir with the motion vector and validate the previous surfac
 
 Keep the front face in the primary depth, motion and interaction buffers. For transparent crystal terrain, resolve the specular surface separately from transmission. An opaque backing such as a solar panel retains its ordinary surface response. Follow the refracted ray through connected cells to the next material change, bending at each interface by Snell’s law. Compute unpolarized Fresnel weights and retain the incident medium on total internal reflection. The real-time pass allows two crossings per reflection bounce plus a pair for internal reflection. The reference renderer independently samples the two lobes up to its path depth. Paths through transparent interfaces retain the solar disc unless a reflected glint already accounts for it.
 
-Use the same rotating 2×2 sampling pattern as water for secondary paths on smooth sheets. At the high tier’s lowest adaptive sampling budget, rotate one path pair through 2×3 pixels and interpolate by distance between the sampled rows. Gather independent boundary paths into dense workgroup batches. Surface frost and colour remain per pixel. Share only across matching materials, planes and sides of the critical angle at entry and at a parallel exit. Trace the projected critical rim and unjittered frames independently. Compute the entry Fresnel split and the water segment to the eye per pixel.
+Use the same rotating 2×2 sampling pattern as water for secondary paths on smooth sheets. At the high tier’s lowest adaptive sampling budget, rotate one path pair through 2×3 pixels and interpolate by distance between the sampled rows. For a 2×3 group, limit reuse to the larger of 0.25 m and the group’s projected pixel-centre diagonal on the face, always below 1 m. Other groups retain the 0.25 m limit. Gather independent boundary paths into dense workgroup batches. Surface frost and colour remain per pixel. Share only across matching materials, planes and sides of the critical angle at entry and at a parallel exit. Trace the projected critical rim and unjittered frames independently. Compute the entry Fresnel split and the water segment to the eye per pixel.
 
 Integrate RGB absorption over the actual distance in each medium. Model ice inclusions with scattering coefficient `-ln(1 - opacity) × subsurface` per metre and a tinted, isotropic single-scattering source. Steep faces integrate the outward half of the sky with two-point Gauss quadrature in both azimuth and sine of elevation so a snow cap can shade the top while admitting light through the side. Bilinearly interpolate the diffuse visibility at the four corners of the metre face, sampling just inside the cell. Use the excess roughness of frost and fractures above the clear finish to partition the transmitted lobe between a diffuse surface layer and the ice volume. Clear glass has neither kind of scattering. For a water column under ice, transmit the solar beam through both interfaces and account for the lid’s extinction. Use the crystal volume integral in place of the surface scattering approximation.
 
@@ -250,7 +232,7 @@ Real-time and reference rendering share the wave field, dielectric interface, ab
 
 Share rays only across matching interface orientations, heights and optical paths. Reconstruct reflected and transmitted light with slope weights from the local GGX width. Keep internal reflection separate from transmission. Reuse bed visibility on matching materials and resolve sediment colour, caustics and water extinction for each eye ray. Trace independent paths at discontinuities and in unjittered views. Spatial samples from the current frame remain valid when the temporal history is reset. When the projected pixel width on water is below one eighth of the shortest capillary wavelength, one sample per 2×2 quad resolves at least four samples per wavelength. Increase diagonal sampling smoothly up to the available budget as the width reaches one quarter of that wavelength.
 
-**Underwater rendering**. A submerged eye traces to the first solid, moving body or exit interface. Store its actual depth, normal, material, body slot and motion in the primary G-buffer. Cache the procedural colour, roughness and normal of the first solid, including moving bodies. Use the hit in water shading and temporal reconstruction. Evaluate refracted and internally reflected bed materials along the actual path, scaling the ray cone by the refractive index ratio at each crossing. Resolve GGX reflectance relative to the incident medium. Apply corner occlusion to indirect light without counting liquid extinction again. Trace the light reaching the eye once per submerged frame. Invalidate history on crossing the surface. Underwater transport replaces the opaque surface and aerial passes, retaining cloud illumination, particles and post-processing.
+**Underwater rendering**. A submerged eye traces to the first solid, moving body or exit interface. Store its actual depth, normal, material, body slot and motion in the primary G-buffer. Cache the procedural colour, roughness and normal of the first solid, including moving bodies. Use the hit in water shading and temporal reconstruction. Evaluate refracted and internally reflected bed materials along the actual path, scaling the ray cone by the refractive index ratio at each crossing. Resolve GGX reflectance relative to the incident medium. Apply corner occlusion to indirect light without counting liquid extinction again. Trace the light reaching the eye once per submerged frame. Invalidate history on crossing the surface. Retain emissive direct light, indirect light and denoising on submerged solids. Secondary paths account for spectral attenuation along the selected segment, refracted sunlight, shadowed caustics, transmission through ice and internal reflection. Combine their contribution with the refracted sun, surface emission and in-scattering once along the eye segment. Skip aerial perspective and keep cloud illumination, particles and post-processing.
 
 - **Volumetric absorption**: exponential colour attenuation along the view ray using `OpticalProps.absorption` per metre (red light absorbed first, producing the characteristic blue-green tint at depth).
 - **Underwater god rays**: volumetric light shafts cast through the water surface, modulated by wave normal refraction (sunlight caustic patterns on the seabed).

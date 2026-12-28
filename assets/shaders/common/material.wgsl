@@ -165,6 +165,11 @@ fn interface_f0(id: u32, color: vec3<f32>, incident_ior: f32) -> vec3<f32> {
     return mix(vec3<f32>(dielectric), clamp(tint, vec3<f32>(0.0), vec3<f32>(1.0)), material_metallic_of(id));
 }
 
+fn primary_f0(material: u32, albedo: vec3<f32>) -> vec3<f32> {
+    let submerged = (params.scene_flags & SCENE_SUBMERGED) != 0u;
+    return interface_f0(material, albedo, select(IOR_AIR, IOR_WATER, submerged));
+}
+
 fn surface_f0(id: u32, color: vec3<f32>) -> vec3<f32> {
     return interface_f0(id, color, 1.0);
 }
@@ -196,6 +201,26 @@ fn unpack_surface(bits: vec2<u32>) -> Surface {
     return Surface(ar.rgb * ar.rgb * 4.0, ar.a, normalize(vec3<f32>(xy + correction, z)));
 }
 
+const IOR_AIR: f32 = 1.0;
+const IOR_WATER: f32 = 1.333;
+/// Beer-Lambert spectral absorption coefficient (m^-1): red attenuates rapidly
+/// while blue-green penetrates metres deeper.
+const WATER_ABSORPTION: vec3<f32> = vec3<f32>(0.38, 0.13, 0.055);
+// Clear coastal water, 50 m scattering mean free path at 532 nm.
+// The particulate power law b(lambda) = b(532) * 532/lambda uses
+// the same three wavelengths as dispersion above.
+const WATER_SCATTERING = (0.02 * 532.0) / vec3<f32>(656.0, 532.0, 450.0);
+fn water_absorption_coeff() -> vec3<f32> {
+    let mat_abs = material_absorption_of(params.water_material_id);
+    if (dot(mat_abs, mat_abs) > 1e-6) {
+        return mat_abs;
+    }
+    return WATER_ABSORPTION;
+}
+
+fn water_extinction() -> vec3<f32> {
+    return water_absorption_coeff() + WATER_SCATTERING;
+}
 // Fresh water at 20 °C, 0.0728 N/m divided by 998.2 kg/m³.
 const CAPILLARY_DISPERSION = 0.0728 / 998.2;
 

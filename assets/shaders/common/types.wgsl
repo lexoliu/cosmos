@@ -87,6 +87,7 @@ struct Params {
 const SCENE_SELECTION = 1u;
 const SCENE_DYNAMIC_BODIES = 2u;
 const SCENE_SUBMERGED = 4u;
+const SCENE_LIGHTING_HISTORY = 8u;
 
 /// Dynamic `VoxelBody` motion region for body-relative motion vector emission.
 /// Mirrors `BodyMotionRegion` in `render/src/drs.rs`.

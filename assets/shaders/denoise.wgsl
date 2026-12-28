@@ -85,7 +85,7 @@ fn run_temporal(coord: vec2<i32>, half_size: vec2<i32>, full_limit: vec2<i32>) {
         return;
     }
 
-    if (params.history_valid == 0u) {
+    if ((params.scene_flags & SCENE_LIGHTING_HISTORY) == 0u) {
         textureStore(signal_out, coord, vec4<f32>(current, 1.0));
         return;
     }

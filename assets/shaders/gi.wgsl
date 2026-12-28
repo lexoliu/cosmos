@@ -4,7 +4,8 @@
 // daylight leak with physically based secondary bounce tracing and reservoir
 // resampling:
 //   - `mode == 0u` (Bounce Trace + Direct/Shadow/Emission Eval + Temporal Reuse):
-//     Fires 1 STBN cosine-weighted hemisphere ray per half-res pixel through S64.
+//     Fires one cosine-weighted ray per half-res pixel on the first frame.
+//     With valid history it alternates traced and reprojected pixels.
 //     On a surface hit, evaluates direct sunlight with an S64 shadow ray, direct
 //     emissive voxel lighting via power-weighted alias sampling + S64 visibility,
 //     unindexed surface emission and a cosine-weighted continuation toward
@@ -15,7 +16,7 @@
 //     Resamples `restir.spatial_taps` (3 Standard / 5 High) half-res neighbours
 //     with ReSTIR GI solid-angle Jacobian determinants and O(K) Pairwise MIS,
 //     verifies S64 visibility on spatially shifted samples to prevent wall leaks,
-//     persists the reservoir, and writes indirect irradiance to `gi_out`.
+//     and writes indirect irradiance to `gi_out`.
 
 //!include "common/types.wgsl"
 
@@ -46,6 +47,7 @@
 //!include "common/stbn.wgsl"
 //!include "common/brdf.wgsl"
 //!include "common/restir.wgsl"
+//!include "common/water.wgsl"
 
 const GI_MAX_DISTANCE: f32 = 24.0;
 const GI_SHADOW_MAX_DISTANCE: f32 = 24.0;
@@ -84,7 +86,7 @@ fn load_gi_primary(half_coord: vec2<i32>, full_limit: vec2<i32>) -> GiPrimaryPoi
     }
     let nm = textureLoad(normal_material_in, read_coord, 0);
     let mat = unpack_gbuffer_material(nm.w);
-    if (is_liquid_water(mat) || crystal_boundary(nm.w)) {
+    if (mat == 0u || is_liquid_water(mat) || crystal_boundary(nm.w)) {
         return GiPrimaryPoint(false, vec3<f32>(0.0), vec3<f32>(0.0, 1.0, 0.0), 0.0, vec3<f32>(0.0));
     }
     let n_v = restir_safe_normal(nm.xyz);
@@ -208,6 +210,59 @@ fn reflected_daylight(origin: vec3<f32>, dir: vec3<f32>, up: vec3<f32>) -> vec3<
         * (dot(n, sun) * cloud_visibility(pos, sun) / RESTIR_PI);
 }
 
+// At a free surface the two delta lobes are sampled with their Fresnel
+// probabilities. An ice lid replaces that boundary with two interfaces.
+fn gi_water_exit(point: vec3<f32>, geometric: vec3<f32>, dir: vec3<f32>, material: u32,
+                 up: vec3<f32>, draw: f32) -> vec4<f32> {
+    var face = geometric;
+    if (material == 0u) {
+        face = water_interface(point - camera_origin(), geometric, up, dir).normal;
+    }
+    let ior = medium_ior(material);
+    let f = fresnel_dielectric_exact(dot(-dir, face), IOR_WATER, ior);
+    if (f >= 1.0 || draw < f) {
+        return vec4<f32>(reflect(dir, face), 0.0);
+    }
+    return vec4<f32>(normalize(refract(dir, face, IOR_WATER / ior)), 1.0);
+}
+
+fn gi_ice_transmission(point: vec3<f32>, geometric: vec3<f32>, dir: vec3<f32>, material: u32,
+                       up: vec3<f32>) -> vec3<f32> {
+    let origin = offset_interface(point, -geometric);
+    let lid = trace_medium(origin, dir, GI_MAX_DISTANCE, material);
+    let access = medium_light_access(material, origin, up, geometric);
+    let volume = crystal_segment(material, lid.distance, ice_illumination(up, access), vec4<f32>(0.0));
+    if (!lid.hit || lid.material != 0u) {
+        return volume.scatter;
+    }
+    let ior = material_ior_of(material);
+    let f = fresnel_dielectric_exact(dot(-dir, lid.normal), ior, IOR_AIR);
+    if (f >= 1.0) {
+        return volume.scatter;
+    }
+    let out_dir = normalize(refract(dir, lid.normal, ior / IOR_AIR));
+    let air = offset_interface(origin + dir * lid.distance, -lid.normal);
+    return volume.scatter + volume.transmission * (1.0 - f) * reflected_daylight(air, out_dir, up);
+}
+
+// The secondary sun ray follows the same bent and shadowed beam as a
+// directly visible bed. Its contribution is diffuse radiance (W/sr/m²).
+fn gi_bed_sun(point: vec3<f32>, n: vec3<f32>, diffuse: vec3<f32>) -> vec3<f32> {
+    let up = radial_up_at(point);
+    let sun = sun_dir();
+    let beam = refracted_sun(up, sun);
+    let cosine = dot(n, beam.direction);
+    if (cosine <= 0.0 || !any(beam.irradiance > vec3<f32>(0.0))) {
+        return vec3<f32>(0.0);
+    }
+    let vis = bed_sun_visibility(offset_interface(point, n), beam.direction, sun);
+    if (!any(vis.rgb > vec3<f32>(0.0))) {
+        return vec3<f32>(0.0);
+    }
+    let gain = caustic_gain(point, up, beam.direction, vis.w);
+    return diffuse * beam.irradiance * vis.rgb * (cosine * gain / RESTIR_PI);
+}
+
 /// Evaluate direct and reflected illumination at secondary bounce hit `(x_s, n_s, mat)`.
 fn eval_bounce_radiance(
     x_s: vec3<f32>,
@@ -216,8 +271,13 @@ fn eval_bounce_radiance(
     rnd: vec4<f32>,
 ) -> vec3<f32> {
     let material = hit.material;
-    let hit_albedo = bounce_color(hit, x_s, n_s);
-    let hit_diffuse = diffuse_reflectance(material, hit_albedo);
+    let submerged = (params.scene_flags & SCENE_SUBMERGED) != 0u;
+    var hit_albedo = bounce_color(hit, x_s, n_s);
+    if (submerged && granular_surface(material_surface_class(material))) {
+        hit_albedo = saturated_albedo(hit_albedo);
+    }
+    let f0 = primary_f0(material, hit_albedo);
+    let hit_diffuse = hit_albedo * (1.0 - material_metallic_of(material)) * (1.0 - fresnel_avg(f0));
     let eps = max(2e-3, length(x_s - camera_origin()) * 2e-5);
     var rad = vec3<f32>(0.0);
 
@@ -225,7 +285,9 @@ fn eval_bounce_radiance(
     //    Sealed underground caves fail this visibility test -> zero sky/sun leak.
     //    Translucent foliage hit from behind transmits warm chlorophyll-filtered
     //    sunlight downward so canopy undersides and forest floors stay naturally lit.
-    if (light_table.directional_count > 0u) {
+    if (submerged) {
+        rad = gi_bed_sun(x_s, n_s, hit_diffuse);
+    } else if (light_table.directional_count > 0u) {
         let sun_d = light_table.sun_dir_radius.xyz;
         let raw_ndl = dot(n_s, sun_d);
         if (raw_ndl > 0.0) {
@@ -259,7 +321,7 @@ fn eval_bounce_radiance(
 
     // The diffuse cosine and 1 / pi cancel the cosine-weighted PDF.
     // A two-sided leaf cluster takes daylight from the upper hemisphere.
-    if (any(hit_diffuse > vec3<f32>(0.0))) {
+    if (!submerged && any(hit_diffuse > vec3<f32>(0.0))) {
         let up = normalize(voxel_radial(vec3<i32>(floor(x_s - n_s * eps))));
         let normal = select(n_s, up, material_is_porous_foliage(material));
         let dir = sample_cosine_hemisphere_brdf(normal, rnd.zw);
@@ -310,7 +372,7 @@ fn eval_bounce_radiance(
                 let light = light_table.lights[chosen_idx];
                 let geom = restir_emissive_geometry(x_s, n_s, light);
                 let tr = restir_emissive_transmittance(
-                    x_s, n_s, geom, light.radiance_half_extent.w, rnd.zw, true,
+                    x_s, n_s, geom, light, rnd.zwx, true,
                 );
                 let irr = restir_eval_emissive_irradiance(geom, n_s, light);
                 rad += (hit_diffuse / RESTIR_PI) * irr * tr * (est_contrib / chosen_pdf);
@@ -354,7 +416,11 @@ fn gi_sample_visible(x_v: vec3<f32>, n_v: vec3<f32>, r: GiReservoir) -> bool {
     if (dot(n_v, dir) <= 0.0) {
         return false;
     }
-    return !trace_static_scene_gi_opaque(origin, dir, max(dist - 0.06, 0.01));
+    let limit = max(dist - 0.06, 0.01);
+    if ((params.scene_flags & SCENE_SUBMERGED) != 0u) {
+        return !trace_medium_static(origin, dir, limit, params.water_material_id).hit;
+    }
+    return !trace_static_scene_gi_opaque(origin, dir, limit);
 }
 
 fn reproject_gi_reservoir(
@@ -424,7 +490,7 @@ fn run_gi_initial_temporal(
     }
     let nm = textureLoad(normal_material_in, read_full, 0);
     let mat = unpack_gbuffer_material(nm.w);
-    if (is_liquid_water(mat)) {
+    if (mat == 0u || is_liquid_water(mat)) {
         textureStore(half_nd_out, coord, vec4<f32>(0.0));
         gi_reservoirs_out[out_idx] = restir_empty_gi_reservoir();
         return;
@@ -442,7 +508,7 @@ fn run_gi_initial_temporal(
     var prev = restir_empty_gi_reservoir();
     let max_m = f32(max(restir.max_temporal_m, 1u));
     var m_prev = 0.0;
-    if (params.history_valid != 0u) {
+    if ((params.scene_flags & SCENE_LIGHTING_HISTORY) != 0u) {
         m_prev = reproject_gi_reservoir(coord, read_full, half_size, p.n_v, p.rel_voxel, nm.w, max_m, &prev);
     }
 
@@ -461,8 +527,15 @@ fn run_gi_initial_temporal(
     // 1. Fire 1 STBN cosine-weighted hemisphere secondary ray through S64.
     let dir = sample_cosine_hemisphere_brdf(p.n_v, rnd_ray);
     let eps = max(2e-3, p.depth * 2e-5);
-    let origin = p.x_v + p.n_v * eps;
-    let hit = trace_scene_gi(origin, dir, GI_MAX_DISTANCE);
+    var origin = p.x_v + p.n_v * eps;
+    let submerged = (params.scene_flags & SCENE_SUBMERGED) != 0u;
+    var hit: RayHit;
+    if (submerged) {
+        origin = offset_interface(p.x_v, p.n_v);
+        hit = trace_water_medium(origin, dir, GI_MAX_DISTANCE);
+    } else {
+        hit = trace_scene_gi(origin, dir, GI_MAX_DISTANCE);
+    }
 
     var curr = restir_empty_gi_reservoir();
     let cos_v = max(dot(p.n_v, dir), 1e-4);
@@ -470,13 +543,38 @@ fn run_gi_initial_temporal(
     if (hit.hit) {
         let x_s = origin + dir * hit.distance;
         let n_s = normalize(hit.normal);
-        let bounce_rad = eval_bounce_radiance(x_s, n_s, hit, rnd_bounce);
+        var bounce_hit = hit;
+        var point = x_s;
+        var scale = vec3<f32>(1.0);
+        var bounce_rad = vec3<f32>(0.0);
+        if (submerged && (hit.material == 0u || terrain_crystal(hit))) {
+            let up = radial_up_at(x_s);
+            let exit = gi_water_exit(x_s, n_s, dir, hit.material, up, rnd_bounce.x);
+            if (exit.w > 0.0) {
+                if (hit.material == 0u) {
+                    bounce_rad = reflected_daylight(offset_interface(x_s, -n_s), exit.xyz, up);
+                } else {
+                    bounce_rad = gi_ice_transmission(x_s, n_s, exit.xyz, hit.material, up);
+                }
+                bounce_hit.hit = false;
+            } else {
+                // Total internal reflection can reveal a lit wall or bed.
+                let start = offset_interface(x_s, n_s);
+                bounce_hit = trace_water_medium(start, exit.xyz, GI_MAX_DISTANCE);
+                point = start + exit.xyz * bounce_hit.distance;
+                scale = exp(-water_extinction() * bounce_hit.distance);
+                bounce_hit.hit = bounce_hit.hit && bounce_hit.material != 0u && !terrain_crystal(bounce_hit);
+            }
+        }
+        if (bounce_hit.hit) {
+            bounce_rad = scale * eval_bounce_radiance(point, normalize(bounce_hit.normal), bounce_hit, rnd_bounce);
+        }
         let has_energy = restir_luminance(bounce_rad) > 0.0;
-        let kind = select(GI_KIND_SURFACE, GI_KIND_DYNAMIC, hit.body_index != SCENE_NO_BODY);
+        let kind = select(GI_KIND_SURFACE, GI_KIND_DYNAMIC, bounce_hit.body_index != SCENE_NO_BODY);
         curr.sample_pos_kind = vec4<f32>(x_s, kind);
         curr.sample_normal_m = vec4<f32>(n_s, 1.0);
         curr.radiance_w = vec4<f32>(bounce_rad, select(0.0, RESTIR_PI / cos_v, has_energy));
-    } else {
+    } else if (!submerged) {
         let sky = cloud_reflection(dir, sky_radiance_indirect(dir));
         let has_energy = restir_luminance(sky) > 0.0;
         curr.sample_pos_kind = vec4<f32>(dir, GI_KIND_SKY);
@@ -535,7 +633,7 @@ fn run_gi_reproject_only(
     }
     let nm = textureLoad(normal_material_in, read_full, 0);
     let mat = unpack_gbuffer_material(nm.w);
-    if (is_liquid_water(mat)) {
+    if (mat == 0u || is_liquid_water(mat)) {
         textureStore(half_nd_out, coord, vec4<f32>(0.0));
         gi_reservoirs_out[out_idx] = restir_empty_gi_reservoir();
         return;
@@ -565,15 +663,13 @@ fn run_gi_spatial_and_resolve(
     half_size: vec2<i32>,
     full_limit: vec2<i32>,
 ) {
-    let out_idx = gi_reservoir_index(coord);
     let p = load_gi_primary(coord, full_limit);
     if (!p.valid) {
-        gi_reservoirs_out[out_idx] = restir_empty_gi_reservoir();
         textureStore(gi_out, coord, vec4<f32>(0.0));
         return;
     }
 
-    let r_c = gi_reservoirs_in[out_idx];
+    let r_c = gi_reservoirs_in[gi_reservoir_index(coord)];
     let p_c_yc = gi_target_pdf(p.x_v, p.n_v, r_c);
     let max_m = f32(max(restir.max_temporal_m, 1u));
     let m_c = max(min(r_c.sample_normal_m.w, max_m), 1.0);
@@ -668,7 +764,6 @@ fn run_gi_spatial_and_resolve(
             }
         }
         final_r = chosen;
-        final_r.sample_normal_m.w = min(r_c.sample_normal_m.w, max_m);
         final_r.radiance_w.w = select(
             0.0,
             (w_sum / f32(valid_neighbors)) / chosen_pdf,
@@ -695,7 +790,6 @@ fn run_gi_spatial_and_resolve(
             final_r.radiance_w.w = 0.0;
         }
     }
-    gi_reservoirs_out[out_idx] = final_r;
 
     var irradiance = vec3<f32>(0.0);
     if (final_r.radiance_w.w > 0.0 && final_r.sample_pos_kind.w > 0.5) {
@@ -705,6 +799,11 @@ fn run_gi_spatial_and_resolve(
             final_r.radiance_w.rgb * (cos_theta * final_r.radiance_w.w / RESTIR_PI),
             vec3<f32>(64.0),
         );
+        // Shifted samples have different path lengths. Apply absorption
+        // only after choosing the final incident segment for this receiver.
+        if ((params.scene_flags & SCENE_SUBMERGED) != 0u) {
+            irradiance *= exp(-water_extinction() * distance(p.x_v, final_r.sample_pos_kind.xyz));
+        }
     }
     textureStore(gi_out, coord, vec4<f32>(irradiance, 1.0));
 }
@@ -727,38 +826,11 @@ fn main_temporal(
     }
     workgroupBarrier();
 
+    // The host packs alternate columns only when the other half can
+    // reproject. A history reset visits the full grid with this same kernel.
     let half_u = half_render_size(params.width, params.height);
-    if (gid.x >= half_u.x || gid.y >= half_u.y) {
-        return;
-    }
-    let half_size = vec2<i32>(i32(half_u.x), i32(half_u.y));
-    let full_limit = vec2<i32>(max(i32(params.width) - 1, 0), max(i32(params.height) - 1, 0));
-    let coord = vec2<i32>(i32(gid.x), i32(gid.y));
-    run_gi_initial_temporal(coord, half_size, full_limit);
-}
-
-/// Zero-divergence packed 1/2 checkerboard GI bounce trace (dispatched at half width).
-/// Every inactive pixel has all 4 cardinal neighbours freshly traced on the same frame.
-@compute @workgroup_size(8, 8, 1)
-fn main_temporal_checker(
-    @builtin(global_invocation_id) gid: vec3<u32>,
-    @builtin(workgroup_id) wid: vec3<u32>,
-    @builtin(local_invocation_index) local_idx: u32,
-) {
-    if (local_idx < GI_BOUNCE_LIGHT_CANDIDATES
-        && light_table.emissive_count > 0u
-        && light_table.total_emissive_power > 0.0)
-    {
-        let tile_u = stbn_scalar(wid.xy, params.frame_index, 8u);
-        let u_light = fract((f32(local_idx) + tile_u) / f32(GI_BOUNCE_LIGHT_CANDIDATES));
-        let sampled = restir_sample_alias_entry(u_light);
-        wg_gi_indices[local_idx] = sampled.index;
-        wg_gi_lights[local_idx] = sampled.light;
-    }
-    workgroupBarrier();
-
-    let half_u = half_render_size(params.width, params.height);
-    let x = gid.x * 2u + ((gid.y ^ params.frame_index) & 1u);
+    let checker_x = gid.x * 2u + ((gid.y ^ params.frame_index) & 1u);
+    let x = select(gid.x, checker_x, (params.scene_flags & SCENE_LIGHTING_HISTORY) != 0u);
     if (x >= half_u.x || gid.y >= half_u.y) {
         return;
     }

@@ -169,14 +169,13 @@ fn restir_palette() -> Vec<MaterialGpu> {
 }
 
 // ---------------------------------------------------------------------------
-// Unbiased CPU Path-Traced Reference Renderer (shares SceneView S64, palette,
-// SUN_RADIANCE, sky_radiance_indirect, and emissive voxel solid-angle model).
+// CPU path-traced reference using the same voxel geometry, palette,
+// sunlight and sky, with independent area integration for emitters.
 // ---------------------------------------------------------------------------
 
 #[derive(Clone, Copy)]
 struct RefRayHit {
     hit: bool,
-    voxel: [i32; 3],
     normal: [i32; 3],
     distance: f32,
     material: u16,
@@ -270,7 +269,6 @@ fn trace_scene_cpu(
         if sample.material != 0 {
             return RefRayHit {
                 hit: true,
-                voxel,
                 normal,
                 distance: t,
                 material: sample.material,
@@ -310,7 +308,6 @@ fn trace_scene_cpu(
     }
     RefRayHit {
         hit: false,
-        voxel: [0; 3],
         normal: [0; 3],
         distance: 0.0,
         material: 0,
@@ -357,50 +354,10 @@ fn sky_radiance_indirect_cpu(view_dir: [f32; 3], sun_dir: [f32; 3]) -> [f32; 3] 
     color
 }
 
-fn exposed_projected_area_cpu(mask: u32, out_dir: [f32; 3]) -> f32 {
-    let mut p = 0.0f32;
-    if (mask & FACE_POS_X) != 0 {
-        p += out_dir[0].max(0.0);
-    }
-    if (mask & FACE_NEG_X) != 0 {
-        p += (-out_dir[0]).max(0.0);
-    }
-    if (mask & FACE_POS_Y) != 0 {
-        p += out_dir[1].max(0.0);
-    }
-    if (mask & FACE_NEG_Y) != 0 {
-        p += (-out_dir[1]).max(0.0);
-    }
-    if (mask & FACE_POS_Z) != 0 {
-        p += out_dir[2].max(0.0);
-    }
-    if (mask & FACE_NEG_Z) != 0 {
-        p += (-out_dir[2]).max(0.0);
-    }
-    p
-}
-
-fn best_face_normal_cpu(mask: u32, out_dir: [f32; 3]) -> [f32; 3] {
-    let candidates = [
-        (FACE_POS_X, [1.0f32, 0.0, 0.0], out_dir[0]),
-        (FACE_NEG_X, [-1.0, 0.0, 0.0], -out_dir[0]),
-        (FACE_POS_Y, [0.0, 1.0, 0.0], out_dir[1]),
-        (FACE_NEG_Y, [0.0, -1.0, 0.0], -out_dir[1]),
-        (FACE_POS_Z, [0.0, 0.0, 1.0], out_dir[2]),
-        (FACE_NEG_Z, [0.0, 0.0, -1.0], -out_dir[2]),
-    ];
-    let mut best_score = 0.0f32;
-    let mut best_n = [0.0f32; 3];
-    for (bit, n, score) in candidates {
-        if (mask & bit) != 0 && score > best_score {
-            best_score = score;
-            best_n = n;
-        }
-    }
-    best_n
-}
-
-fn eval_exact_direct_emissive_cpu(
+// Integrate the two cosines and inverse squared distance independently
+// of the real-time solid-angle estimate. Two-point Gauss quadrature on
+// each axis of an exposed square also samples its shadow at four points.
+fn direct_emissive_cpu(
     view: &SceneView<'_>,
     surf_pos: [f32; 3],
     geom_n: [f32; 3],
@@ -408,64 +365,48 @@ fn eval_exact_direct_emissive_cpu(
     lights: &[EmissiveLightGpu],
 ) -> [f32; 3] {
     let mut accum = [0.0f32; 3];
+    let origin = v_add(surf_pos, v_mul(geom_n, 2e-3));
     for light in lights {
         let center = [light.pos_power[0], light.pos_power[1], light.pos_power[2]];
-        let half_ext = light.radiance_half_extent[3];
-        let out_vec = v_sub(surf_pos, center);
-        if out_vec[0].abs() <= half_ext + 0.01
-            && out_vec[1].abs() <= half_ext + 0.01
-            && out_vec[2].abs() <= half_ext + 0.01
+        let h = light.radiance_half_extent[3];
+        let knot = h / 3.0_f32.sqrt();
+        let mut irradiance = 0.0;
+        for (axis, (neg, pos)) in [
+            (FACE_NEG_X, FACE_POS_X),
+            (FACE_NEG_Y, FACE_POS_Y),
+            (FACE_NEG_Z, FACE_POS_Z),
+        ]
+        .into_iter()
+        .enumerate()
         {
-            continue;
-        }
-        let out_dir = v_norm(out_vec);
-        let best_n = best_face_normal_cpu(light.face_mask, out_dir);
-        if v_dot(best_n, best_n) < 0.5 {
-            continue;
-        }
-        let face_center = v_add(center, v_mul(best_n, half_ext));
-        let to_face = v_sub(face_center, surf_pos);
-        let dist_sq = v_dot(to_face, to_face);
-        if dist_sq <= 1e-6 {
-            continue;
-        }
-        let dist = dist_sq.sqrt();
-        let l_dir = v_mul(to_face, 1.0 / dist);
-        let ndl = v_dot(geom_n, l_dir);
-        if ndl <= 1e-4 {
-            continue;
-        }
-        let proj = exposed_projected_area_cpu(light.face_mask, v_mul(l_dir, -1.0));
-        if proj <= 1e-4 {
-            continue;
-        }
-
-        // Exact S64 visibility ray to exposed face interior.
-        let target = v_sub(face_center, v_mul(best_n, 0.025));
-        let origin = v_add(surf_pos, v_mul(geom_n, 2e-3));
-        let to_t = v_sub(target, origin);
-        let t_dist = v_len(to_t);
-        if t_dist > 1e-4 {
-            let hit = trace_scene_cpu(view, origin, v_mul(to_t, 1.0 / t_dist), t_dist + 0.05);
-            if hit.hit {
-                let hc = [
-                    hit.voxel[0] as f32 + 0.5,
-                    hit.voxel[1] as f32 + 0.5,
-                    hit.voxel[2] as f32 + 0.5,
-                ];
-                let d = v_sub(hc, center);
-                if d[0].abs() > half_ext + 0.01
-                    || d[1].abs() > half_ext + 0.01
-                    || d[2].abs() > half_ext + 0.01
-                {
-                    continue;
+            let delta = surf_pos[axis] - center[axis];
+            let face = if delta < 0.0 { neg } else { pos };
+            let separation = delta.abs() - h;
+            if separation <= 0.0 || light.face_mask & face == 0 {
+                continue;
+            }
+            for u in [-knot, knot] {
+                for v in [-knot, knot] {
+                    let mut point = center;
+                    point[axis] += delta.signum() * h;
+                    point[(axis + 1) % 3] += u;
+                    point[(axis + 2) % 3] += v;
+                    let ray = v_sub(point, surf_pos);
+                    let cosine_distance = v_dot(geom_n, ray);
+                    if cosine_distance <= 0.0 {
+                        continue;
+                    }
+                    let shadow = v_sub(point, origin);
+                    // Stop before entering the emitting face itself.
+                    if trace_scene_cpu(view, origin, v_norm(shadow), v_len(shadow) - 2e-3).hit {
+                        continue;
+                    }
+                    let r2 = v_dot(ray, ray);
+                    irradiance += cosine_distance * separation / r2.powi(2);
                 }
             }
         }
-
-        let a_proj = proj * light.area_scale;
-        let omega = a_proj / (dist_sq + a_proj / std::f32::consts::PI);
-        let scale = (omega * ndl) / std::f32::consts::PI;
+        let scale = irradiance * light.area_scale / (4.0 * std::f32::consts::PI);
         for c in 0..3 {
             accum[c] += albedo[c] * light.radiance_half_extent[c] * scale;
         }
@@ -542,8 +483,8 @@ fn build_ref_lights(
     out
 }
 
-/// Evaluate unbiased linear-HDR path-traced reference radiance (direct sun +
-/// exact sum over all emissive lights + `spp` cosine-hemisphere 1-bounce GI
+/// Evaluate linear-HDR reference radiance (direct sun +
+/// quadrature over all emissive lights + `spp` cosine-hemisphere 1-bounce GI
 /// with sun & emissive NEE) for pixel `(px, py)` of a `(w, h)` camera.
 #[allow(clippy::too_many_arguments)]
 fn trace_reference_pixel(
@@ -592,10 +533,10 @@ fn trace_reference_pixel(
     ];
     let emission = v_mul(albedo, mat.metallic_emission_opacity_ior[1]);
 
-    // 1. Direct sun + exact emissive NEE.
+    // 1. Direct sun and next-event estimation over exposed faces.
     let sun_n = v_norm(sun_dir);
     let sun_str = sun_strength_for_dir(sun_n);
-    let mut direct = eval_exact_direct_emissive_cpu(view, surf_pos, n, albedo, lights);
+    let mut direct = direct_emissive_cpu(view, surf_pos, n, albedo, lights);
     let ndl = v_dot(n, sun_n).max(0.0);
     if sun_str > 0.0 && ndl > 0.0 {
         let shadow = trace_scene_cpu(view, v_add(surf_pos, v_mul(n, 2e-3)), sun_n, 96.0);
@@ -632,7 +573,7 @@ fn trace_reference_pixel(
                 b_mat.albedo_roughness[1],
                 b_mat.albedo_roughness[2],
             ];
-            let mut b_rad = eval_exact_direct_emissive_cpu(view, x_s, n_s, b_alb, lights);
+            let mut b_rad = direct_emissive_cpu(view, x_s, n_s, b_alb, lights);
             let b_ndl = v_dot(n_s, sun_n).max(0.0);
             if sun_str > 0.0 && b_ndl > 0.0 {
                 let sh = trace_scene_cpu(view, v_add(x_s, v_mul(n_s, 2e-3)), sun_n, 96.0);
@@ -922,14 +863,15 @@ fn reference_lit_back_wall(
     presenter: &ComputePresenter,
     room_s64: &S64,
     palette: &[MaterialGpu],
-) -> [f32; 3] {
+) -> (f32, [f32; 3]) {
     let view = SceneView::new(presenter.scene_arena().arena().words());
     let ref_lights = build_ref_lights(ChunkCoord { x: 0, y: 0, z: 0 }, room_s64, palette);
     let mut ref_total = [0.0f32; 3];
+    let mut direct_red = 0.0;
     let mut samples = 0.0f32;
     for py in (26..38u32).step_by(3) {
         for px in (38..48u32).step_by(3) {
-            let (_, _, tot) = trace_reference_pixel(
+            let (direct, _, tot) = trace_reference_pixel(
                 &view,
                 palette,
                 &ref_lights,
@@ -944,6 +886,7 @@ fn reference_lit_back_wall(
                 py,
                 64,
             );
+            direct_red += direct[0];
             for c in 0..3 {
                 ref_total[c] += tot[c];
             }
@@ -953,7 +896,7 @@ fn reference_lit_back_wall(
     for ch in &mut ref_total {
         *ch /= samples;
     }
-    ref_total
+    (direct_red / samples, ref_total)
 }
 
 #[test]
@@ -1007,11 +950,15 @@ fn shade_emission_illuminates_room_directly_and_indirectly_with_dynamic_removal(
     let direct_lit_total = patch_mean(&hdr_lit, w, 38, 48, 26, 38);
     let alcove_total = patch_mean(&hdr_lit, w, 12, 22, 26, 38);
 
+    let (direct_red, ref_total) = reference_lit_back_wall(&presenter, &room_s64, &palette);
+    // The reference is Lambertian. Allow for the GGX lobe, the coarser
+    // reference patch and the single representative light direction.
+    let matches_power = |value: f32| (value - direct_red).abs() < direct_red * 0.15;
     assert!(
-        direct_lit_di[0] > 0.25
+        matches_power(direct_lit_di[0])
             && direct_lit_di[0] > direct_lit_di[1]
             && direct_lit_di[1] > direct_lit_di[2],
-        "emissive block must directly illuminate nearby walls with warm orange light: {direct_lit_di:?}"
+        "emissive block must directly illuminate nearby walls with warm orange light: {direct_lit_di:?}, expected red {direct_red}"
     );
     assert!(
         alcove_di[0] < 1e-3 && alcove_di[1] < 1e-3 && alcove_di[2] < 1e-3,
@@ -1022,7 +969,6 @@ fn shade_emission_illuminates_room_directly_and_indirectly_with_dynamic_removal(
         "ReSTIR GI must indirectly illuminate the shadowed alcove with warm bounced light: {alcove_total:?}"
     );
 
-    let ref_total = reference_lit_back_wall(&presenter, &room_s64, &palette);
     let rel_err =
         (luminance(direct_lit_total) - luminance(ref_total)).abs() / luminance(ref_total).max(1e-3);
     assert!(
@@ -1038,7 +984,7 @@ fn shade_emission_illuminates_room_directly_and_indirectly_with_dynamic_removal(
     let (_, _, cool) = presenter.render_and_readback_di(&gpu.device, &gpu.queue);
     let cool = patch_mean(&cool, w, 38, 48, 26, 38);
     assert!(
-        cool[2] > 0.25 && cool[2] > cool[1] && cool[1] > cool[0],
+        matches_power(cool[2]) && cool[2] > cool[1] && cool[1] > cool[0],
         "light after recolouring the lamp: {cool:?}"
     );
 
@@ -1046,11 +992,28 @@ fn shade_emission_illuminates_room_directly_and_indirectly_with_dynamic_removal(
     // off direct illumination with zero stale reservoir ghosting.
     room[LocalPos::new(21, 13, 14).to_index()] = 0;
     let dark_s64 = builder.build_for_chunk_material(&room);
-    presenter
-        .upsert_chunk_s64(ChunkCoord { x: 0, y: 0, z: 0 }, &dark_s64)
-        .expect("update chunk");
-    presenter.flush_scene_arena(&gpu.device, &gpu.queue);
-    presenter.set_frame_index(warmup + 3);
+    let change = |presenter: &mut ComputePresenter, chunk: &S64, step| {
+        presenter
+            .upsert_chunk_s64(ChunkCoord { x: 0, y: 0, z: 0 }, chunk)
+            .expect("update lamp");
+        presenter.flush_scene_arena(&gpu.device, &gpu.queue);
+        presenter.set_frame_index(warmup + step);
+    };
+    change(&mut presenter, &dark_s64, 3);
+    let (_, _, dark) = presenter.render_and_readback_hdr_lit(&gpu.device, &gpu.queue);
+    let alcove = patch_mean(&dark, w, 12, 22, 26, 38);
+    assert!(
+        alcove.into_iter().all(|v| v.abs() < 1e-4),
+        "the indirect path retained light after removal: {alcove:?}"
+    );
+    presenter.reset_temporal_history();
+    let (_, _, fresh) = presenter.render_and_readback_hdr_lit(&gpu.device, &gpu.queue);
+    let control = patch_mean(&fresh, w, 12, 22, 26, 38);
+    assert!(control.into_iter().all(|v| v.abs() < 1e-4), "{control:?}");
+    change(&mut presenter, &room_s64, 4);
+    let (_, _, restored) = presenter.render_and_readback_di(&gpu.device, &gpu.queue);
+    assert!(matches_power(patch_mean(&restored, w, 38, 48, 26, 38)[2]));
+    change(&mut presenter, &dark_s64, 5);
     let (_, _, di_after) = presenter.render_and_readback_di(&gpu.device, &gpu.queue);
     assert_eq!(presenter.emissive_light_count(), 0);
     let max_di_after = di_after

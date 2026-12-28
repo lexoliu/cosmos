@@ -41,6 +41,7 @@ use crate::shader::{resolve_includes, sources};
 use crate::stbn::StbnTexture;
 use crate::upscale::{ComputeTAAU, TemporalUpscaleInputs, TemporalUpscaler};
 use crate::{DynamicResolutionController, GpuContext, QualityTier, RenderScale};
+pub(crate) use bindings::HistoryBindings;
 
 /// Minimum allowed vertical camera field of view in degrees.
 pub const MIN_CAMERA_FOV_DEGREES: f32 = 60.0;

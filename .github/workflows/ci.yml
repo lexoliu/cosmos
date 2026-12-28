@@ -173,10 +173,12 @@ jobs:
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         with:
           path: ${{ runner.temp }}/mesa-shaders
-          # Mesa validates individual shader keys. Keep unchanged pipelines
-          # available across shader edits, but not across driver updates.
-          key: mesa-shaders-${{ steps.runtime.outputs.driver }}-${{ hashFiles('assets/shaders/**/*.wgsl', 'Cargo.lock') }}
-          restore-keys: mesa-shaders-${{ steps.runtime.outputs.driver }}-
+          # Each group exercises different pipelines. Restore that group's
+          # previous shaders first, then any from the same verified driver.
+          key: mesa-shaders-${{ steps.runtime.outputs.driver }}-${{ matrix.label }}-${{ hashFiles('assets/shaders/**/*.wgsl', 'Cargo.lock') }}
+          restore-keys: |
+            mesa-shaders-${{ steps.runtime.outputs.driver }}-${{ matrix.label }}-
+            mesa-shaders-${{ steps.runtime.outputs.driver }}-
       - uses: dtolnay/rust-toolchain@stable
       - uses: taiki-e/install-action@nextest
       - uses: water-rs/stow@main

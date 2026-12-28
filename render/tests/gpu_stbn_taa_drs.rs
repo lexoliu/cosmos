@@ -745,6 +745,82 @@ fn stbn_temporal_spatial_denoiser_converges_1spp_gi() {
 }
 
 #[test]
+fn compute_taau_rebinds_replaced_inputs_at_the_same_extent() {
+    use cosmos_render::{ComputeTAAU, TemporalUpscaleInputs, TemporalUpscaler};
+    use wgpu::TextureFormat::{Rg16Float, Rgba16Float, Rgba32Float, Rgba32Uint};
+
+    let gpu = create_test_gpu_without_timestamps();
+    let (d, q) = (&gpu.device, &gpu.queue);
+    let mut taau = ComputeTAAU::new(d, 16, 16);
+    let view = |format| {
+        d.create_texture(&wgpu::TextureDescriptor {
+            label: None,
+            size: wgpu::Extent3d {
+                width: 16,
+                height: 16,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        })
+        .create_view(&wgpu::TextureViewDescriptor::default())
+    };
+    let make_exposure = || {
+        d.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("ExposureState"),
+            size: u64::try_from(size_of::<[f32; 4]>()).unwrap(),
+            usage: wgpu::BufferUsages::STORAGE,
+            mapped_at_creation: false,
+        })
+    };
+    let depth = view(Rgba32Float);
+    let normal = view(Rgba32Uint);
+    let motion = view(Rg16Float);
+    let mut render_pair = |color: &wgpu::TextureView, exposure: &wgpu::Buffer| {
+        for _ in 0..2 {
+            let inputs = TemporalUpscaleInputs {
+                color,
+                pos_depth: &depth,
+                prev_pos_depth: &depth,
+                motion: &motion,
+                normal_material: &normal,
+                prev_normal_material: &normal,
+                exposure,
+                render_extent: (8, 8),
+                prev_render_extent: (8, 8),
+                output_extent: (16, 16),
+                jitter_offset: [0.0; 2],
+                camera_delta: [0.0; 3],
+                sharpen_strength: 0.0,
+                reactive_weight: 0.0,
+                history_valid: true,
+                reset_history: false,
+                is_hdr: true,
+            };
+            let mut encoder = d.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+            taau.encode(d, q, &mut encoder, &inputs);
+            q.submit([encoder.finish()]);
+        }
+    };
+
+    // Populate both history slots. Destroy each input in turn so submitting
+    // even one stale bind group is a validation error.
+    let color = view(Rgba16Float);
+    let exposure = make_exposure();
+    render_pair(&color, &exposure);
+    color.texture().destroy();
+    let replacement = view(Rgba16Float);
+    render_pair(&replacement, &exposure);
+    exposure.destroy();
+    render_pair(&replacement, &make_exposure());
+    assert_eq!(taau.texture_allocation_count(), 1);
+}
+
+#[test]
 fn compute_taau_converges_drs_and_prevents_disocclusion_ghosting() {
     let gpu = create_test_gpu_with_optional_features();
     let palette = test_palette();

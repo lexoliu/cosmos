@@ -1,10 +1,18 @@
-# These atmosphere cases exercise both real-time shading and the path
-# tracer. One runs first in each count partition, including when only
-# the water suite is selected. Let the remaining cases share the cache.
+# Start each count partition with one comparison that compiles both
+# real-time and path-tracing shaders. Run it alone so other cases can
+# reuse the compiled pipelines instead of racing to compile them.
 [[profile.lavapipe.overrides]]
 filter = '''
 package(=cosmos-render) & binary(=gpu_atmo_water) &
-test(/^(clouds_cumulus_|covered_glacier_|distant_surface_|solar_disc_keeps_)/)
+test(/^(reference_screenshot_|regional_canopy_|relief_moves_|rotated_camera_|solar_disc_)/)
+'''
+priority = 1
+threads-required = "num-test-threads"
+
+[[profile.lavapipe.overrides]]
+filter = '''
+package(=cosmos-test-harness) & binary(=render_present) &
+test(/^(first_voxel_linear_|large_voxel_preset_)/)
 '''
 priority = 1
 threads-required = "num-test-threads"

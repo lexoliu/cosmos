@@ -50,15 +50,32 @@ fn wave_profile(wave: WaveBand, p: vec3<f32>, wind: vec3<f32>, axis: vec3<f32>) 
     );
 }
 
-// Four short gravity-capillary bands. Each axis has length sqrt(14)
-// before normalization, keeping the wave field fixed in planet space.
+// Rotate the four tetrahedral directions (±1, ±1, ±1) with an even
+// number of minus signs by the unit quaternion (1, -2, 2, 2) / sqrt(13)
+// in wxyz order. Scaling by 13 gives integer tile frequencies without
+// aligning two bands. For any wind w, sum(dot(unit_axis, w)^2) = 4|w|²/3.
 const RIPPLE_AXES = mat4x3<f32>(
-    vec3<f32>( 3.0,  1.0,  2.0),
-    vec3<f32>(-2.0,  3.0,  1.0),
-    vec3<f32>( 1.0, -2.0,  3.0),
-    vec3<f32>(-3.0, -2.0,  1.0)
+    vec3<f32>(-19.0,   5.0, -11.0),
+    vec3<f32>( 13.0, -13.0, -13.0),
+    vec3<f32>( -5.0, -11.0,  19.0),
+    vec3<f32>( 11.0,  19.0,   5.0)
 );
+const RIPPLE_AXIS_SCALE = 13.0;
+const RIPPLE_AXIS_LENGTH = RIPPLE_AXIS_SCALE * sqrt(3.0);
+// The wind projection tensor must be a multiple of the identity. Check
+// its three diagonal entries and the three independent cross terms.
+const_assert all(
+    RIPPLE_AXES[0] * RIPPLE_AXES[0] + RIPPLE_AXES[1] * RIPPLE_AXES[1] +
+    RIPPLE_AXES[2] * RIPPLE_AXES[2] + RIPPLE_AXES[3] * RIPPLE_AXES[3]
+    == vec3<f32>(4.0 * RIPPLE_AXIS_SCALE * RIPPLE_AXIS_SCALE));
+const_assert all(
+    RIPPLE_AXES[0] * RIPPLE_AXES[0].yzx + RIPPLE_AXES[1] * RIPPLE_AXES[1].yzx +
+    RIPPLE_AXES[2] * RIPPLE_AXES[2].yzx + RIPPLE_AXES[3] * RIPPLE_AXES[3].yzx
+    == vec3<f32>(0.0));
 const RIPPLE_WAVELENGTH_M = vec4<f32>(0.24, 0.11, 0.052, 0.024);
+// Target steepness in a moderate breeze, divided by sqrt(4) so that
+// four independent directions retain each band's mean-square slope.
+const RIPPLE_STEEPNESS = vec4<f32>(0.081, 0.069, 0.054, 0.039) * 0.5;
 
 struct WaterInterface {
     normal: vec3<f32>,
@@ -68,12 +85,14 @@ struct WaterInterface {
 // Integer cycles per 128 m along each lattice axis keep the phase continuous
 // across tiles. Reduce the camera anchor before adding sub-pixel offsets.
 const RIPPLE_TILE_M = 128.0;
-const RIPPLE_CYCLES = RIPPLE_TILE_M / sqrt(14.0) / RIPPLE_WAVELENGTH_M;
-// Four log-spaced directions per octave, at ±1/8 and ±3/8 octave.
+const RIPPLE_CYCLES = RIPPLE_TILE_M / RIPPLE_AXIS_LENGTH / RIPPLE_WAVELENGTH_M;
+// Each packet covers one band, with four directions at ±1/8 and ±3/8 octave.
+const OCTAVE_FACTORS = vec4<f32>(0.7711054, 0.9170040, 1.0905077, 1.2968396);
 const PACKET_CYCLES = array<vec4<f32>, 4>(
-    round(RIPPLE_CYCLES * 0.7711054), round(RIPPLE_CYCLES * 0.9170040),
-    round(RIPPLE_CYCLES * 1.0905077), round(RIPPLE_CYCLES * 1.2968396),
+    round(RIPPLE_CYCLES.x * OCTAVE_FACTORS), round(RIPPLE_CYCLES.y * OCTAVE_FACTORS),
+    round(RIPPLE_CYCLES.z * OCTAVE_FACTORS), round(RIPPLE_CYCLES.w * OCTAVE_FACTORS),
 );
+const SHORTEST_RIPPLE_M = RIPPLE_TILE_M / (RIPPLE_AXIS_LENGTH * PACKET_CYCLES[3].w);
 const AX = vec3<f32>(1.0, 0.0, 0.0);
 const AY = AX.zxy;
 const AZ = AX.yzx;
@@ -83,17 +102,15 @@ const PACKET_FRAME = array<mat3x3<f32>, 4>(
 );
 
 fn ripple_packet(p: vec3<f32>, wind: vec3<f32>, up: vec3<f32>, footprint: f32,
-                 cycles: vec4<f32>, offset: vec4<f32>) -> vec4<f32> {
-    let axes = RIPPLE_AXES * inverseSqrt(14.0);
+                 band: u32, offset: vec4<f32>) -> vec4<f32> {
+    let cycles = PACKET_CYCLES[band];
+    let axes = RIPPLE_AXES * (1.0 / RIPPLE_AXIS_LENGTH);
     let along = transpose(axes);
     let projected = along * wind;
-    // Target steepnesses for a moderate breeze, divided by sqrt(4) so the
-    // four independent directions sum to the same mean-square slope.
-    let steepness = vec4<f32>(0.081, 0.069, 0.054, 0.039) * 0.5;
-    let driven = steepness * min(abs(projected) / 5.5, vec4<f32>(1.0));
+    let driven = RIPPLE_STEEPNESS[band] * min(abs(projected) / 5.5, vec4<f32>(1.0));
     let radial = along * up;
     let tangent2 = max(vec4<f32>(1.0) - radial * radial, vec4<f32>(0.0));
-    let k = cycles * (6.283185307 * sqrt(14.0) / RIPPLE_TILE_M);
+    let k = cycles * (6.283185307 * RIPPLE_AXIS_LENGTH / RIPPLE_TILE_M);
     // Filter from four to two pixels per projected wavelength. Carry the
     // lost mean-square slope into the glint instead of losing its energy.
     let phase_span = k * sqrt(tangent2) * footprint;
@@ -114,7 +131,7 @@ fn ripple_slope(relative: vec3<f32>, wind: vec3<f32>, up: vec3<f32>, footprint: 
     for (var i = 0u; i < 4u; i++) {
         let phase = (vec4<f32>(0.0, 1.0, 2.0, 3.0) + f32(i * 4u)) * 2.39996323;
         let frame = PACKET_FRAME[i];
-        let packet = ripple_packet(frame * p, frame * wind, frame * up, footprint, PACKET_CYCLES[i], phase);
+        let packet = ripple_packet(frame * p, frame * wind, frame * up, footprint, i, phase);
         slope += vec4<f32>(packet.xyz * frame, packet.w);
     }
     return slope;

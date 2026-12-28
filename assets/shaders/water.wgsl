@@ -738,8 +738,7 @@ fn pair_tile(tile: vec2<u32>, capillary: bool) -> bool {
         let nm = textureLoad(normal_material_in, centre, 0);
         if (pd.w > 0.0 && is_liquid_water(unpack_gbuffer_material(nm.w))) {
             let footprint = wave_footprint(pd.xyz, decode_normal(nm.xyz), pd.xyz / pd.w);
-            let shortest = RIPPLE_TILE_M / (sqrt(14.0) * PACKET_CYCLES[3].w);
-            paired = sample < smoothstep(0.125, 0.25, footprint / shortest);
+            paired = sample < smoothstep(0.125, 0.25, footprint / SHORTEST_RIPPLE_M);
         }
     }
     return paired;

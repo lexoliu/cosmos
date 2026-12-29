@@ -2,12 +2,13 @@
 
 use super::{DVec3, Quat, SpeciesVoxelModel, Vec3, VisualCreatureState};
 
-/// The simulation provides a cell, while the feet touch its inward face.
-/// The body follows radial gravity even when the two normals differ.
+/// The support face and the radial vertical coincide only at the poles
+/// of the voxel grid. Keep gravity independent of the stance.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Goal {
     pub position: DVec3,
     pub normal: DVec3,
+    pub up: Vec3,
     pub rotation: Quat,
 }
 
@@ -150,8 +151,7 @@ impl VisualCreatureState {
             return self.follow(goal.position, dt);
         };
         let normal = goal.normal;
-        let up = (goal.rotation * Vec3::Y).as_dvec3();
-        let g = f64::from(frame.gravity_m_s2) * up.dot(normal);
+        let g = f64::from(frame.gravity_m_s2) * goal.up.as_dvec3().dot(normal);
         let height = self.pos_m.dot(normal);
         let rise = goal.position.dot(normal) - height;
         let hip_m = leg.hip.y * model.voxel_scale * self.variation.size_scale;
@@ -234,7 +234,7 @@ impl VisualCreatureState {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::creature_render::{CreatureDynamicRenderer, surface_rotation};
+    use crate::creature_render::{CreatureDynamicRenderer, surface_frame, surface_rotation};
     use crate::ingame::CreatureRenderSnapshot;
     use cosmos_core::coord::WorldPos;
     use cosmos_core::direction::Direction;
@@ -256,6 +256,107 @@ mod tests {
     }
 
     #[test]
+    fn pads_meet_the_block_face_off_axis_and_swimmers_follow_gravity() {
+        let mut renderer = CreatureDynamicRenderer::new();
+        for species in ["wolf", "boar", "ice_bear"] {
+            let model = renderer.model_for_species(species);
+            for face in Direction::all() {
+                let facing = face.surface_direction(Direction::PosZ);
+                let n = unit(face);
+                let forward = unit(facing);
+                // Rotate the starter glacier's bear site onto each face.
+                let [x, y, z] = (n * 4505.0 - forward * 2131.0 + n.cross(forward) * 442.0)
+                    .as_i64vec3()
+                    .to_array();
+                let snap = CreatureRenderSnapshot {
+                    position: WorldPos { x, y, z },
+                    species_name: species.into(),
+                    ..start(facing)
+                };
+                let goal = surface_frame(&snap, [0; 3], model);
+                assert_eq!(goal.normal, n);
+                let mut state =
+                    VisualCreatureState::new(&snap, goal.position, goal.rotation, model);
+                let mut frame = Frame {
+                    dt: 1.0 / 60.0,
+                    gravity_m_s2: 9.806_65,
+                    water_m: 0.0,
+                    solid: |_| true,
+                };
+                let (root, pose) = state.advance(&snap, goal, model, &frame);
+                let mut centre = DVec3::ZERO;
+                for leg in &model.legs {
+                    let [_, lower] = leg.pose(root, &pose);
+                    let relative = |p: Vec3| {
+                        DVec3::from_array(lower.position_m) - goal.position
+                            + (Quat::from_array(lower.rotation) * (p * lower.voxel_scale))
+                                .as_dvec3()
+                    };
+                    centre += relative(leg.paw);
+                    let floor = leg
+                        .sole
+                        .iter()
+                        .flat_map(|&(z, y)| {
+                            [z, z + 1.0].map(|edge| relative(Vec3::new(leg.paw.x, y, edge)).dot(n))
+                        })
+                        .fold(f64::INFINITY, f64::min);
+                    assert!(floor.abs() < 1e-5, "{species} {face:?}: pad at {floor} m");
+                }
+                assert!(centre.length() < 1e-5);
+                if model.can_swim {
+                    frame.water_m = 1.0;
+                    // Let the shoulders settle at the waterline for three seconds.
+                    for _ in 0..180 {
+                        state.advance(&snap, goal, model, &frame);
+                    }
+                    let (root, _) = state.advance(&snap, goal, model, &frame);
+                    let floating = Quat::from_array(root.rotation) * Vec3::Y;
+                    assert!(floating.distance(goal.up) < 1e-4, "{species} {face:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn gait_turns_continuously_across_a_change_of_support_face() {
+        let mut renderer = CreatureDynamicRenderer::new();
+        let model = renderer.model_for_species("boar");
+        // Two neighbouring cells on the starter planet's X/Y diagonal.
+        // Only the supporting axis changes abruptly at the tie.
+        let mut snap = start(Direction::PosZ);
+        snap.position = WorldPos {
+            x: 3536,
+            y: 3536,
+            z: 0,
+        };
+        let from = surface_frame(&snap, [0; 3], model);
+        snap.position.x -= 1;
+        let to = surface_frame(&snap, [0; 3], model);
+        assert_eq!(from.normal, DVec3::X);
+        assert_eq!(to.normal, DVec3::Y);
+
+        for hz in [30_u16, 120] {
+            let frame = Frame {
+                dt: 1.0 / f32::from(hz),
+                gravity_m_s2: 9.806_65,
+                water_m: 0.0,
+                solid: |_| false,
+            };
+            let mut state = VisualCreatureState::new(&snap, from.position, from.rotation, model);
+            let mut last = from.normal.as_vec3();
+            for _ in 0..hz {
+                let (root, _) = state.advance(&snap, to, model, &frame);
+                let up = Quat::from_array(root.rotation) * Vec3::Y;
+                // A snap through 90 degrees would skip the entire slope.
+                assert!(up.dot(last) > std::f32::consts::FRAC_1_SQRT_2);
+                last = up;
+            }
+            assert!(last.distance(to.normal.as_vec3()) < 1e-3);
+            assert!(state.pos_m.distance(to.position) < 1e-3);
+        }
+    }
+
+    #[test]
     fn hind_paws_leave_the_lip_before_free_fall_in_all_gravity_frames() {
         let mut renderer = CreatureDynamicRenderer::new();
         let model = renderer.model_for_species("boar");
@@ -269,6 +370,7 @@ mod tests {
             let goal = Goal {
                 position: pos + front - normal,
                 rotation,
+                up: normal.as_vec3(),
                 normal,
             };
             let run = |hz: u16| {
@@ -339,6 +441,7 @@ mod tests {
                 let goal = Goal {
                     position: DVec3::ZERO,
                     rotation,
+                    up: normal.as_vec3(),
                     normal,
                 };
                 let run = |hz: u16, water_m: f64, shallow: bool| {
@@ -395,6 +498,7 @@ mod tests {
         let goal = Goal {
             position: DVec3::Y + DVec3::Z,
             rotation: Quat::IDENTITY,
+            up: Vec3::Y,
             normal: DVec3::Y,
         };
         let frame = |dt| Frame {

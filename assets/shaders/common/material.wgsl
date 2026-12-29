@@ -113,8 +113,9 @@ fn crystal_boundary(packed: u32) -> bool {
 
 // Evaluate the finish seen by the camera, including a film on wet
 // sediment. The reflection pass and its full-resolution resolve must agree.
-fn traces_reflection(metallic: f32, roughness: f32) -> bool {
-    return metallic > 0.0 || roughness < 0.5;
+fn traces_reflection(metallic: f32, roughness: f32, crystal: bool) -> bool {
+    // Even a frosted patch loses the Fresnel share of its transmission.
+    return metallic > 0.0 || roughness < 0.5 || crystal;
 }
 
 fn surface_diffuse(packed: u32, albedo: vec3<f32>, metallic: f32) -> vec3<f32> {

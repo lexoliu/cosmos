@@ -51,6 +51,7 @@ fn upsample_half_lighting(
     centre_depth: f32,
     centre_normal: vec3<f32>,
     incidence: f32,
+    need_gi: bool,
     need_reflect: bool,
     need_sss: bool,
 ) -> HalfLighting {
@@ -83,7 +84,9 @@ fn upsample_half_lighting(
         let separation = abs(tap_nd.w - centre_depth) * incidence;
         let w = (n4 * n4) * (1.0 - smoothstep(tolerance, 2.0 * tolerance, separation));
         if (w > 1e-4) {
-            gi_acc += textureLoad(gi_in, half_tap, 0).rgb * w;
+            if (need_gi) {
+                gi_acc += textureLoad(gi_in, half_tap, 0).rgb * w;
+            }
             if (need_reflect) {
                 refl_acc += textureLoad(reflect_in, half_tap, 0).rgb * w;
             }
@@ -149,9 +152,12 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 
     // Unified half-resolution bilateral upsample for GI, specular reflections,
     // and subsurface scattering (reads 8 B/texel `half_nd_in` once per tap).
-    let need_reflect = !submerged && traces_reflection(metallic, roughness);
-    let need_sss = !submerged && material_subsurface_of(material) > 0.01 && !crystal_boundary(normal_material.w);
-    let half_lit = upsample_half_lighting(coord, pos_depth.w, geometric, abs(dot(geometric, v)), need_reflect, need_sss);
+    let crystal = crystal_boundary(normal_material.w);
+    let need_gi = any(diffuse_albedo > vec3<f32>(0.0));
+    let need_reflect = !submerged && traces_reflection(metallic, roughness, crystal);
+    let need_sss = !submerged && material_subsurface_of(material) > 0.01 && !crystal;
+    let half_lit = upsample_half_lighting(coord, pos_depth.w, geometric, abs(dot(geometric, v)),
+                                         need_gi, need_reflect, need_sss);
 
     // Half-resolution ReSTIR GI (denoised) — zero fake unoccluded sky ambient so
     // sealed underground caves with zero emitters remain genuinely dark.
@@ -168,8 +174,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
 
     // GGX VNDF + Kulla-Conty specular reflections (already Fresnel-weighted,
-    // energy-compensated, and gated to `metallic > 0 || roughness < 0.5` inside
-    // `reflect.wgsl`), modulated only by Lagarde specular corner AO.
+    // energy-compensated in `reflect.wgsl`), modulated by specular corner AO.
     let spec_ao = clamp(pow(n_dot_v + ao, exp2(-16.0 * roughness - 1.0)) - 1.0 + ao, 0.0, 1.0);
     let reflection = half_lit.reflect * spec_ao;
 
@@ -179,7 +184,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let emission = albedo * material_emission_of(material);
 
     var color = direct + gi + reflection + sss + emission;
-    if (crystal_boundary(normal_material.w)) {
+    if (crystal) {
         color += textureLoad(transport_in, coord, 0).rgb;
     }
     textureStore(hdr_out, coord, vec4<f32>(half_radiance(color), 1.0));

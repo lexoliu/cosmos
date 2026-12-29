@@ -2,11 +2,10 @@
 // with Kulla-Conty energy compensation and tier-scaled 2-bounce specular chain.
 //
 // Spec 05 contract:
-// - Triggered only when `metallic > 0.0 || roughness < 0.5` (matte dielectrics
-//   like rough stone/dirt skip tracing completely).
+// - Trace metals, smooth finishes and transmissive crystal interfaces.
 // - Samples microfacet half-vector `H` from Heitz (2018) GGX VNDF driven by
 //   128x128x64 STBN blue noise -> reflection ray `R = reflect(-V, H)`.
-// - Weights single-scattering by `F_Schlick(V·H, F0) * (G2 / G1)` and adds
+// - Weights single-scattering by Fresnel reflectance times G2 / G1 and adds
 //   Kulla-Conty multi-scattering compensation `F_ms * (1 - E(N·V, r))` from the
 //   32x32 `R16Float` LUT so rough conductors preserve furnace-test energy.
 // - On `QualityTier::HIGH` (`params.reflection_bounces >= 2`), reflective bounce
@@ -38,10 +37,26 @@
 const REFL_MAX_DISTANCE: f32 = 96.0;
 const REFL_BOUNCE2_MAX_DISTANCE: f32 = 48.0;
 
+// The transmission pass splits the eye ray at the resolved interface.
+// Broaden the reflected lobe with GGX without drawing a second Fresnel
+// weight from the stochastic microfacet.
+fn reflected_fraction(crystal: bool, material: u32, n_dot_v: f32, v_dot_h: f32,
+                      f0: vec3<f32>) -> vec3<f32> {
+    if (crystal) {
+        return vec3<f32>(fresnel_dielectric_exact(n_dot_v, IOR_AIR, material_ior_of(material)));
+    }
+    return F_Schlick(v_dot_h, f0);
+}
 
-/// Evaluate direct + ambient + emissive diffuse radiance leaving a reflected
-/// hit surface (for bounce 1 or bounce 2).
-fn shade_reflection_hit_diffuse(hit: RayHit, hit_world: vec3<f32>) -> vec3<f32> {
+// The next specular bounce uses the same material footprint as the
+// diffuse return, including the coat on a moving body or a leaf cluster.
+struct ReflectedHit {
+    radiance: vec3<f32>,
+    normal: vec3<f32>,
+    albedo: vec3<f32>,
+}
+
+fn shade_reflection_hit(hit: RayHit, hit_world: vec3<f32>) -> ReflectedHit {
     let hit_n = normalize(vec3<f32>(hit.normal));
     let albedo = bounce_color(hit, hit_world, hit_n, linear_sampler);
     let emission = material_emission_of(hit.material);
@@ -66,7 +81,7 @@ fn shade_reflection_hit_diffuse(hit: RayHit, hit_world: vec3<f32>) -> vec3<f32> 
     let ambient = diffuse_albedo * hemi * sky_vis * 0.35;
 
     let emissive = albedo * emission;
-    return direct + ambient + emissive;
+    return ReflectedHit(direct + ambient + emissive, hit_n, albedo);
 }
 
 /// Trace one reflection ray and return incoming radiance (optionally executing
@@ -84,15 +99,17 @@ fn trace_reflection_radiance(
     }
 
     let hit_world = origin + dir * hit.distance;
-    var radiance = shade_reflection_hit_diffuse(hit, hit_world);
+    let surface = shade_reflection_hit(hit, hit_world);
+    var radiance = surface.radiance;
 
     if (allow_second_bounce) {
         let hit_rough = material_roughness_of(hit.material);
         let hit_metal = material_metallic_of(hit.material);
-        if (traces_reflection(hit_metal, hit_rough)) {
-            let hit_n = normalize(vec3<f32>(hit.normal));
+        let crystal = terrain_crystal(hit);
+        if (traces_reflection(hit_metal, hit_rough, crystal)) {
+            let hit_n = surface.normal;
             let hit_v = -dir;
-            let hit_f0 = surface_f0(hit.material, bounce_color(hit, hit_world, hit_n, linear_sampler));
+            let hit_f0 = surface_f0(hit.material, surface.albedo);
             let u2 = stbn_vec2(pixel, params.frame_index, 3u);
             let s2 = sample_ggx_vndf(hit_n, hit_v, hit_rough, u2);
             let n2_dot_v2 = max(dot(hit_n, hit_v), 1e-4);
@@ -107,13 +124,13 @@ fn trace_reflection_radiance(
             var li2: vec3<f32>;
             if (hit2.hit) {
                 let hit2_world = hit_world + hit_n * 0.004 + bounce2_dir * hit2.distance;
-                li2 = shade_reflection_hit_diffuse(hit2, hit2_world);
+                li2 = shade_reflection_hit(hit2, hit2_world).radiance;
             } else {
                 li2 = cloud_reflection(bounce2_dir, sky_radiance_indirect(bounce2_dir));
             }
 
             let v2_dot_h2 = max(dot(hit_v, s2.h), 0.0);
-            let f2 = F_Schlick(v2_dot_h2, hit_f0);
+            let f2 = reflected_fraction(crystal, hit.material, n2_dot_v2, v2_dot_h2, hit_f0);
             let ss2 = f2 * s2.weight_g;
             let ms2 = kulla_conty_indirect_ms(n2_dot_v2, hit_rough, hit_f0);
             radiance += (ss2 + ms2) * li2;
@@ -145,17 +162,21 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let metallic = material_metallic_of(surface_material);
 
     // The water pass traces its own wave-normal reflection.
-    if (is_liquid_water(surface_material) || !traces_reflection(metallic, surface.roughness)) {
+    let crystal = crystal_boundary(normal_material.w);
+    if (is_liquid_water(surface_material) || !traces_reflection(metallic, surface.roughness, crystal)) {
         textureStore(reflect_out, coord, vec4<f32>(0.0));
         return;
     }
 
     let geom_n = normalize(decode_normal(normal_material.xyz));
-    let ray_dir = view_ray(jittered_screen_uv(vec2<u32>(u32(read.x), u32(read.y))));
+    let ray_dir = pos_depth.xyz / pos_depth.w;
     let v = -ray_dir;
     let surface_world = camera_origin() + pos_depth.xyz;
 
-    let n = surface.normal;
+    var n = surface.normal;
+    if (crystal) {
+        n = dielectric_normal(ray_dir, geom_n, n);
+    }
     let f0 = surface_f0(surface_material, surface.color);
 
     // STBN-driven GGX VNDF importance sampling.
@@ -179,15 +200,17 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         trace_dir = normalize(select(geom_n, lifted, length(lifted) > 1e-4));
     }
 
+    // A grazing ray across a frozen lake can reach the opposite bank
+    // anywhere in the full-detail range used by the reference tracer.
     let li = trace_reflection_radiance(
         origin,
         trace_dir,
-        REFL_MAX_DISTANCE,
+        select(REFL_MAX_DISTANCE, SCENE_L2_MAX_DISTANCE, crystal),
         allow_second_bounce,
         gid.xy,
     );
 
-    let fresnel = F_Schlick(v_dot_h, f0);
+    let fresnel = reflected_fraction(crystal, surface_material, n_dot_v, v_dot_h, f0);
     let single_scatter = select(vec3<f32>(0.0), fresnel * sample.weight_g, valid_ss);
     let multi_scatter = kulla_conty_indirect_ms(n_dot_v, surface.roughness, f0);
     let contribution = max((single_scatter + multi_scatter) * li, vec3<f32>(0.0));

@@ -140,6 +140,48 @@ fn visibility_smith(n_dot_l: f32, n_dot_v: f32, roughness: f32) -> f32 {
     return 0.5 / max(lambda_v + lambda_l, 1e-4);
 }
 
+/// Exact unpolarized dielectric Fresnel reflectance for `n1 -> n2`.
+/// Returns `1.0` automatically when `sin^2(theta_t) >= 1.0` (Total Internal Reflection).
+fn fresnel_dielectric_exact(cos_i_raw: f32, n1: f32, n2: f32) -> f32 {
+    let cos_i = clamp(abs(cos_i_raw), 0.0, 1.0);
+    let sin_i2 = max(1.0 - cos_i * cos_i, 0.0);
+    let eta = n1 / n2;
+    let sin_t2 = eta * eta * sin_i2;
+    if (sin_t2 >= 1.0) {
+        return 1.0;
+    }
+    let cos_t = sqrt(max(1.0 - sin_t2, 0.0));
+    let rs = (n1 * cos_i - n2 * cos_t) / max(n1 * cos_i + n2 * cos_t, 1e-5);
+    let rp = (n2 * cos_i - n1 * cos_t) / max(n2 * cos_i + n1 * cos_t, 1e-5);
+    return clamp(0.5 * (rs * rs + rp * rp), 0.0, 1.0);
+}
+
+// The procedural micro-normal shapes the entry lobe, but cannot send a
+// reflected ray into the solid or turn the face away at grazing incidence.
+fn dielectric_normal(view: vec3<f32>, geometric: vec3<f32>, finish: vec3<f32>) -> vec3<f32> {
+    return select(geometric, finish, dot(view, finish) < 0.0
+        && dot(reflect(view, finish), geometric) > 0.0);
+}
+
+fn terrain_crystal(hit: RayHit) -> bool {
+    return hit.body_index == SCENE_NO_BODY && is_crystal(hit.material);
+}
+
+// The reflected environment excludes the disc. The sun's own glint
+// samples the dielectric at the half-vector of the incident beam.
+fn dielectric_glint(n: vec3<f32>, v: vec3<f32>, sun: vec3<f32>, roughness: f32, ior: f32) -> f32 {
+    let n_dot_l = dot(n, sun);
+    if (n_dot_l <= 0.0) {
+        return 0.0;
+    }
+    let h = normalize(sun + v);
+    let n_dot_h = max(dot(n, h), 0.0);
+    let n_dot_v = max(dot(n, v), 0.001);
+    let f = fresnel_dielectric_exact(dot(sun, h), IOR_AIR, ior);
+    let glint = D_GGX(n_dot_h, roughness) * visibility_smith(n_dot_l, n_dot_v, roughness);
+    return f * glint * n_dot_l;
+}
+
 /// Schlick Fresnel approximation.
 fn F_Schlick(cos_theta: f32, f0: vec3<f32>) -> vec3<f32> {
     return f0 + (vec3<f32>(1.0) - f0) * pow(clamp(1.0 - cos_theta, 0.0, 1.0), 5.0);

@@ -188,12 +188,12 @@ Reproject each reservoir with the motion vector and validate the previous surfac
 
 ### Reflections — `reflect.wgsl`
 
-- Trace when `metallic > 0.0 || roughness < 0.5`. Both tracing and reconstruction use the resolved surface roughness, including the water film on a damp bank.
+- Trace metals, finishes with roughness below 0.5 and transparent crystal interfaces. Both tracing and reconstruction use the resolved surface roughness, including the water film on a damp bank.
 - **Default half resolution** (including Ultra preset).
 - **GGX importance sampling**: STBN-driven random values sample microfacet normal H → reflection direction `R = reflect(-V, H)`. Naturally produces sharp reflections on smooth surfaces, blurry on rough surfaces.
-- **Fresnel weighting**: `F_Schlick(VdotH, F0)` controls reflection intensity. Dielectrics (glass, water) reflect strongly at grazing angles.
+- For opaque surfaces, weight the sampled microfacet by `F_Schlick(VdotH, F0)`. At a transparent ice or glass boundary, use the same unpolarized dielectric reflectance and resolved normal as transmission. GGX distributes the reflected share over directions. The rays account for emissive voxels, so exclude these interfaces from local light reservoirs. Resolve the solar glint separately at the half-vector of the incoming beam.
 - **Kulla-Conty energy compensation**: precomputed 32×32 `r16float` LUT (GPU compute at startup), prevents rough metals from being too dark.
-- Reflection hits on emissive surfaces contribute indirect lighting (unified with the ReSTIR reservoir).
+- Trace the first reflection from ice or glass through the full 256 m detail range used for secondary rays in the reference renderer. A distant bank or emitter remains visible in the reflection up to that distance.
 - Shared utilities: `assets/shaders/common/importance_sample.wgsl` (GGX importance sampling + PDF).
 
 ### Glass and ice — `water.wgsl`

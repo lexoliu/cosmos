@@ -371,7 +371,7 @@ fn distant_surface_transmission_matches_the_reference_in_each_band() {
 }
 
 #[test]
-fn solar_disc_keeps_its_spectrum_through_air_and_hdr_storage() {
+fn compare_solar_disc_spectra_through_air_and_hdr_storage() {
     let gpu = shared_test_gpu();
     let (d, q) = (&gpu.device, &gpu.queue);
     // At 60 degrees vertically, the four central pixels together resolve
@@ -625,7 +625,7 @@ fn atmosphere_space_starfield_and_distant_planets() {
 }
 
 #[test]
-fn relief_moves_the_horizon_and_surface_data_expires_when_the_planet_changes() {
+fn compare_relief_at_the_horizon_and_check_planet_changes() {
     let gpu = shared_test_gpu();
     let (d, q) = (&gpu.device, &gpu.queue);
     let mut presenter = ComputePresenter::new(d, wgpu::TextureFormat::Rgba16Float, 96, 64);
@@ -690,7 +690,7 @@ fn relief_moves_the_horizon_and_surface_data_expires_when_the_planet_changes() {
 }
 
 #[test]
-fn regional_canopy_resolves_a_narrow_ridge_and_expires_with_the_planet() {
+fn compare_regional_canopy_on_a_ridge_and_check_planet_changes() {
     use cosmos_core::biome::{PlantLayer, SurfaceColumn};
     use cosmos_render::PlanetSurfaceRegion;
 
@@ -777,7 +777,7 @@ fn regional_canopy_resolves_a_narrow_ridge_and_expires_with_the_planet() {
 }
 
 #[test]
-fn regional_grass_matches_the_globe_in_wet_and_dry_climates() {
+fn compare_regional_grass_with_the_globe_in_wet_and_dry_climates() {
     use cosmos_core::biome::{PlantLayer, SurfaceColumn};
     use cosmos_render::{PlanetSurfaceMap, PlanetSurfaceRegion, PlanetSurfaceSample};
 
@@ -1015,7 +1015,7 @@ fn read_probe(presenter: &mut ComputePresenter, gpu: &TestGpu) -> cosmos_render:
 }
 
 #[test]
-fn rotated_camera_agrees_on_pick_primary_rays_history_and_reference() {
+fn compare_rotated_camera_rays_with_the_pick_history_and_reference() {
     let gpu = shared_test_gpu();
     let (d, q) = (&gpu.device, &gpu.queue);
     let mut p = ComputePresenter::new(d, wgpu::TextureFormat::Rgba16Float, 64, 64);
@@ -1648,7 +1648,7 @@ fn covered_glacier_receives_side_light_only_through_an_opening() {
 }
 
 #[test]
-fn solar_disc_survives_refraction_through_clear_glass() {
+fn compare_solar_disc_refraction_through_clear_glass() {
     let gpu = shared_test_gpu();
     let (d, q) = (&gpu.device, &gpu.queue);
     let (registry, palette, _) = crystal_palette();

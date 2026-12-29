@@ -22,6 +22,32 @@ const SURFACE_FACE_SIZE: u32 = 192;
 // matching the smallest cells of the 32³ erosion volume.
 pub(crate) const CLOUD_LIGHT_SIZE: u32 = 160;
 
+/// One radial sample. The albedo includes any projected canopy, while the
+/// growing conditions also apply to turf visible through gaps in the canopy.
+#[derive(Clone, Copy, Debug)]
+pub struct PlanetSurfaceSample {
+    /// Mean linear reflectance of this patch.
+    pub albedo: [f32; 3],
+    /// Height relative to the reference sphere, in metres.
+    pub elevation_m: f32,
+    /// Fraction of senescent grass, from fresh green (0) to dry straw (1).
+    pub senescence: f32,
+}
+
+impl PlanetSurfaceSample {
+    // Linear straw reflectance from the resolved meadow tips. The mean of
+    // the root and tip shading factors in filtered_albedo is (0.59 + 0.83)/2.
+    pub(crate) const TURF: [f32; 4] = [0.31, 0.24, 0.08, 0.71];
+
+    /// Average a stand of grass before blending in the crowns above it.
+    #[must_use]
+    pub fn turf_albedo(green: [f32; 3], senescence: f32) -> [f32; 3] {
+        std::array::from_fn(|i| {
+            Self::TURF[3] * (Self::TURF[i] - green[i]).mul_add(senescence, green[i])
+        })
+    }
+}
+
 /// The active planet beyond the resident voxels. RGB is linear albedo.
 ///
 /// Alpha encodes the signed height relative to the reference sphere, using
@@ -29,17 +55,18 @@ pub(crate) const CLOUD_LIGHT_SIZE: u32 = 160;
 #[derive(Debug)]
 pub struct PlanetSurfaceMap {
     texels: Vec<[u8; 4]>,
+    senescence: Vec<u8>,
     relief_m: f32,
 }
 
 impl PlanetSurfaceMap {
-    /// Sample each radial direction for a linear albedo and elevation in metres.
+    /// Sample relief, visible colour and growing conditions together.
     #[must_use]
     #[expect(
         clippy::cast_possible_truncation,
         reason = "cube coordinates are bounded by the face size"
     )]
-    pub fn from_sampler(sample: impl Fn([f64; 3]) -> ([f32; 3], f32) + Sync) -> Self {
+    pub fn from_sampler(sample: impl Fn([f64; 3]) -> PlanetSurfaceSample + Sync) -> Self {
         let edge = SURFACE_FACE_SIZE as usize;
         let texel = |i: usize| {
             let coord = |k: usize| {
@@ -68,31 +95,45 @@ impl PlanetSurfaceMap {
         clippy::cast_sign_loss,
         reason = "UNORM channels are saturated before quantisation"
     )]
-    fn encode(samples: Vec<([f32; 3], f32)>) -> Self {
-        // Zero is reserved for passes without a planet map. A flat sphere
-        // still needs a non-zero range to encode its surface.
-        let relief_m = samples.iter().map(|s| s.1.abs()).fold(1.0, f32::max);
-        let texels = samples
+    fn encode(samples: Vec<PlanetSurfaceSample>) -> Self {
+        // Zero marks an absent map. Even a flat planet has growing conditions.
+        let relief_m = samples
+            .iter()
+            .map(|s| s.elevation_m.abs())
+            .fold(1.0, f32::max);
+        let unorm = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
+        let (texels, senescence) = samples
             .into_iter()
-            .map(|([r, g, b], height)| {
-                [r, g, b, (height / relief_m).mul_add(0.5, 0.5)]
-                    .map(|value| (value.clamp(0.0, 1.0) * 255.0).round() as u8)
+            .map(|sample| {
+                let [r, g, b] = sample.albedo;
+                let height = (sample.elevation_m / relief_m).mul_add(0.5, 0.5);
+                ([r, g, b, height].map(unorm), unorm(sample.senescence))
             })
-            .collect();
-        Self { texels, relief_m }
+            .unzip();
+        Self {
+            texels,
+            senescence,
+            relief_m,
+        }
     }
 
-    fn upload(&self, queue: &wgpu::Queue, texture: &wgpu::Texture) {
-        queue.write_texture(
-            texture.as_image_copy(),
-            bytemuck::cast_slice(&self.texels),
-            wgpu::TexelCopyBufferLayout {
-                offset: 0,
-                bytes_per_row: Some(texture.width() * 4),
-                rows_per_image: Some(texture.height()),
-            },
-            texture.size(),
-        );
+    fn upload(&self, queue: &wgpu::Queue, terrain: &wgpu::Texture, climate: &wgpu::Texture) {
+        // One RGBA8 terrain texel and one R8 climate texel per direction.
+        for (texture, data, texel_bytes) in [
+            (terrain, bytemuck::cast_slice(&self.texels), 4),
+            (climate, self.senescence.as_slice(), 1),
+        ] {
+            queue.write_texture(
+                texture.as_image_copy(),
+                data,
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(texture.width() * texel_bytes),
+                    rows_per_image: Some(texture.height()),
+                },
+                texture.size(),
+            );
+        }
     }
 }
 
@@ -188,9 +229,14 @@ pub(crate) fn region_texture(
     )
 }
 
-pub(crate) fn surface_cube(device: &wgpu::Device, edge: u32) -> (wgpu::Texture, wgpu::TextureView) {
+pub(crate) fn surface_cube(
+    device: &wgpu::Device,
+    edge: u32,
+    format: wgpu::TextureFormat,
+    label: &str,
+) -> (wgpu::Texture, wgpu::TextureView) {
     let texture = device.create_texture(&wgpu::TextureDescriptor {
-        label: Some("planet albedo and relief"),
+        label: Some(label),
         size: wgpu::Extent3d {
             width: edge,
             height: edge,
@@ -199,7 +245,7 @@ pub(crate) fn surface_cube(device: &wgpu::Device, edge: u32) -> (wgpu::Texture, 
         mip_level_count: 1,
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
-        format: wgpu::TextureFormat::Rgba8Unorm,
+        format,
         usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
         view_formats: &[],
     });
@@ -879,6 +925,8 @@ pub struct AtmosphereSystem {
 
     surface_cube: wgpu::Texture,
     surface_view: wgpu::TextureView,
+    climate_cube: wgpu::Texture,
+    pub(crate) climate_view: wgpu::TextureView,
     relief_m: f32,
     region: wgpu::Texture,
     region_view: wgpu::TextureView,
@@ -1048,7 +1096,18 @@ impl AtmosphereSystem {
         let (cloud_detail_noise, cloud_detail_view) =
             make_noise_3d("cloud detail noise 32^3", CLOUD_DETAIL_NOISE_SIZE);
 
-        let (surface_cube, surface_view) = surface_cube(device, SURFACE_FACE_SIZE);
+        let (climate_cube, climate_view) = surface_cube(
+            device,
+            SURFACE_FACE_SIZE,
+            wgpu::TextureFormat::R8Unorm,
+            "grass senescence",
+        );
+        let (surface_cube, surface_view) = surface_cube(
+            device,
+            SURFACE_FACE_SIZE,
+            wgpu::TextureFormat::Rgba8Unorm,
+            "planet albedo and relief",
+        );
         let edge = PlanetSurfaceRegion::EDGE;
         let (region, region_view) = region_texture(device, edge);
         let (weather_map, weather_view) = create_map_texture(
@@ -1263,6 +1322,8 @@ impl AtmosphereSystem {
             cloud_detail_view,
             surface_cube,
             surface_view,
+            climate_cube,
+            climate_view,
             relief_m: 0.0,
             region,
             region_view,
@@ -1313,7 +1374,11 @@ impl AtmosphereSystem {
 
     pub(crate) fn upload_surface(&mut self, queue: &wgpu::Queue, surface: &PlanetSurfaceMap) {
         self.relief_m = surface.relief_m;
-        surface.upload(queue, &self.surface_cube);
+        surface.upload(queue, &self.surface_cube, &self.climate_cube);
+    }
+
+    pub(crate) const fn has_surface_map(&self) -> bool {
+        self.relief_m > 0.0
     }
 
     pub(crate) fn upload_region(&mut self, queue: &wgpu::Queue, region: &PlanetSurfaceRegion) {

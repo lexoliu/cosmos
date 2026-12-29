@@ -8,7 +8,7 @@ use cosmos_engine::{AuthoritativeSimulation, config::TICK_RATE, sun_direction_fo
 use cosmos_planet::{PlanetDef, VegetationRegistry};
 use cosmos_render::{
     ComputePresenter, ParticleEmitterRequest, ParticleEmitterType, PlanetSurfaceMap,
-    PlanetSurfaceRegion, WeatherTexel,
+    PlanetSurfaceRegion, PlanetSurfaceSample, WeatherTexel,
 };
 use cosmos_simulate::{PrecipitationEvent, PrecipitationKind};
 use glam::Vec3;
@@ -148,14 +148,25 @@ impl WeatherVisuals {
             maps.globe.start(move || {
                 let sample =
                     cosmos_planet::generator::surface_cover_sampler(&planet, &biomes, &vegetation);
-                let color = |material: u16| Vec3::from_array(palette[material].optical.albedo);
+                let grass = palette.id_of("grass");
+                let color = |material: u16| palette[material].optical.albedo;
                 PlanetSurfaceMap::from_sampler(|direction| {
                     let cover = sample(direction);
-                    let ground = color(cover.material);
+                    let senescence = cover.grass_senescence();
+                    let mut ground = color(cover.material);
+                    if Some(cover.material) == grass {
+                        ground = PlanetSurfaceSample::turf_albedo(ground, senescence);
+                    }
                     let albedo = cover.canopy.map_or(ground, |(material, fraction)| {
-                        ground.lerp(color(material), fraction)
+                        Vec3::from_array(ground)
+                            .lerp(Vec3::from_array(color(material)), fraction)
+                            .to_array()
                     });
-                    (albedo.to_array(), cover.elevation_m)
+                    PlanetSurfaceSample {
+                        albedo,
+                        elevation_m: cover.elevation_m,
+                        senescence,
+                    }
                 })
             });
         }

@@ -138,7 +138,7 @@ fn trace_water_above_surface(
         return water_sky_sample(ray_dir, r_hat, transmit_sun);
     }
     let hit_pos = start + ray_dir * hit.distance;
-    let albedo = bounce_color(hit, hit_pos, hit.normal);
+    let albedo = bounce_color(hit, hit_pos, hit.normal, linear_sampler);
     let background = Surface(albedo, material_roughness_of(hit.material), hit.normal);
     return exterior_radiance(hit, hit_pos, ray_dir, background, IOR_AIR);
 }

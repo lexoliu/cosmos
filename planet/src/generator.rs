@@ -526,6 +526,30 @@ pub struct SurfaceCover {
     pub canopy: Option<(MaterialId, f32)>,
     /// Elevation above the mean planetary radius, including the canopy.
     pub elevation_m: f32,
+    /// Surface temperature before adding sea ice or tree cover, in kelvin.
+    pub temperature_k: f32,
+    /// Local moisture used for biome selection and plant growth, in [0, 1].
+    pub moisture: f32,
+}
+
+impl SurfaceCover {
+    /// Fraction of dry blades in the local ground cover, in [0, 1].
+    #[must_use]
+    pub fn grass_senescence(self) -> f32 {
+        // Frost stops growth. Across the temperate band, evaporative
+        // demand moves the lower moisture threshold up one band.
+        let growth = |lo: f32, hi: f32, value: f32| {
+            let t = ((value - lo) / (hi - lo)).clamp(0.0, 1.0);
+            t * t * 2.0_f32.mul_add(-t, 3.0)
+        };
+        let thaw = growth(
+            cosmos_simulate::FREEZING_POINT_WATER_K,
+            TEMPERATE_K,
+            self.temperature_k,
+        );
+        let heat = growth(TEMPERATE_K, TROPICAL_K, self.temperature_k);
+        f32::mul_add(thaw, -growth(DRY_EDGE * heat, WET_EDGE, self.moisture), 1.0)
+    }
 }
 
 #[expect(
@@ -534,26 +558,25 @@ pub struct SurfaceCover {
     reason = "radii are exact in f64, local relief fits in f32 metres"
 )]
 fn exposed_ground(planet: &PlanetDef, sample: &SurfaceSample<'_>, radius: f64) -> SurfaceCover {
-    let mean = planet.radius as f64;
-    if let Some(sea) = planet.sea_level
+    let (material, top) = if let Some(sea) = planet.sea_level
         && radius < sea as f64
     {
         let surface = sea_voxel(planet, sample, 0.0, (sea as f64 - radius) as f32);
-        return SurfaceCover {
-            material: if surface.material == VACUUM_MATERIAL_ID {
-                surface.fluid_type
-            } else {
-                surface.material
-            },
-            canopy: None,
-            elevation_m: (sea as f64 - mean) as f32,
+        let material = if surface.material == VACUUM_MATERIAL_ID {
+            surface.fluid_type
+        } else {
+            surface.material
         };
-    }
-
+        (material, sea as f64)
+    } else {
+        (surface_cover(planet, sample.biome, radius), radius)
+    };
     SurfaceCover {
-        material: surface_cover(planet, sample.biome, radius),
+        material,
         canopy: None,
-        elevation_m: (radius - mean) as f32,
+        elevation_m: (top - planet.radius as f64) as f32,
+        temperature_k: sample.temperature_k,
+        moisture: sample.moisture,
     }
 }
 
@@ -983,13 +1006,20 @@ const WHITTAKER_CLASSES: [&str; 12] = [
 // Mangrove stilt roots can bridge the two metres above the local water table.
 const PROP_ROOT_REACH_M: u8 = 2;
 
+// Shared boundaries of the Whittaker bands. The vegetation response is
+// continuous on either side of each boundary.
+const DRY_EDGE: f32 = 0.33;
+const WET_EDGE: f32 = 0.66;
+const TEMPERATE_K: f32 = 280.0;
+const TROPICAL_K: f32 = 305.0;
+
 fn whittaker_class(temperature: f32, moisture: f32, insolation: f32, tidal: bool) -> usize {
-    let dry = moisture < 0.33;
-    let wet = moisture >= 0.66;
+    let dry = moisture < DRY_EDGE;
+    let wet = moisture >= WET_EDGE;
     let moisture_band = usize::from(!dry) + usize::from(wet);
-    let (thermal, water) = if temperature >= 305.0 {
+    let (thermal, water) = if temperature >= TROPICAL_K {
         (0, moisture_band)
-    } else if temperature >= 280.0 {
+    } else if temperature >= TEMPERATE_K {
         // Rain on a well-drained upland supports forest. Swamps also
         // require a water table within reach of the roots.
         (
@@ -3034,6 +3064,31 @@ mod tests {
     }
 
     #[test]
+    fn grass_cures_in_drought_heat_and_frost_without_biome_steps() {
+        let grass = test_materials().id_of("grass").unwrap();
+        let grass_senescence = |temperature_k, moisture| {
+            super::SurfaceCover {
+                material: grass,
+                canopy: None,
+                elevation_m: 0.0,
+                temperature_k,
+                moisture,
+            }
+            .grass_senescence()
+        };
+        let damp = grass_senescence(285.0, 0.55);
+        let hot = grass_senescence(310.0, 0.55);
+        assert!(damp < hot && hot < grass_senescence(310.0, 0.4));
+        assert!(grass_senescence(310.0, 0.9) < damp);
+        assert!(grass_senescence(270.0, 0.55) > hot);
+        for boundary in [super::TEMPERATE_K, super::TROPICAL_K] {
+            let across =
+                grass_senescence(boundary + 0.1, 0.5) - grass_senescence(boundary - 0.1, 0.5);
+            assert!(across.abs() < 0.001);
+        }
+    }
+
+    #[test]
     fn initial_ice_tracks_heat_transport_and_liquid_stratification() {
         let registry = planets();
         let planet = registry.get_by_name("start").unwrap();
@@ -3101,6 +3156,8 @@ mod tests {
             for dir in sphere_directions(1024) {
                 let habitat = terrain(dir);
                 let visible = cover(dir);
+                assert!((visible.temperature_k - habitat.temperature_k).abs() < 0.001);
+                assert!((visible.moisture - habitat.moisture).abs() < 1e-5);
                 let elevation = habitat.radius_m - planet.radius as f64;
                 if let Some(sea) = planet.sea_level
                     && habitat.radius_m < sea as f64

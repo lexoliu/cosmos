@@ -323,16 +323,23 @@ fn trace_path(pixel: vec2<u32>, sample_idx: u32) -> vec3<f32> {
         let material = hit.material;
         let entering_crystal = terrain_crystal(hit);
         let entering_water = is_liquid_water(material);
-        if (entering_crystal || entering_water || (medium != 0u && material == 0u)) {
+        let v = -ray_dir;
+        let fluid_boundary = entering_water || (medium != 0u && material == 0u);
+        // All solid hits, including crystal interfaces, share one material
+        // evaluation site. Inlining the entire surface model twice is costly.
+        var surface: ProceduralSurface;
+        if (!fluid_boundary) {
+            surface = evaluate_hit(material, hit_pos - camera_origin(), geometric, v,
+                                   footprint_distance, hit.body_index, submerged);
+        }
+        if (entering_crystal || fluid_boundary) {
             // Sample the two delta lobes in proportion to their Fresnel weights.
             // A solid boundary constrains the water underneath it to that face.
             let up = radial_up_at(hit_pos);
             var face = geometric;
             if (entering_crystal) {
-                let finish = evaluate_hit(material, hit_pos - camera_origin(), geometric, -ray_dir,
-                                          footprint_distance, hit.body_index, submerged);
-                face = dielectric_normal(ray_dir, geometric, finish.normal);
-                ice_layer = ice_frost(material, finish.albedo, finish.roughness);
+                face = dielectric_normal(ray_dir, geometric, surface.normal);
+                ice_layer = ice_frost(material, surface.albedo, surface.roughness);
             } else if (submerged || medium == 0u) {
                 let wave = water_interface(hit_pos - camera_origin(), geometric, up, ray_dir, submerged);
                 face = wave.normal;
@@ -371,8 +378,6 @@ fn trace_path(pixel: vec2<u32>, sample_idx: u32) -> vec3<f32> {
             continue;
         }
         let metallic = material_metallic_of(material);
-        let v = -ray_dir;
-        let surface = evaluate_hit(material, hit_pos - scene_camera_origin(), geometric, v, footprint_distance, hit.body_index, submerged);
         let albedo = surface.albedo;
         let roughness = surface.roughness;
         let n = surface.normal;

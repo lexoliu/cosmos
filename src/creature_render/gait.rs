@@ -1,4 +1,4 @@
-//! Sagittal limb poses in the animal's radial frame. The knee and the foot
+//! Sagittal limb poses in the animal's support frame. The knee and the foot
 //! share a single solve even though the two bones are traced independently.
 
 use super::{DynamicBodyTransform, Posture, Quat, S64, Vec3, joint_transform};

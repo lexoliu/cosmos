@@ -236,7 +236,6 @@ impl VisualCreatureState {
         let dt = frame.dt;
         let scale = model.voxel_scale * self.variation.size_scale;
         let delta = target - self.pos_m;
-        let up = rotation * Vec3::Y;
         // A discontinuity larger than eight steps is a teleport, not a stride.
         if delta.length_squared() > 64.0 {
             self.pos_m = target;
@@ -251,7 +250,7 @@ impl VisualCreatureState {
             self.pos_m += step;
             let tangent = step.reject_from_normalized(goal.normal).as_vec3();
             let heading = if tangent.length_squared() > 1e-7 {
-                surface_rotation(up, tangent.normalize())
+                surface_rotation(rotation * Vec3::Y, tangent.normalize())
             } else {
                 rotation
             };
@@ -281,10 +280,19 @@ impl VisualCreatureState {
         let rate =
             model.breath_hz * (1.0 + self.motion + self.needs.fear) / self.variation.size_scale;
         self.breath = (TAU * rate).mul_add(dt, self.breath) % TAU;
-        let origin = self.pos_m - (self.rotation * (model.centre * scale)).as_dvec3();
+        // Transport the entire skeleton together. Tuck and buoyancy track
+        // the loss of support, so the body levels out as the paws lift and
+        // follows the plane again by the time the first pad touches down.
+        let free = self.flight.tuck.max(self.paddling);
+        let pose = if free > 0.0 {
+            let level = Quat::from_rotation_arc(self.rotation * Vec3::Y, goal.up);
+            (Quat::IDENTITY.slerp(level, free) * self.rotation).normalize()
+        } else {
+            self.rotation
+        };
+        let origin = self.pos_m - (pose * (model.centre * scale)).as_dvec3();
         (
-            DynamicBodyTransform::new(origin.to_array(), self.rotation.to_array())
-                .with_scale(scale),
+            DynamicBodyTransform::new(origin.to_array(), pose.to_array()).with_scale(scale),
             Posture {
                 burrow: self.burrow,
                 gait: model.legs.first().map_or_else(Gait::default, |leg| {
@@ -318,7 +326,11 @@ impl VisualCreatureState {
     }
 }
 
-fn surface_frame(snap: &CreatureRenderSnapshot, center: [i64; 3]) -> Goal {
+fn surface_frame(
+    snap: &CreatureRenderSnapshot,
+    center: [i64; 3],
+    model: &SpeciesVoxelModel,
+) -> Goal {
     let pos = snap.position;
     #[expect(
         clippy::cast_precision_loss,
@@ -358,10 +370,18 @@ fn surface_frame(snap: &CreatureRenderSnapshot, center: [i64; 3]) -> Goal {
         snap.facing
     };
     let (x, y, z) = facing.offset();
-    let rotation = surface_rotation(up, glam::IVec3::new(x, y, z).as_vec3());
+    // The gait solver plants the lowest edge of each voxel pad at local
+    // height zero. The radial tangent would cut across the supporting block.
+    let stance = if model.legs.is_empty() {
+        up
+    } else {
+        normal.as_vec3()
+    };
+    let rotation = surface_rotation(stance, glam::IVec3::new(x, y, z).as_vec3());
     Goal {
         position,
         normal,
+        up,
         rotation,
     }
 }
@@ -420,7 +440,7 @@ impl CreatureDynamicRenderer {
         for snap in snapshots {
             seen.insert(snap.id);
             let model = Arc::clone(self.model_for_species(&snap.species_name));
-            let goal = surface_frame(snap, atmosphere.planet_center_m);
+            let goal = surface_frame(snap, atmosphere.planet_center_m, &model);
             let Goal {
                 position: target,
                 rotation,
@@ -451,7 +471,7 @@ impl CreatureDynamicRenderer {
                     let [a, b, c, d, ..] = state.variation.seed_hash.to_le_bytes();
                     presenter.queue_particle_emitter(burrow::eject_sand(
                         target,
-                        rotation * Vec3::Y,
+                        goal.up,
                         color,
                         u32::from_le_bytes([a, b, c, d]),
                     ));
@@ -796,6 +816,7 @@ mod tests {
         let goal = |position| Goal {
             position,
             rotation: Quat::IDENTITY,
+            up: Vec3::Y,
             normal: DVec3::Y,
         };
         let frame = |dt| Frame {

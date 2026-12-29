@@ -189,6 +189,12 @@ pub(super) fn build_species_model(
             (def.senses.eye_height_m / 0.1, 18.0, 0.3, 0.0)
         }
     };
+    // Centre the stance over the support cell. The nose and tail make
+    // the middle of the sculpture a poor estimate of the paw midpoint.
+    let centre = match model.legs.as_slice() {
+        [hind, .., fore] => (hind.paw + fore.paw) * 0.5,
+        _ => Vec3::new(16.0, 0.0, 15.5),
+    };
     SpeciesVoxelModel {
         parts: model.parts,
         legs: model.legs,
@@ -199,7 +205,7 @@ pub(super) fn build_species_model(
             def.locomotion,
             cosmos_core::creature::LocomotionType::Walking { can_swim: true, .. }
         ),
-        centre: Vec3::new(16.0, 0.0, 15.5),
+        centre,
         stride,
         breath_hz,
         tail_swing,

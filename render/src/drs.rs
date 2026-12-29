@@ -196,6 +196,31 @@ pub struct FrameTimestampSpan {
     pub end_index: u32,
 }
 
+// A diagnostic read keeps the most recent result. DRS consumes it once,
+// and only if the query belongs to the current rendering workload.
+#[derive(Default)]
+struct FrameTimings {
+    latest: Option<(u64, f32)>,
+    first_drs_sequence: u64,
+}
+
+impl FrameTimings {
+    fn record(&mut self, sequence: u64, ms: f32) {
+        if ms.is_finite() && ms > 0.0 && self.latest.is_none_or(|(last, _)| sequence > last) {
+            self.latest = Some((sequence, ms));
+        }
+    }
+
+    fn take_drs_sample(&mut self) -> Option<f32> {
+        let (sequence, ms) = self.latest?;
+        if sequence < self.first_drs_sequence {
+            return None;
+        }
+        self.first_drs_sequence = sequence + 1;
+        Some(ms)
+    }
+}
+
 /// Non-blocking `wgpu::QueryType::Timestamp` frame timer with clean fallback
 /// when the adapter/device lacks `wgpu::Features::TIMESTAMP_QUERY`.
 pub struct GpuFrameTimer {
@@ -205,21 +230,14 @@ pub struct GpuFrameTimer {
     recorded: Option<usize>,
     next_slot: usize,
     next_sequence: u64,
-    latest_gpu_ms: Option<f32>,
-    latest_sequence: u64,
-    // Late completions from an overlay or cheaper settings still update
-    // diagnostics but cannot drive the new scene's resolution.
-    first_drs_sequence: u64,
-    // Diagnostic polls can precede DRS. Leave the newest completed sample
-    // available until the controller consumes it, even after a blocking read.
-    pending_drs_ms: Option<f32>,
+    timings: FrameTimings,
 }
 
 impl std::fmt::Debug for GpuFrameTimer {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("GpuFrameTimer")
             .field("supported", &self.is_supported())
-            .field("latest_gpu_ms", &self.latest_gpu_ms)
+            .field("latest_gpu_ms", &self.latest_gpu_ms())
             .finish_non_exhaustive()
     }
 }
@@ -238,10 +256,7 @@ impl GpuFrameTimer {
                 recorded: None,
                 next_slot: 0,
                 next_sequence: 1,
-                latest_gpu_ms: None,
-                latest_sequence: 0,
-                first_drs_sequence: 1,
-                pending_drs_ms: None,
+                timings: FrameTimings::default(),
             };
         }
 
@@ -265,10 +280,7 @@ impl GpuFrameTimer {
             recorded: None,
             next_slot: 0,
             next_sequence: 1,
-            latest_gpu_ms: None,
-            latest_sequence: 0,
-            first_drs_sequence: 1,
-            pending_drs_ms: None,
+            timings: FrameTimings::default(),
         }
     }
 
@@ -281,7 +293,10 @@ impl GpuFrameTimer {
     /// Most recently resolved GPU frame duration in milliseconds, if any.
     #[must_use]
     pub const fn latest_gpu_ms(&self) -> Option<f32> {
-        self.latest_gpu_ms
+        match self.timings.latest {
+            Some((_, ms)) => Some(ms),
+            None => None,
+        }
     }
 
     /// Borrow the underlying timestamp query set, if enabled.
@@ -443,8 +458,7 @@ impl GpuFrameTimer {
     /// Keep older submissions available to diagnostics only. The first new
     /// submission may occupy any ring slot and complete out of order.
     pub(crate) const fn require_fresh_drs_sample(&mut self) {
-        self.first_drs_sequence = self.next_sequence;
-        self.pending_drs_ms = None;
+        self.timings.first_drs_sequence = self.next_sequence;
     }
 
     pub(crate) fn take_drs_sample(
@@ -453,7 +467,7 @@ impl GpuFrameTimer {
         queue: &wgpu::Queue,
     ) -> Option<f32> {
         self.poll_gpu_frame_ms(device, queue);
-        self.pending_drs_ms.take()
+        self.timings.take_drs_sample()
     }
 
     fn collect(
@@ -500,35 +514,45 @@ impl GpuFrameTimer {
             {
                 let view = slot.readback.slice(..).get_mapped_range();
                 let ticks: &[u64] = bytemuck::cast_slice(&view);
-                if slot.sequence > self.latest_sequence {
-                    let delta_ticks = ticks[1].saturating_sub(ticks[0]);
-                    #[expect(
-                        clippy::cast_precision_loss,
-                        clippy::cast_possible_truncation,
-                        reason = "single-frame GPU tick deltas are far below 2^52 and milliseconds fit f32"
-                    )]
-                    let elapsed_ms = ((delta_ticks as f64 * period_ns) / 1_000_000.0) as f32;
-                    if elapsed_ms.is_finite() && elapsed_ms > 0.0 {
-                        self.latest_gpu_ms = Some(elapsed_ms);
-                        self.latest_sequence = slot.sequence;
-                        if slot.sequence >= self.first_drs_sequence {
-                            self.pending_drs_ms = Some(elapsed_ms);
-                        }
-                    }
-                }
+                let delta_ticks = ticks[1].saturating_sub(ticks[0]);
+                #[expect(
+                    clippy::cast_precision_loss,
+                    clippy::cast_possible_truncation,
+                    reason = "single-frame GPU tick deltas are far below 2^52 and milliseconds fit f32"
+                )]
+                let elapsed_ms = ((delta_ticks as f64 * period_ns) / 1_000_000.0) as f32;
+                self.timings.record(slot.sequence, elapsed_ms);
             }
             slot.readback.unmap();
             slot.pending = None;
         }
 
-        self.latest_gpu_ms
+        self.latest_gpu_ms()
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{halton_base, halton_jitter, jitter_phase_count, sharpen_for_scale};
+    use super::{FrameTimings, halton_base, halton_jitter, jitter_phase_count, sharpen_for_scale};
     use crate::quality::RenderScale;
+
+    #[test]
+    fn late_queries_cannot_charge_a_smaller_frame_for_the_same_overrun() {
+        let mut timings = FrameTimings::default();
+        timings.record(1, 19.0);
+        assert_eq!(timings.take_drs_sample(), Some(19.0));
+        // Two more queries at the old size were already in flight.
+        timings.first_drs_sequence = 4;
+        timings.record(3, 22.0);
+        timings.record(2, 25.0);
+        assert_eq!(timings.latest, Some((3, 22.0)));
+        assert_eq!(timings.take_drs_sample(), None);
+        timings.record(5, 12.0);
+        timings.record(4, 13.0);
+        assert_eq!(timings.take_drs_sample(), Some(12.0));
+        assert_eq!(timings.take_drs_sample(), None);
+        assert_eq!(timings.latest, Some((5, 12.0)));
+    }
 
     #[test]
     fn halton_sequence_is_low_discrepancy_and_centered_at_frame_zero() {

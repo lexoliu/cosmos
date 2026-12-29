@@ -1804,6 +1804,102 @@ fn temporal_crystal_paths_keep_the_ice_glass_seam_in_air_and_water() {
 }
 
 #[test]
+fn ice_and_glass_reflect_near_and_distant_light_once_at_grazing_incidence() {
+    let gpu = shared_test_gpu();
+    let (device, queue) = (&gpu.device, &gpu.queue);
+    let (registry, mut palette, emitter) = crystal_palette();
+    let backing = registry.id_of("coal").unwrap();
+    // Disable the rock relief on the source so its procedural cracks
+    // don't change the incident radiance between sampling footprints.
+    palette[usize::from(emitter)].albedo_roughness[3] = 0.15;
+    palette[usize::from(backing)].albedo_roughness = [0.0, 0.0, 0.0, 1.0];
+    let radiance = palette[usize::from(emitter)].metallic_emission_opacity_ior[1];
+    let mut presenter = crystal_presenter(&gpu, &palette, 48, 64);
+    presenter.set_camera_origin(16, 16, 29);
+    // Half a metre above the sheet. The centre rays have incidence
+    // cosines near 1/8, where Schlick overestimates the return from ice.
+    presenter.set_camera_angles(0.0, -0.125_f32.asin());
+    let tracer = ReferenceRenderer::new(device);
+    // One interface event followed by either the emitter or black backing.
+    let config = ReferenceConfig::default()
+        .with_resolution(48, 64)
+        .with_spp(64)
+        .with_max_bounces(1);
+    for pane in ["ice", "glass"] {
+        let id = registry.id_of(pane).unwrap();
+        let nearby = pane == "ice";
+        if !nearby {
+            // At z = -80 the wall is over 100 m from the specular
+            // points. Cover the whole reflected band across chunk seams.
+            let wall = std::array::from_fn::<_, CHUNK_VOLUME, _>(|i| {
+                if LocalPos::from_index(i).z == 16 {
+                    emitter
+                } else {
+                    0
+                }
+            });
+            let s64 = S64Builder::new().build_for_chunk_material(&wall);
+            for x in -1..=1 {
+                for y in 0..=1 {
+                    presenter
+                        .upsert_chunk_s64(ChunkCoord { x, y, z: -3 }, &s64)
+                        .unwrap();
+                }
+            }
+        }
+        let cells =
+            std::array::from_fn::<_, CHUNK_VOLUME, _>(|i| match LocalPos::from_index(i).y {
+                14 => backing,
+                15 => id,
+                17 if nearby => emitter,
+                _ => 0,
+            });
+        presenter
+            .upsert_chunk_s64(
+                ChunkCoord { x: 0, y: 0, z: 0 },
+                &S64Builder::new().build_for_chunk_material(&cells),
+            )
+            .unwrap();
+        presenter.flush_scene_arena(device, queue);
+        presenter.reset_temporal_history();
+        let (w, _, reflected) = presenter.render_and_readback_reflect_raw(device, queue);
+        assert!(presenter.emissive_light_count() > 0);
+        let reference = tracer
+            .render_presenter_scene(device, queue, &presenter, &config)
+            .unwrap();
+        assert!(reference.all_finite());
+        let (_, _, direct) = presenter.render_and_readback_di(device, queue);
+        let (_, _, combined) = presenter.render_and_readback_hdr_buffer(device, queue);
+        // Each half-resolution sample represents the odd full-resolution
+        // pixel. Match the centres of the two bands in both dimensions.
+        let raw = mean_rgb(&reflected, w, 4, 14, 20, 18);
+        let reference_band = mean_rgb(&reference.pixels, 48, 9, 29, 40, 36);
+        let final_lit = mean_rgb(&combined, 48, 9, 29, 40, 36);
+        let di = mean_rgb(&direct, 48, 9, 29, 40, 36);
+        assert!(
+            di.iter().all(|v| v.abs() < 1e-5),
+            "{pane} repeated emission {di:?}"
+        );
+        for c in 0..3 {
+            // Both dielectrics reflect close to half the incident light.
+            // With 31 × 7 × 64 samples, the binomial standard error is
+            // below 0.005. Allow for GGX width and the procedural finish.
+            let fraction = reference_band[c] / radiance;
+            assert!(
+                (0.4..0.6).contains(&fraction),
+                "{pane} reference {reference_band:?}"
+            );
+            for measured in [raw, final_lit] {
+                assert!(
+                    (fraction - measured[c] / radiance).abs() < 0.03,
+                    "{pane} lit {measured:?}, reference {reference_band:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn ice_sheet_shadows_match_the_reference_from_air_and_water() {
     let gpu = shared_test_gpu();
     let (device, queue) = (&gpu.device, &gpu.queue);

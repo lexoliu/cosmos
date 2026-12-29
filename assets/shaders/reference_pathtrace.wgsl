@@ -64,7 +64,7 @@ struct PixelSum {
 //!include "procedural_tex.wgsl"
 
 const PRIMARY_MAX_DISTANCE: f32 = 4096.0;
-const SECONDARY_MAX_DISTANCE: f32 = 256.0;
+const SECONDARY_MAX_DISTANCE: f32 = SCENE_L2_MAX_DISTANCE;
 
 /// PCG-XSH-RR step for deterministic, artifact-free per-sample randomness.
 fn pcg_next(state: ptr<function, u32>) -> u32 {

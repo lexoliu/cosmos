@@ -189,22 +189,6 @@ fn water_interface(relative: vec3<f32>, face: vec3<f32>, up: vec3<f32>,
     return WaterInterface(normal, filtered);
 }
 
-/// Exact unpolarized dielectric Fresnel reflectance for `n1 -> n2`.
-/// Returns `1.0` automatically when `sin^2(theta_t) >= 1.0` (Total Internal Reflection).
-fn fresnel_dielectric_exact(cos_i_raw: f32, n1: f32, n2: f32) -> f32 {
-    let cos_i = clamp(abs(cos_i_raw), 0.0, 1.0);
-    let sin_i2 = max(1.0 - cos_i * cos_i, 0.0);
-    let eta = n1 / n2;
-    let sin_t2 = eta * eta * sin_i2;
-    if (sin_t2 >= 1.0) {
-        return 1.0;
-    }
-    let cos_t = sqrt(max(1.0 - sin_t2, 0.0));
-    let rs = (n1 * cos_i - n2 * cos_t) / max(n1 * cos_i + n2 * cos_t, 1e-5);
-    let rp = (n2 * cos_i - n1 * cos_t) / max(n2 * cos_i + n1 * cos_t, 1e-5);
-    return clamp(0.5 * (rs * rs + rp * rp), 0.0, 1.0);
-}
-
 // First-order Snell mapping from the free surface to the bed. Its Jacobian
 // measures the area covered by a pencil of sunlight after refraction.
 fn caustic_gain(world_pos: vec3<f32>, up: vec3<f32>, beam: vec3<f32>, travel: f32) -> f32 {
@@ -234,17 +218,10 @@ fn caustic_gain(world_pos: vec3<f32>, up: vec3<f32>, beam: vec3<f32>, travel: f3
 // Direct solar radiance is absent from the reflected sky lobe. Resolve
 // its narrow specular peak separately, including at the first reference hit.
 fn water_glint(surface: WaterInterface, view: vec3<f32>, sun: vec3<f32>, visibility: vec3<f32>) -> vec3<f32> {
-    let n = surface.normal;
-    let n_dot_l = dot(n, sun);
-    if (n_dot_l <= 0.0 || !any(visibility > vec3<f32>(0.0))) {
+    if (!any(visibility > vec3<f32>(0.0))) {
         return vec3<f32>(0.0);
     }
-    let half_vec = normalize(sun - view);
-    let n_dot_h = max(dot(n, half_vec), 0.0);
-    let n_dot_v = max(dot(-view, n), 0.001);
-    let f = fresnel_dielectric_exact(dot(sun, half_vec), IOR_AIR, IOR_WATER);
-    let glint = D_GGX(n_dot_h, surface.roughness) * visibility_smith(n_dot_l, n_dot_v, surface.roughness);
-    return params.solar * visibility * (f * glint * n_dot_l);
+    return params.solar * visibility * dielectric_glint(surface.normal, -view, sun, surface.roughness, IOR_WATER);
 }
 
 struct WaterBeam {
@@ -258,10 +235,6 @@ fn refracted_sun(up: vec3<f32>, sun: vec3<f32>) -> WaterBeam {
     let direction = -refract(-sun, up, IOR_AIR / IOR_WATER);
     let flux = mu * (1.0 - fresnel_dielectric_exact(mu, IOR_AIR, IOR_WATER));
     return WaterBeam(direction, params.solar * (flux / max(dot(up, direction), 1e-4)));
-}
-
-fn terrain_crystal(hit: RayHit) -> bool {
-    return hit.body_index == SCENE_NO_BODY && is_crystal(hit.material);
 }
 
 // A shadow ray follows the refracted direction up to the boundary, then
@@ -343,13 +316,6 @@ fn medium_ior(medium: u32) -> f32 {
         return IOR_AIR;
     }
     return select(material_ior_of(medium), IOR_WATER, is_liquid_water(medium));
-}
-
-// The procedural micro-normal shapes the entry lobe, but cannot send a
-// reflected ray into the solid or turn the face away at grazing incidence.
-fn dielectric_normal(view: vec3<f32>, geometric: vec3<f32>, finish: vec3<f32>) -> vec3<f32> {
-    return select(geometric, finish, dot(view, finish) < 0.0
-        && dot(reflect(view, finish), geometric) > 0.0);
 }
 
 // A snow cap can mask the zenith above a steep face while the

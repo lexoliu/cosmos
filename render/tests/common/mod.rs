@@ -12,7 +12,12 @@ pub fn reduce_sampling(
     height: u32,
     steps: u32,
 ) {
-    presenter.resize(device, 2 * width, 2 * height);
+    let output = (2 * width, 2 * height);
+    if presenter.output_dimensions() == output {
+        presenter.reset_temporal_history();
+    } else {
+        presenter.resize(device, output.0, output.1);
+    }
     presenter.set_temporal_upscaling_enabled(false);
     let mut drs = DynamicResolutionController::new(1000.0 / 60.0, RenderScale::new(0.5));
     for _ in 0..steps {

@@ -1272,11 +1272,7 @@ impl ReferenceRenderer {
             !scene.palette.is_empty(),
             "material palette must have at least the empty material"
         );
-        let words: &[u32] = if scene.scene_words.is_empty() {
-            &[0]
-        } else {
-            scene.scene_words
-        };
+        let words = crate::scene::shader_words(scene.scene_words);
         let scene_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("reference scene words"),
             contents: cast_slice(words),

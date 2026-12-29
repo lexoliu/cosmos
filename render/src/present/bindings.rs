@@ -230,11 +230,15 @@ impl ComputePresenter {
                 (0, self.overlay_params.as_entire_binding()),
                 (1, scene_buffer.as_entire_binding()),
                 (2, wgpu::BindingResource::TextureView(curr_pd_view)),
+                (3, wgpu::BindingResource::TextureView(curr_nm_view)),
                 (
-                    3,
+                    4,
                     wgpu::BindingResource::TextureView(&self.graph_textures.shadow_mask_view),
                 ),
-                (4, wgpu::BindingResource::TextureView(curr_nm_view)),
+                (
+                    5,
+                    wgpu::BindingResource::TextureView(&self.graph_textures.hdr_scene_view),
+                ),
                 (6, self.atmosphere.params_buffer().as_entire_binding()),
                 (
                     8,
@@ -695,6 +699,14 @@ impl ComputePresenter {
                     wgpu::BindingResource::TextureView(&self.graph_textures.surface_cache_view),
                 ),
                 (10, self.graph_textures.underwater_light.as_entire_binding()),
+                (
+                    11,
+                    wgpu::BindingResource::TextureView(&self.graph_textures.shadow_mask_view),
+                ),
+                (
+                    12,
+                    wgpu::BindingResource::TextureView(&self.graph_textures.hdr_scene_view),
+                ),
                 (
                     21,
                     wgpu::BindingResource::TextureView(self.atmosphere.cloud_light_view()),

@@ -1,5 +1,9 @@
 fn ao_occluder_weight(world: vec3<i32>, cache: ptr<function, ChunkCache>) -> f32 {
     let mat = sample_scene_cached_lod(world, cache, SCENE_LOD_L2).material;
+    return occluder_weight(mat);
+}
+
+fn occluder_weight(mat: u32) -> f32 {
     // Optical depth through the water is integrated separately.
     if (mat == 0u || is_liquid_water(mat)) {
         return 0.0;
@@ -44,11 +48,19 @@ fn voxel_ao(hit_voxel: vec3<i32>, surface_world: vec3<f32>, normal: vec3<f32>) -
 
     let root = hit_voxel + face_axis;
     var cache = empty_chunk_cache();
+    // The far corner and its opposite bound all eight samples.
+    // Only air and full water can have a skip span larger than one.
+    let diagonal = tangent_a + tangent_b;
+    let corner = sample_scene_cached(root + diagonal, &cache);
+    let mask = vec3<i32>(~(corner.skip - 1));
+    if (all(((root - diagonal) & mask) == ((root + diagonal) & mask))) {
+        return 1.0;
+    }
+    let pp = occluder_weight(corner.material);
     let pa = ao_occluder_weight(root + tangent_a, &cache);
     let na = ao_occluder_weight(root - tangent_a, &cache);
     let pb = ao_occluder_weight(root + tangent_b, &cache);
     let nb = ao_occluder_weight(root - tangent_b, &cache);
-    let pp = ao_occluder_weight(root + tangent_a + tangent_b, &cache);
     let pn = ao_occluder_weight(root + tangent_a - tangent_b, &cache);
     let np = ao_occluder_weight(root - tangent_a + tangent_b, &cache);
     let nn = ao_occluder_weight(root - tangent_a - tangent_b, &cache);

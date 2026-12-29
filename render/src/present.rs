@@ -118,6 +118,8 @@ const MAX_DENOISE_PASSES: u32 = QualityTier::HIGH.denoise_passes;
 /// (`4` used on Standard, `6` on High per Spec 05).
 const MAX_BLOOM_MIPS: usize = 6;
 const DEFAULT_WATER_MATERIAL_ID: u32 = 5;
+// One path per lane, plus a second bank when diagonal sampling is enabled.
+const INTERFACE_PATH_SLOTS: [f64; 2] = [32.0, 64.0];
 const DEFAULT_DELTA_TIME_S: f32 = 1.0 / 60.0;
 const EXPOSURE_HISTOGRAM_BINS: usize = 64;
 
@@ -196,6 +198,7 @@ impl Params {
     const WIDE_INTERFACE: u32 = 32;
     const MIN_LIGHT_SAMPLES: u32 = 64;
     const SURFACE_MAP: u32 = 128;
+    const NEAR_FIELD: u32 = 256;
 
     pub(crate) fn for_reference(
         width: u32,
@@ -1093,6 +1096,12 @@ impl GraphTextures {
 }
 
 #[derive(Debug)]
+struct CrystalPipelines {
+    lighting: wgpu::ComputePipeline,
+    paths: [wgpu::ComputePipeline; 2],
+}
+
+#[derive(Debug)]
 struct GraphPipelines {
     interaction_probe: wgpu::ComputePipeline,
     raymarch: [wgpu::ComputePipeline; 2],
@@ -1120,7 +1129,7 @@ struct GraphPipelines {
     sss_layout: wgpu::BindGroupLayout,
     water: [[wgpu::ComputePipeline; 2]; 2],
     water_shader: wgpu::ShaderModule,
-    crystal: Option<wgpu::ComputePipeline>,
+    crystal: Option<CrystalPipelines>,
     underwater_light: wgpu::ComputePipeline,
     water_layout: wgpu::BindGroupLayout,
     volumetric: wgpu::ComputePipeline,
@@ -1220,8 +1229,9 @@ impl GraphPipelines {
                 uniform_buffer_entry(0),
                 storage_buffer_entry(1, true),
                 texture_entry(2, wgpu::TextureSampleType::Float { filterable: false }),
-                storage_texture_entry(3, wgpu::TextureFormat::Rgba16Float),
-                texture_entry(4, wgpu::TextureSampleType::Uint),
+                texture_entry(3, wgpu::TextureSampleType::Uint),
+                storage_texture_entry(4, wgpu::TextureFormat::Rgba16Float),
+                storage_texture_entry(5, wgpu::TextureFormat::Rgba16Float),
                 uniform_buffer_entry(6),
                 sampler_entry(8),
                 texture_entry(21, wgpu::TextureSampleType::Float { filterable: true }),
@@ -1502,6 +1512,8 @@ impl GraphPipelines {
                 sampler_entry(8),
                 texture_entry(9, wgpu::TextureSampleType::Uint),
                 storage_buffer_entry(10, false),
+                texture_entry(11, wgpu::TextureSampleType::Float { filterable: false }),
+                texture_entry(12, wgpu::TextureSampleType::Float { filterable: false }),
                 texture_entry(21, wgpu::TextureSampleType::Float { filterable: true }),
                 storage_buffer_entry(15, true),
                 texture_cube_entry(22),
@@ -1512,7 +1524,7 @@ impl GraphPipelines {
         });
         // A water tile has 32 pixel groups. Specialize the shared
         // array to the number of path pairs the tile can actually use.
-        let water = [32.0, 64.0].map(|slots| {
+        let water = INTERFACE_PATH_SLOTS.map(|slots| {
             make_medium_pipelines(
                 device,
                 "graph water",
@@ -2617,6 +2629,8 @@ impl ComputePresenter {
             target_voxel_y: self.target_voxel.map_or(0, |v| v[1]),
             target_voxel_z: self.target_voxel.map_or(0, |v| v[2]),
             scene_flags: scene.scene_flags
+                | (u32::from(self.legacy_scene_words.is_none() && self.scene_arena.has_index())
+                    * Params::NEAR_FIELD)
                 | (u32::from(self.target_voxel.is_some()) * Params::SELECTION)
                 | (u32::from(self.submerged) * Params::SUBMERGED)
                 | (u32::from(self.reuse_lighting()) * Params::LIGHTING_HISTORY)
@@ -3386,7 +3400,8 @@ impl ComputePresenter {
         queue: &wgpu::Queue,
         scene_words: &[u32],
     ) {
-        let size = (std::cmp::max(scene_words.len(), 1) * std::mem::size_of::<u32>()) as u64;
+        let data = crate::scene::shader_words(scene_words);
+        let size = std::mem::size_of_val(data) as u64;
         let recreate = self
             .legacy_scene_words
             .as_ref()
@@ -3399,11 +3414,6 @@ impl ComputePresenter {
                 mapped_at_creation: false,
             }));
         }
-        let data: &[u32] = if scene_words.is_empty() {
-            &[0]
-        } else {
-            scene_words
-        };
         queue.write_buffer(
             self.legacy_scene_words
                 .as_ref()
@@ -3452,14 +3462,24 @@ impl ComputePresenter {
         // palette without a transmissive solid never needs this traversal.
         let graph = &mut self.graph_pipelines;
         if palette.iter().any(MaterialGpu::is_transparent_crystal) {
-            graph.crystal.get_or_insert_with(|| {
-                make_pipeline_entry(
+            graph.crystal.get_or_insert_with(|| CrystalPipelines {
+                lighting: make_pipeline_entry(
                     device,
-                    "graph crystal",
-                    &graph.water_layout,
+                    "graph crystal lighting",
+                    &graph.shadow_layout,
                     &graph.water_shader,
-                    "crystal",
-                )
+                    "crystal_lighting",
+                ),
+                paths: INTERFACE_PATH_SLOTS.map(|slots| {
+                    make_pipeline_with_constants(
+                        device,
+                        "graph crystal",
+                        &graph.water_layout,
+                        &graph.water_shader,
+                        "crystal",
+                        &[("PATH_SLOTS", slots)],
+                    )
+                }),
             });
         } else {
             graph.crystal = None;
@@ -3619,6 +3639,10 @@ impl ComputePresenter {
     }
 
     fn sync_view_bodies(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
+        if self.legacy_scene_words.is_none() {
+            self.scene_arena
+                .sync_index(self.camera_origin, device, queue);
+        }
         if self
             .dynamic_bodies
             .has_pending_updates(self.camera_origin_i64(), self.camera_offset)
@@ -4098,7 +4122,7 @@ impl ComputePresenter {
             .expect("prepared scene bindings");
         let shade_air =
             lighting.is_some() || !self.submerged || self.graph_textures.lighting_pending;
-        let paired = self.water_pair_fraction() > 0.0;
+        let path_bank = usize::from(self.water_pair_fraction() > 0.0);
         // Four rows of 2×3 groups cover twelve pixels instead of eight.
         // Keep 2×2 groups for the underwater bed and dispersive exit rays.
         let quads = (extents.full.0.div_ceil(2), extents.full.1);
@@ -4108,8 +4132,7 @@ impl ComputePresenter {
             quads
         };
         let water = |graph: &mut G, encoder: &mut wgpu::CommandEncoder| {
-            let pipeline =
-                &self.graph_pipelines.water[usize::from(paired)][usize::from(self.submerged)];
+            let pipeline = &self.graph_pipelines.water[path_bank][usize::from(self.submerged)];
             graph.batch(encoder, "water").tiles(
                 "water",
                 pipeline,
@@ -4157,11 +4180,11 @@ impl ComputePresenter {
         // Only connected terrain volumes form crystal boundaries. A
         // crystal in a moving body uses the regular surface shader.
         if self.light_table.has_crystals()
-            && let Some(pipeline) = &self.graph_pipelines.crystal
+            && let Some(pipelines) = &self.graph_pipelines.crystal
         {
             graph.batch(encoder, "ice and glass").tiles(
                 "crystal",
-                pipeline,
+                &pipelines.paths[path_bank],
                 &bindings.water,
                 interface_tiles,
             );
@@ -4238,6 +4261,21 @@ impl ComputePresenter {
                 &self.graph_pipelines.shadow
             };
             pass.tiles("shadow", shadow_pipeline, &bindings.shadow, extents.full);
+        }
+        // The submerged shade pass has no air-side sun term. Reuse
+        // its shadow mask and the still-unwritten scene target for
+        // the sun and sky reaching the underside of the ice.
+        if self.submerged
+            && self.wide_interface()
+            && self.light_table.has_crystals()
+            && let Some(crystal) = &self.graph_pipelines.crystal
+        {
+            pass.tiles(
+                "crystal_lighting",
+                &crystal.lighting,
+                &bindings.shadow,
+                (extents.full.0.div_ceil(2), extents.full.1.div_ceil(3)),
+            );
         }
         #[expect(clippy::cast_precision_loss)]
         let cam_world_m = [

@@ -3,7 +3,12 @@
 const IOR_WATER_RGB: vec3<f32> = vec3<f32>(1.331, 1.335, 1.343);
 /// Local planetary radial up vector `r_hat` at `world_pos`.
 fn radial_up_at(world_pos: vec3<f32>) -> vec3<f32> {
-    let delta = (world_pos - camera_origin()) - atmo.planet_center_radius.xyz;
+    // A standalone scene has a fixed vertical. Its atmosphere buffer
+    // may still be empty when the reference is the first frame.
+    if (params.radial_frame == 0u) {
+        return params.local_up;
+    }
+    let delta = params.camera_voxel_from_center + (world_pos - vec3<f32>(scene_camera_voxel()));
     let len = length(delta);
     if (len < 1e-3) {
         return params.local_up;
@@ -380,6 +385,9 @@ fn lateral_skylight(pos: vec3<f32>, up: vec3<f32>, outward: vec3<f32>) -> vec3<f
     return sum * 0.25;
 }
 
+// At 45° the lateral sky contribution has fallen to zero.
+const HORIZONTAL_COSINE = 1.0 / sqrt(2.0);
+
 fn medium_light_access(material: u32, pos: vec3<f32>, up: vec3<f32>,
                        outward: vec3<f32>) -> WaterLightAccess {
     let water = is_liquid_water(material);
@@ -390,9 +398,9 @@ fn medium_light_access(material: u32, pos: vec3<f32>, up: vec3<f32>,
     let tilt = abs(dot(outward, up));
     // Fade the lateral sample to zero as the face becomes more
     // horizontal than vertical (cos 45 degrees).
-    if (!water && tilt < 0.70710678) {
+    if (!water && tilt < HORIZONTAL_COSINE) {
         let transmittance = lateral_skylight(pos, up, outward);
-        let fraction = 0.5 * (1.0 - smoothstep(0.0, 0.70710678, tilt));
+        let fraction = 0.5 * (1.0 - smoothstep(0.0, HORIZONTAL_COSINE, tilt));
         access.sky = mix(access.sky, transmittance, fraction);
     }
     return access;

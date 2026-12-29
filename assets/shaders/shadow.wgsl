@@ -30,8 +30,8 @@
 //!include "common/material.wgsl"
 //!include "common/scene.wgsl"
 @group(0) @binding(2) var pos_depth_in: texture_2d<f32>;
-@group(0) @binding(3) var shadow_out: texture_storage_2d<rgba16float, write>;
-@group(0) @binding(4) var normal_material_in: texture_2d<u32>;
+@group(0) @binding(3) var normal_material_in: texture_2d<u32>;
+@group(0) @binding(4) var shadow_out: texture_storage_2d<rgba16float, write>;
 
 //!include "common/camera.wgsl"
 //!include "common/sky.wgsl"

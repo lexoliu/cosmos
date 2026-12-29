@@ -11,7 +11,8 @@
 //! word 3            payload_base  (word index of the S64 payload)
 //! word 4..7         scene AABB min voxel `[x, y, z]` (`i32` bits, inclusive)
 //! word 7..10        scene AABB max voxel `[x, y, z]` (`i32` bits, exclusive)
-//! word 10..12       reserved (`0`, 16-byte header alignment)
+//! word 10..12       empty chunk layers at the low and high faces (10 bits per axis)
+//! near field        optional direct leaf index for the current interactive camera
 //! hash table        hash_capacity * 4 words: [coord.x, coord.y, coord.z, offset + 1]
 //! payload           S64 words, split low half then high half per word
 //! ```
@@ -27,6 +28,8 @@
 //! WGSL traversal performs. The shader is a transliteration of it, so the
 //! tests here are what keep the two in sync: a divergence between this module
 //! and `assets/shaders/common/scene.wgsl` is a bug in one of the two.
+
+use std::collections::BTreeMap;
 
 use cosmos_core::coord::{CHUNK_SIZE, ChunkCoord, LocalPos};
 use cosmos_core::voxel::MaterialId;
@@ -45,6 +48,8 @@ pub const NO_CHUNK: u32 = u32::MAX;
 const ROOT_CHILD_AXIS: i32 = 16;
 /// Edge length of the cube an S64 leaf covers.
 const LEAF_AXIS: i32 = 4;
+const LEAVES_PER_AXIS: usize = CHUNK_SIZE / LEAF_AXIS as usize;
+pub(crate) const LEAVES_PER_CHUNK: usize = LEAVES_PER_AXIS.pow(3);
 #[expect(
     clippy::cast_possible_truncation,
     clippy::cast_possible_wrap,
@@ -75,20 +80,41 @@ pub struct SceneSample {
     pub skip: i32,
 }
 
-impl SceneSample {
-    const fn empty(skip: i32) -> Self {
-        Self { material: 0, skip }
+/// A resolved 4 m leaf. Mixed leaves retain the S64 masks but point
+/// directly into the scene. Constants carry the largest usable skip.
+#[repr(transparent)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, bytemuck::Pod, bytemuck::Zeroable)]
+pub(crate) struct ResolvedLeaf([u32; 2]);
+
+impl ResolvedLeaf {
+    pub(crate) const AIR: Self = Self::constant(0, CHUNK_AXIS);
+
+    const fn constant(material: MaterialId, span: i32) -> Self {
+        Self([material as u32, UNIFORM_LEAF_FLAG_HI | span.cast_unsigned()])
+    }
+
+    const fn coarse(material: MaterialId, span: i32) -> Self {
+        Self::constant(material, if material == 0 { span } else { 1 })
     }
 
     const fn empty_leaf(branch_mask: u64, leaf_index: i32) -> Self {
         // The low bit of each two-bit coordinate runs over the eight
         // leaves of an aligned eight-metre cube.
         let block = 0x0033_0033_u64 << (leaf_index & 0b10_10_10);
-        Self::empty(if branch_mask & block == 0 {
-            2 * LEAF_AXIS
-        } else {
-            LEAF_AXIS
-        })
+        Self::constant(
+            0,
+            if branch_mask & block == 0 {
+                2 * LEAF_AXIS
+            } else {
+                LEAF_AXIS
+            },
+        )
+    }
+}
+
+impl SceneSample {
+    const fn empty(skip: i32) -> Self {
+        Self { material: 0, skip }
     }
 
     const fn solid(material: MaterialId) -> Self {
@@ -144,6 +170,78 @@ pub(crate) const fn chunk_hash(coord: ChunkCoord) -> u32 {
     mixed.wrapping_mul(0x2545_F491) ^ (mixed >> 13)
 }
 
+// Count each occupied coordinate plane so evicting a boundary chunk
+// never scans the entire volume. The sky needs the resident extent,
+// including air. Short optical rays can stop at the last nonempty layer.
+#[derive(Debug, Default)]
+pub(crate) struct SceneBounds {
+    resident: [BTreeMap<i32, usize>; 3],
+    occupied: [BTreeMap<i32, usize>; 3],
+}
+
+impl SceneBounds {
+    pub(crate) fn insert(&mut self, coord: ChunkCoord, occupied: bool) {
+        for (axis, value) in [coord.x, coord.y, coord.z].into_iter().enumerate() {
+            *self.resident[axis].entry(value).or_default() += 1;
+            if occupied {
+                *self.occupied[axis].entry(value).or_default() += 1;
+            }
+        }
+    }
+
+    pub(crate) fn remove(&mut self, coord: ChunkCoord, occupied: bool) {
+        fn decrement(planes: &mut BTreeMap<i32, usize>, value: i32) {
+            let count = planes.get_mut(&value).expect("removing a resident plane");
+            *count -= 1;
+            if *count == 0 {
+                planes.remove(&value);
+            }
+        }
+        for (axis, value) in [coord.x, coord.y, coord.z].into_iter().enumerate() {
+            decrement(&mut self.resident[axis], value);
+            if occupied {
+                decrement(&mut self.occupied[axis], value);
+            }
+        }
+    }
+
+    pub(crate) fn header(&self) -> [u32; SCENE_HEADER_WORDS - 4] {
+        // Each face can trim up to 1023 full chunks. When space is
+        // sparser, include the excess empty layers in the optical box.
+        const BITS: usize = u32::BITS as usize / 3;
+        const MASK: u32 = (1u32 << BITS) - 1;
+        let mut header = [0u32; SCENE_HEADER_WORDS - 4];
+        for (axis, planes) in self.resident.iter().enumerate() {
+            let Some((&first, _)) = planes.first_key_value() else {
+                continue;
+            };
+            let (&last, _) = planes.last_key_value().expect("resident plane");
+            let lo = |v: i32| v.saturating_mul(CHUNK_AXIS);
+            let hi = |v: i32| lo(v.saturating_add(1));
+            header[axis] = lo(first).cast_unsigned();
+            header[axis + 3] = hi(last).cast_unsigned();
+            let range = &self.occupied[axis];
+            if let (Some((&near, _)), Some((&far, _))) =
+                (range.first_key_value(), range.last_key_value())
+            {
+                let trim = |d: u32| (d / CHUNK_AXIS.cast_unsigned()).min(MASK) << (BITS * axis);
+                header[6] |= trim(lo(near).abs_diff(lo(first)));
+                header[7] |= trim(hi(last).abs_diff(hi(far)));
+            }
+        }
+        header
+    }
+}
+
+/// The GPU reads the header as aligned pairs of u32 words even
+/// when the first word tells it the scene is empty.
+pub(crate) const fn shader_words(words: &[u32]) -> &[u32] {
+    match words {
+        [] | [0] => &[0; SCENE_HEADER_WORDS],
+        _ => words,
+    }
+}
+
 /// Pack the chunks currently resident in `chunk_gpu` into the flat scene
 /// buffer described in the module docs.
 ///
@@ -167,22 +265,13 @@ pub fn pack_scene_words(chunk_gpu: &ChunkGpuManager) -> Vec<u32> {
     let mut chunks = chunk_gpu.iter().map(|(_, chunk)| chunk).collect::<Vec<_>>();
     chunks.sort_by_key(|chunk| (chunk.coord.z, chunk.coord.y, chunk.coord.x));
 
-    let mut min_chunk = [i32::MAX; 3];
-    let mut max_chunk = [i32::MIN; 3];
-    let mut active_chunks = 0usize;
-
+    let mut bounds = SceneBounds::default();
     for chunk in chunks {
         let source = chunk.s64_words();
         if source.is_empty() {
             continue;
         }
-        active_chunks += 1;
-        min_chunk[0] = min_chunk[0].min(chunk.coord.x);
-        min_chunk[1] = min_chunk[1].min(chunk.coord.y);
-        min_chunk[2] = min_chunk[2].min(chunk.coord.z);
-        max_chunk[0] = max_chunk[0].max(chunk.coord.x);
-        max_chunk[1] = max_chunk[1].max(chunk.coord.y);
-        max_chunk[2] = max_chunk[2].max(chunk.coord.z);
+        bounds.insert(chunk.coord, crate::s64::occupied_root(source[0]));
 
         let offset = payload_words.len() / 2;
         for &word in source {
@@ -201,36 +290,12 @@ pub fn pack_scene_words(chunk_gpu: &ChunkGpuManager) -> Vec<u32> {
         );
     }
 
-    let (aabb_min, aabb_max) = if active_chunks == 0 {
-        ([0i32; 3], [0i32; 3])
-    } else {
-        (
-            [
-                min_chunk[0].saturating_mul(CHUNK_AXIS),
-                min_chunk[1].saturating_mul(CHUNK_AXIS),
-                min_chunk[2].saturating_mul(CHUNK_AXIS),
-            ],
-            [
-                max_chunk[0].saturating_add(1).saturating_mul(CHUNK_AXIS),
-                max_chunk[1].saturating_add(1).saturating_mul(CHUNK_AXIS),
-                max_chunk[2].saturating_add(1).saturating_mul(CHUNK_AXIS),
-            ],
-        )
-    };
-
     let mut words = Vec::with_capacity(payload_base + payload_words.len());
     words.push(u32::try_from(chunk_count).expect("chunk count overflowed u32"));
     words.push(u32::try_from(capacity).expect("hash capacity overflowed u32"));
     words.push(u32::try_from(hash_base).expect("hash base overflowed u32"));
     words.push(u32::try_from(payload_base).expect("payload base overflowed u32"));
-    words.push(aabb_min[0].cast_unsigned());
-    words.push(aabb_min[1].cast_unsigned());
-    words.push(aabb_min[2].cast_unsigned());
-    words.push(aabb_max[0].cast_unsigned());
-    words.push(aabb_max[1].cast_unsigned());
-    words.push(aabb_max[2].cast_unsigned());
-    words.push(0);
-    words.push(0);
+    words.extend(bounds.header());
     words.extend(hash_table);
     words.extend(payload_words);
     words
@@ -296,7 +361,11 @@ impl<'a> SceneView<'a> {
 
     /// One S64 word, reassembled from its low and high halves.
     const fn s64_word(&self, index: u32) -> u64 {
-        let base = self.payload_base() + index * 2;
+        self.read_pair(self.payload_base() / 2 + index)
+    }
+
+    const fn read_pair(&self, index: u32) -> u64 {
+        let base = index * 2;
         let lo = self.words[base as usize] as u64;
         let hi = self.words[base as usize + 1] as u64;
         lo | (hi << 32)
@@ -440,10 +509,25 @@ impl<'a> SceneView<'a> {
             rem_floor(world[2], CHUNK_AXIS),
         ];
 
+        self.sample_leaf(self.resolve_leaf(offset, local, min_lod), local)
+    }
+
+    pub(crate) fn resolved_chunk(&self, offset: u32) -> [ResolvedLeaf; LEAVES_PER_CHUNK] {
+        const STRIDES: [usize; 3] = [1, LEAVES_PER_AXIS, LEAVES_PER_AXIS.pow(2)];
+        std::array::from_fn(|index| {
+            let local = STRIDES.map(|stride| {
+                let cell = (index / stride) % LEAVES_PER_AXIS;
+                i32::try_from(cell).expect("leaf coordinate") * LEAF_AXIS
+            });
+            self.resolve_leaf(offset, local, S64Lod::L2)
+        })
+    }
+
+    fn resolve_leaf(&self, offset: u32, local: [i32; 3], min_lod: S64Lod) -> ResolvedLeaf {
         let header = self.s64_word(offset);
         let root_mask = (header & 0xFF) as u32;
         if root_mask == 0 {
-            return SceneSample::empty(CHUNK_AXIS);
+            return ResolvedLeaf::AIR;
         }
         let branch_count = ((header >> 8) & 0xF) as u32;
         let leaf_count = ((header >> 12) & 0xFFF) as u32;
@@ -454,7 +538,7 @@ impl<'a> SceneView<'a> {
             + (local[1] / ROOT_CHILD_AXIS) * 2
             + (local[2] / ROOT_CHILD_AXIS) * 4;
         if root_mask & (1 << root_index) == 0 {
-            return SceneSample::empty(ROOT_CHILD_AXIS);
+            return ResolvedLeaf::constant(0, ROOT_CHILD_AXIS);
         }
 
         if effective_lod == S64Lod::L0 {
@@ -467,11 +551,7 @@ impl<'a> SceneView<'a> {
                 let branch_info = self.s64_word(offset + 1 + branch_rank * 2 + 1);
                 ((branch_info >> 32) & 0xFFFF) as MaterialId
             };
-            return if material == 0 {
-                SceneSample::empty(ROOT_CHILD_AXIS)
-            } else {
-                SceneSample::solid(material)
-            };
+            return ResolvedLeaf::coarse(material, ROOT_CHILD_AXIS);
         }
 
         let branch_rank = (root_mask & ((1u32 << root_index) - 1)).count_ones();
@@ -482,7 +562,7 @@ impl<'a> SceneView<'a> {
             + ((local[1] % ROOT_CHILD_AXIS) / LEAF_AXIS) * 4
             + ((local[2] % ROOT_CHILD_AXIS) / LEAF_AXIS) * 16;
         if branch_mask & (1u64 << leaf_index) == 0 {
-            return SceneSample::empty_leaf(branch_mask, leaf_index);
+            return ResolvedLeaf::empty_leaf(branch_mask, leaf_index);
         }
         let leaf_base = (self.s64_word(branch_word + 1) & 0xFFFF_FFFF) as u32;
         let prefix = (1u64 << leaf_index) - 1;
@@ -499,30 +579,37 @@ impl<'a> SceneView<'a> {
                 let descriptor = self.s64_word(leaves_start + leaf_base + leaf_rank);
                 ((descriptor >> 32) & 0xFFFF) as MaterialId
             };
-            return if material == 0 {
-                SceneSample::empty(LEAF_AXIS)
-            } else {
-                SceneSample::solid(material)
-            };
+            return ResolvedLeaf::coarse(material, LEAF_AXIS);
         }
 
         let descriptor = self.s64_word(leaves_start + leaf_base + leaf_rank);
         if (descriptor >> 32) as u32 & UNIFORM_LEAF_FLAG_HI != 0 {
-            return SceneSample::solid((descriptor & 0xFFFF) as MaterialId);
+            return ResolvedLeaf::constant((descriptor & 0xFFFF) as MaterialId, LEAF_AXIS);
         }
 
         let payload_start = leaves_start + leaf_count;
+        let payload = self.payload_base() / 2 + payload_start + (descriptor & 0xFFFF_FFFF) as u32;
+        ResolvedLeaf([payload, (descriptor >> 32) as u32])
+    }
+
+    fn sample_leaf(&self, leaf: ResolvedLeaf, local: [i32; 3]) -> SceneSample {
+        let [value, high] = leaf.0;
+        if high & UNIFORM_LEAF_FLAG_HI != 0 {
+            return if value == 0 {
+                SceneSample::empty((high & !UNIFORM_LEAF_FLAG_HI).cast_signed())
+            } else {
+                SceneSample::solid(MaterialId::try_from(value).expect("material id"))
+            };
+        }
         let voxel_index = (local[0] % LEAF_AXIS)
             + (local[1] % LEAF_AXIS) * LEAF_AXIS
             + (local[2] % LEAF_AXIS) * LEAF_AXIS * LEAF_AXIS;
-        let packed = self.s64_word(
-            payload_start + (descriptor & 0xFFFF_FFFF) as u32 + (voxel_index / 4).cast_unsigned(),
-        );
+        let packed = self.read_pair(value + (voxel_index / 4).cast_unsigned());
         let shift = ((voxel_index % 4) * 16).cast_unsigned();
         let material = ((packed >> shift) & 0xFFFF) as MaterialId;
         if material == 0 {
             let octant = ((local[0] >> 1) & 1) | (local[1] & 2) | ((local[2] & 2) << 1);
-            let mask = descriptor >> crate::s64::UNIFORM_OCTANTS_SHIFT;
+            let mask = high >> (crate::s64::UNIFORM_OCTANTS_SHIFT - u32::BITS);
             return SceneSample::empty(if mask & (1 << octant) == 0 { 1 } else { 2 });
         }
         SceneSample::solid(material)

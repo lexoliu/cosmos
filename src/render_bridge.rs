@@ -106,11 +106,18 @@ fn effective_render_materials<'a>(
 ) -> RenderMaterialBuf<'a> {
     let has_hidden = hidden_indices.is_some_and(|indices| !indices.is_empty());
     let frozen = chunk.material.contains(&phases.water);
+    // Air, vacuum and solid interiors usually have one fluid species.
+    // In that case a single ID comparison protects the whole slab from
+    // a per-cell phase lookup, even if temperature and density vary.
+    let fluids = chunk.ext.as_deref().filter(|ext| {
+        phases.liquid(ext.fluid_type[0]).is_some()
+            || ext.fluid_type[1..] != ext.fluid_type[..CHUNK_VOLUME - 1]
+    });
     // Occupancy markers may hide water in the only wet cell in a chunk.
     // Search for the first visible liquid only on the zero-copy path.
     let start_idx = if has_hidden || frozen {
         0
-    } else if let Some(first) = chunk.ext.as_deref().and_then(|ext| {
+    } else if let Some(first) = fluids.and_then(|ext| {
         (0..CHUNK_VOLUME).find(|&i| {
             ext.fluid_level[i] > 0
                 && chunk.material[i] == 0
@@ -134,7 +141,7 @@ fn effective_render_materials<'a>(
             merged[idx] = 0;
         }
     }
-    if let Some(ext) = chunk.ext.as_deref() {
+    if let Some(ext) = fluids {
         for i in start_idx..CHUNK_VOLUME {
             if merged[i] == 0
                 && ext.fluid_level[i] > 0
@@ -778,6 +785,26 @@ mod tests {
         }
         world.set_voxel_non_visual(pos, Voxel::VACUUM.with_fluid(1, 97));
         assert!(!bridge.sync_world(&mut world));
+    }
+
+    #[test]
+    fn a_single_water_cell_at_the_end_of_an_atmosphere_chunk_is_visible() {
+        let phases = super::RenderPhases::new();
+        let air = cosmos_compiled_assets::materials().id_of("air").unwrap();
+        let mut chunk = ChunkData::new(ChunkCoord { x: 0, y: 0, z: 0 });
+        chunk.fill_voxel(Voxel::VACUUM.with_fluid(air, u8::MAX));
+        assert!(matches!(
+            super::effective_render_materials(&chunk, &phases, None),
+            super::RenderMaterialBuf::Borrowed(_)
+        ));
+        let last = cosmos_core::coord::LocalPos::new(31, 31, 31);
+        chunk.set_fluid(last, phases.water, 127);
+        let mixed = super::effective_render_materials(&chunk, &phases, None);
+        assert_eq!(
+            mixed.as_array()[last.to_index()],
+            phases.liquid(phases.water).unwrap().material(127)
+        );
+        assert_eq!(mixed.as_array()[0], 0);
     }
 
     #[test]

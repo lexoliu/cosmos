@@ -1362,6 +1362,82 @@ fn wind_moves_blades_above_turf_but_never_above_bare_ground() {
 }
 
 #[test]
+fn turf_and_reference_follow_the_climate_cube_without_tinting_soil() {
+    use cosmos_render::{PlanetSurfaceMap, PlanetSurfaceSample};
+    let gpu = shared_test_gpu();
+    let (device, queue) = (&gpu.device, &gpu.queue);
+    let mut grass = opaque_material([0.135, 0.215, 0.071], 0.92, 0.0, 0.0, 1.45);
+    grass.subsurface_color_pad[3] = MATERIAL_FLAG_GRASS_TURF;
+    let mut earth = opaque_material([0.34, 0.23, 0.14], 0.97, 0.0, 0.0, 1.48);
+    earth.subsurface_color_pad[3] = MATERIAL_FLAG_GRANULAR_SOIL;
+    let mut p = ComputePresenter::new(device, wgpu::TextureFormat::Rgba16Float, 64, 64);
+    p.set_temporal_upscaling_enabled(false);
+    p.upload_material_palette(device, queue, &[MaterialGpu::empty(), grass, earth]);
+    let patch = build_chunk_s64(&mut S64Builder::new(), |cells| {
+        for y in 8..24 {
+            for x in 8..24 {
+                cells[LocalPos::new(x, y, 14).to_index()] = if x < 16 { 1 } else { 2 };
+            }
+        }
+    });
+    p.upsert_chunk_s64(ChunkCoord { x: 0, y: 0, z: 0 }, &patch)
+        .unwrap();
+    p.flush_scene_arena(device, queue);
+    p.set_camera_origin(16, 16, 18);
+    p.set_camera_offset(0.0, 0.0, 0.5);
+    p.set_camera_angles(0.0, 0.0);
+    p.set_camera_fov_degrees(60.0);
+    p.set_sun_direction(0.0, 0.0, 1.0);
+    let mut world = p.atmosphere_config();
+    world.planet_radius_m = 5000.0;
+    world.planet_center_m = [16, 16, -4985];
+    p.set_atmosphere(world);
+    let reference = ReferenceRenderer::new(device);
+    let config = ReferenceConfig::default()
+        .with_resolution(64, 64)
+        .with_spp(4)
+        .with_max_bounces(2);
+    let sample = |p: &mut ComputePresenter| {
+        p.reset_temporal_history();
+        let (w, _, live) = p.render_and_readback_hdr_shaded(device, queue);
+        let traced = reference
+            .render_presenter_scene(device, queue, p, &config)
+            .unwrap();
+        assert!(traced.all_finite());
+        [(6, 26), (38, 58)].map(|(x0, x1)| {
+            [
+                mean_rgb_region(&live, w, x0, x1, 12, 52),
+                mean_rgb_region(&traced.pixels, w, x0, x1, 12, 52),
+            ]
+        })
+    };
+    let [wet, dry] = [0.0, 1.0].map(|cured| {
+        let globe = PlanetSurfaceMap::from_sampler(|[_, _, z]| PlanetSurfaceSample {
+            albedo: [0.34, 0.23, 0.14],
+            elevation_m: 0.0,
+            // The visible patch is near +Z. Give the opposite pole the
+            // opposite climate so a world-Y lookup cannot pass.
+            senescence: if z > 0.5 { cured } else { 1.0 - cured },
+        });
+        p.upload_planet_surface(queue, &globe);
+        sample(&mut p)
+    });
+    // The replacement planet has no surface map yet.
+    world.planet_center_m[2] -= 1;
+    p.set_atmosphere(world);
+    let fresh = sample(&mut p);
+    let ratio = |c: [f32; 3]| c[0] / c[1];
+    for i in 0..2 {
+        let green = ratio(wet[0][i]);
+        let straw = ratio(dry[0][i]);
+        assert!(green < 0.9 && straw > 1.1, "green {green} straw {straw}");
+        let soil_shift = ratio(wet[1][i]) - ratio(dry[1][i]);
+        assert!(soil_shift.abs() < 0.05, "soil shift {soil_shift}");
+        assert!((ratio(fresh[0][i]) - green).abs() < 0.05);
+    }
+}
+
+#[test]
 fn grass_grows_only_on_the_outward_face_across_both_z_poles() {
     let gpu = shared_test_gpu();
     // Unit emission isolates albedo even on the unlit underside.

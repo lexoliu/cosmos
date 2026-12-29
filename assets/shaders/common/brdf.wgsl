@@ -23,11 +23,11 @@ fn rooted_soil(height: f32) -> vec3<f32> {
 
 // Secondary rays integrate over a wider footprint. Retain the low-frequency
 // colour field without resolving individual pores or parallax.
-fn filtered_albedo(material: u32, pos: vec3<f32>, n: vec3<f32>) -> vec3<f32> {
+fn filtered_albedo(material: u32, base: vec3<f32>, pos: vec3<f32>, n: vec3<f32>) -> vec3<f32> {
     let variation = value_noise_3d(pos * 0.14) * 2.0 - 1.0;
     let amplitude = mix(0.04, 0.16, material_roughness_of(material))
         * (1.0 - material_metallic_of(material) * 0.8);
-    var color = material_albedo_of(material);
+    var color = base;
     if (material_surface_class(material) == 3u) {
         if (n.y < 0.5) {
             let height = select(fract(pos.y), 0.0, n.y < -0.5);
@@ -41,7 +41,7 @@ fn filtered_albedo(material: u32, pos: vec3<f32>, n: vec3<f32>) -> vec3<f32> {
     return color * (1.0 + variation * amplitude);
 }
 
-fn bounce_color(hit: RayHit, pos: vec3<f32>, n: vec3<f32>) -> vec3<f32> {
+fn bounce_color(hit: RayHit, pos: vec3<f32>, n: vec3<f32>, filtering: sampler) -> vec3<f32> {
     let material = hit.material;
     if (hit.body_index != SCENE_NO_BODY) {
         let body = dynamic_bodies[hit.body_index];
@@ -49,14 +49,18 @@ fn bounce_color(hit: RayHit, pos: vec3<f32>, n: vec3<f32>) -> vec3<f32> {
         let face = quat_rotate(body.inv_rotation, n);
         if (body.payload_meta.w != 0u) {
             let source = terrain_source(body);
-            let basis = growth_frame(voxel_radial(source + hit.voxel));
-            return filtered_albedo(material, (vec3<f32>(surface_voxel(source)) + local) * basis, face * basis);
+            let r = voxel_radial(source + hit.voxel);
+            let basis = growth_frame(r);
+            return filtered_albedo(material, terrain_albedo(material, r, filtering),
+                (vec3<f32>(surface_voxel(source)) + local) * basis, face * basis);
         }
-        let color = filtered_albedo(material, local, face);
+        let color = filtered_albedo(material, material_albedo_of(material), local, face);
         return coat_color(material, color, body.grid_dims_flags.w);
     }
-    let basis = growth_frame(voxel_radial(hit.voxel));
-    return filtered_albedo(material, (surface_origin() + (pos - scene_camera_origin())) * basis, n * basis);
+    let r = voxel_radial(hit.voxel);
+    let basis = growth_frame(r);
+    return filtered_albedo(material, terrain_albedo(material, r, filtering),
+        (surface_origin() + (pos - scene_camera_origin())) * basis, n * basis);
 }
 
 // Diffuse energy remaining after the hemispherical Fresnel return.

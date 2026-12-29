@@ -625,6 +625,8 @@ pub struct ReferenceAtmosphereBuffers<'a> {
     pub linear_sampler: &'a wgpu::Sampler,
     /// Distant planet albedo and relief in six WebGPU cube faces.
     pub surface_view: &'a wgpu::TextureView,
+    /// Fraction of senescent grass at the same radial samples.
+    pub climate_view: &'a wgpu::TextureView,
     /// Regional terrain, branch and leaf columns.
     pub region_view: &'a wgpu::TextureView,
     /// Seeded stellar radiance cube.
@@ -835,6 +837,35 @@ fn create_empty_atmosphere_fallbacks(
     )
 }
 
+fn reference_layout(device: &wgpu::Device) -> wgpu::BindGroupLayout {
+    device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some("reference pathtrace bgl"),
+        entries: &[
+            uniform_entry(0),
+            storage_entry(1, true),
+            uniform_entry(2),
+            storage_entry(3, false),
+            storage_entry(4, true),
+            uniform_entry(5),
+            tex_2d_filterable_entry(6),
+            tex_2d_filterable_entry(7),
+            filtering_sampler_entry(8),
+            crate::present::texture_cube_entry(9),
+            tex_2d_filterable_entry(10),
+            crate::present::texture_cube_entry(11),
+            crate::present::texture_3d_filterable_entry(12),
+            crate::present::texture_3d_filterable_entry(13),
+            filtering_sampler_entry(14),
+            storage_entry(15, true),
+            storage_entry(16, true),
+            storage_entry(17, true),
+            storage_entry(18, true),
+            crate::present::texture_entry(19, wgpu::TextureSampleType::Uint),
+            crate::present::texture_cube_entry(22),
+        ],
+    })
+}
+
 impl ReferenceRenderer {
     /// Compile the `REFERENCE_MODE` compute path-tracing pipeline on `device`.
     #[must_use]
@@ -845,32 +876,7 @@ impl ReferenceRenderer {
             source: wgpu::ShaderSource::Wgsl(Cow::Owned(source)),
         });
 
-        let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("reference pathtrace bgl"),
-            entries: &[
-                uniform_entry(0),
-                storage_entry(1, true),
-                uniform_entry(2),
-                storage_entry(3, false),
-                storage_entry(4, true),
-                uniform_entry(5),
-                tex_2d_filterable_entry(6),
-                tex_2d_filterable_entry(7),
-                filtering_sampler_entry(8),
-                crate::present::texture_cube_entry(9),
-                tex_2d_filterable_entry(10),
-                crate::present::texture_cube_entry(11),
-                crate::present::texture_3d_filterable_entry(12),
-                crate::present::texture_3d_filterable_entry(13),
-                filtering_sampler_entry(14),
-                storage_entry(15, true),
-                storage_entry(16, true),
-                storage_entry(17, true),
-                storage_entry(18, true),
-                crate::present::texture_entry(19, wgpu::TextureSampleType::Uint),
-            ],
-        });
-
+        let bind_group_layout = reference_layout(device);
         let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("reference pathtrace layout"),
             bind_group_layouts: &[&bind_group_layout],
@@ -936,7 +942,13 @@ impl ReferenceRenderer {
             empty_lut_view,
             empty_volume,
             empty_lut_sampler,
-            empty_surface_view: crate::atmosphere::surface_cube(device, 1).1,
+            empty_surface_view: crate::atmosphere::surface_cube(
+                device,
+                1,
+                wgpu::TextureFormat::Rgba8Unorm,
+                "empty reference sky",
+            )
+            .1,
             empty_region_view: crate::atmosphere::region_texture(device, 1).1,
             empty_dynamic_bodies,
             empty_dynamic_bvh,
@@ -1021,6 +1033,7 @@ impl ReferenceRenderer {
             multiscatter_view: &self.empty_lut_view,
             linear_sampler: &self.empty_lut_sampler,
             surface_view: &self.empty_surface_view,
+            climate_view: &self.empty_surface_view,
             region_view: &self.empty_region_view,
             stars: &self.empty_surface_view,
             weather: &self.empty_lut_view,
@@ -1115,6 +1128,10 @@ impl ReferenceRenderer {
                     binding: 19,
                     resource: wgpu::BindingResource::TextureView(sky.region_view),
                 },
+                wgpu::BindGroupEntry {
+                    binding: 22,
+                    resource: wgpu::BindingResource::TextureView(sky.climate_view),
+                },
             ],
         });
 
@@ -1207,6 +1224,7 @@ impl ReferenceRenderer {
             multiscatter_view: atmo.multiscatter_view(),
             linear_sampler: atmo.linear_clamp_sampler(),
             surface_view: atmo.surface_view(),
+            climate_view: &atmo.climate_view,
             region_view: atmo.region_view(),
             stars: atmo.starfield_view(),
             weather: atmo.weather_view(),

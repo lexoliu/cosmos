@@ -34,6 +34,7 @@
 @group(0) @binding(12) var di_active_tiles_out: texture_storage_2d<r32uint, write>;
 @group(0) @binding(19) var surface_out: texture_storage_2d<rg32uint, write>;
 @group(0) @binding(20) var di_active_tiles_in: texture_2d<u32>;
+@group(0) @binding(23) var linear_sampler: sampler;
 
 //!include "common/camera.wgsl"
 //!include "common/material.wgsl"
@@ -65,6 +66,11 @@ struct SurfaceSample {
     roughness: f32,
     f0: vec3<f32>,
     depth: f32,
+}
+
+fn surface_body_index(packed: u32) -> u32 {
+    let slot = unpack_gbuffer_body_slot(packed);
+    return select(SCENE_NO_BODY, slot - 1u, slot != 0u);
 }
 
 /// Lightweight G-buffer surface load using base material optics without
@@ -107,7 +113,12 @@ fn load_surface_fast(coord: vec2<i32>) -> SurfaceSample {
     let surf_pos = origin + pd.xyz;
     let v = normalize(-pd.xyz);
     let metallic = material_metallic_of(material);
-    let albedo = material_albedo_of(material);
+    let body = surface_body_index(nm.w);
+    var albedo = material_albedo_of(material);
+    if (material_surface_class(material) == 3u && terrain_hit(body)) {
+        let hit = terrain_point(pd.xyz, geom_n, v, body);
+        albedo = terrain_albedo(material, voxel_radial(hit.voxel), linear_sampler);
+    }
     let roughness = material_roughness_of(material);
     let f0 = primary_f0(material, albedo);
     return SurfaceSample(
@@ -332,8 +343,7 @@ fn run_initial_temporal(gid: vec2<u32>, coord: vec2<i32>, cand_count: u32) -> bo
 
 fn cache_surface(coord: vec2<i32>, pd: vec4<f32>, nm: vec4<u32>, geom_n: vec3<f32>,
                  v: vec3<f32>) -> ProceduralSurface {
-    let slot = unpack_gbuffer_body_slot(nm.w);
-    let body = select(SCENE_NO_BODY, slot - 1u, slot != 0u);
+    let body = surface_body_index(nm.w);
     let submerged = (params.scene_flags & SCENE_SUBMERGED) != 0u;
     let proc = evaluate_hit(unpack_gbuffer_material(nm.w), pd.xyz, geom_n, v, pd.w,
                             body, submerged);

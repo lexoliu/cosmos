@@ -288,6 +288,14 @@ impl ComputePresenter {
                 (13, self.light_table.buffer().as_entire_binding()),
                 (14, wgpu::BindingResource::TextureView(self.stbn.view())),
                 (15, self.material_palette.as_entire_binding()),
+                (
+                    22,
+                    wgpu::BindingResource::TextureView(&self.atmosphere.climate_view),
+                ),
+                (
+                    23,
+                    wgpu::BindingResource::Sampler(self.atmosphere.linear_clamp_sampler()),
+                ),
                 (16, dyn_bodies_buf.as_entire_binding()),
                 (17, dyn_bvh_buf.as_entire_binding()),
                 (18, dyn_s64_buf.as_entire_binding()),
@@ -330,6 +338,14 @@ impl ComputePresenter {
                 (13, self.light_table.buffer().as_entire_binding()),
                 (14, wgpu::BindingResource::TextureView(self.stbn.view())),
                 (15, self.material_palette.as_entire_binding()),
+                (
+                    22,
+                    wgpu::BindingResource::TextureView(&self.atmosphere.climate_view),
+                ),
+                (
+                    23,
+                    wgpu::BindingResource::Sampler(self.atmosphere.linear_clamp_sampler()),
+                ),
                 (16, dyn_bodies_buf.as_entire_binding()),
                 (17, dyn_bvh_buf.as_entire_binding()),
                 (18, dyn_s64_buf.as_entire_binding()),
@@ -391,6 +407,10 @@ impl ComputePresenter {
                     wgpu::BindingResource::TextureView(self.atmosphere.cloud_light_view()),
                 ),
                 (15, self.material_palette.as_entire_binding()),
+                (
+                    22,
+                    wgpu::BindingResource::TextureView(&self.atmosphere.climate_view),
+                ),
                 (16, dyn_bodies_buf.as_entire_binding()),
                 (17, dyn_bvh_buf.as_entire_binding()),
                 (18, dyn_s64_buf.as_entire_binding()),
@@ -530,6 +550,10 @@ impl ComputePresenter {
                 ),
                 (14, wgpu::BindingResource::TextureView(self.stbn.view())),
                 (15, self.material_palette.as_entire_binding()),
+                (
+                    22,
+                    wgpu::BindingResource::TextureView(&self.atmosphere.climate_view),
+                ),
                 (16, dyn_bodies_buf.as_entire_binding()),
                 (17, dyn_bvh_buf.as_entire_binding()),
                 (18, dyn_s64_buf.as_entire_binding()),
@@ -676,6 +700,10 @@ impl ComputePresenter {
                     wgpu::BindingResource::TextureView(self.atmosphere.cloud_light_view()),
                 ),
                 (15, self.material_palette.as_entire_binding()),
+                (
+                    22,
+                    wgpu::BindingResource::TextureView(&self.atmosphere.climate_view),
+                ),
                 (16, dyn_bodies_buf.as_entire_binding()),
                 (17, dyn_bvh_buf.as_entire_binding()),
                 (18, dyn_s64_buf.as_entire_binding()),
@@ -726,6 +754,10 @@ impl ComputePresenter {
                         wgpu::BindingResource::TextureView(self.atmosphere.transmission_view()),
                     ),
                     (15, self.material_palette.as_entire_binding()),
+                    (
+                        22,
+                        wgpu::BindingResource::TextureView(&self.atmosphere.climate_view),
+                    ),
                     (
                         19,
                         wgpu::BindingResource::TextureView(self.atmosphere.region_view()),

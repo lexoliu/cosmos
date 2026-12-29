@@ -43,7 +43,7 @@ const REFL_BOUNCE2_MAX_DISTANCE: f32 = 48.0;
 /// hit surface (for bounce 1 or bounce 2).
 fn shade_reflection_hit_diffuse(hit: RayHit, hit_world: vec3<f32>) -> vec3<f32> {
     let hit_n = normalize(vec3<f32>(hit.normal));
-    let albedo = bounce_color(hit, hit_world, hit_n);
+    let albedo = bounce_color(hit, hit_world, hit_n, linear_sampler);
     let emission = material_emission_of(hit.material);
 
     let l = sun_dir();
@@ -92,7 +92,7 @@ fn trace_reflection_radiance(
         if (traces_reflection(hit_metal, hit_rough)) {
             let hit_n = normalize(vec3<f32>(hit.normal));
             let hit_v = -dir;
-            let hit_f0 = surface_f0(hit.material, bounce_color(hit, hit_world, hit_n));
+            let hit_f0 = surface_f0(hit.material, bounce_color(hit, hit_world, hit_n, linear_sampler));
             let u2 = stbn_vec2(pixel, params.frame_index, 3u);
             let s2 = sample_ggx_vndf(hit_n, hit_v, hit_rough, u2);
             let n2_dot_v2 = max(dot(hit_n, hit_v), 1e-4);

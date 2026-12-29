@@ -73,6 +73,12 @@ fn surface_body_index(packed: u32) -> u32 {
     return select(SCENE_NO_BODY, slot - 1u, slot != 0u);
 }
 
+// Underwater crystal paths already integrate both lobes. No later
+// stage consumes a local-light reservoir for that boundary.
+fn submerged_interface(packed: u32) -> bool {
+    return (params.scene_flags & SCENE_SUBMERGED) != 0u && crystal_boundary(packed);
+}
+
 /// Lightweight G-buffer surface load using base material optics without
 /// full POM/FBM procedural evaluation (used for ReSTIR temporal candidates and
 /// spatial neighbour MIS checks).
@@ -94,7 +100,7 @@ fn load_surface_fast(coord: vec2<i32>) -> SurfaceSample {
     }
     let nm = textureLoad(normal_material_in, coord, 0);
     let material = unpack_gbuffer_material(nm.w);
-    if (material == 0u || is_liquid_water(material)) {
+    if (material == 0u || is_liquid_water(material) || submerged_interface(nm.w)) {
         return SurfaceSample(
             false,
             vec3<f32>(0.0),
@@ -369,7 +375,7 @@ fn run_spatial_and_resolve(gid: vec2<u32>, coord: vec2<i32>) {
     let geom_n = restir_safe_normal(nm.xyz);
     let surf_pos = camera_origin() + pd.xyz;
     let tile_coord = vec2<i32>(i32(gid.x >> 5u), i32(gid.y >> 5u));
-    let has_emissives =
+    let has_emissives = !submerged_interface(nm.w) &&
         textureLoad(di_active_tiles_in, tile_coord, 0).x != 0u
             && restir_emissives_in_hemisphere(surf_pos, geom_n);
     var lit = vec3<f32>(0.0);

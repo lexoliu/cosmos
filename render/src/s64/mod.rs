@@ -34,6 +34,10 @@ const DOMINANT_MATERIAL_SHIFT: u32 = 32;
 pub(crate) const UNIFORM_OCTANTS_SHIFT: u32 = 48;
 const DOMINANT_MATERIAL_MASK: u64 = 0xFFFF;
 
+pub(crate) const fn occupied_root(header: u64) -> bool {
+    header & HEADER_ROOT_MASK_MASK != 0
+}
+
 const ROOT_CHILD_AXIS: usize = 16;
 const ROOT_CHILD_LEAF_AXIS: usize = ROOT_CHILD_AXIS / LEAF_AXIS;
 
@@ -664,7 +668,8 @@ impl S64Builder {
                     let dominant_material = dominant_material_of(&leaf_materials);
                     let rows = pack_materials(&leaf_materials);
                     self.leaves.push(LeafDescriptor::Mixed {
-                        uniform_octants: uniform_octants(&rows),
+                        uniform_regions: u16::from(uniform_octants(&rows))
+                            | (u16::from(uniform_slabs(&rows)) << 8),
                         payload_offset: self.payload.len(),
                         dominant_material,
                     });
@@ -713,11 +718,11 @@ impl S64Builder {
                         | (u64::from(*material) << DOMINANT_MATERIAL_SHIFT)
                 }
                 LeafDescriptor::Mixed {
-                    uniform_octants,
+                    uniform_regions,
                     payload_offset,
                     dominant_material,
                 } => {
-                    (u64::from(*uniform_octants) << UNIFORM_OCTANTS_SHIFT)
+                    (u64::from(*uniform_regions) << UNIFORM_OCTANTS_SHIFT)
                         | u64::try_from(*payload_offset)
                             .expect("leaf payload offset overflowed u64")
                         | (u64::from(*dominant_material) << DOMINANT_MATERIAL_SHIFT)
@@ -746,7 +751,8 @@ impl S64Builder {
             self.payload
                 .extend_from_slice(&layout.words[src_offset..src_offset + MIXED_LEAF_WORDS]);
             self.leaves.push(LeafDescriptor::Mixed {
-                uniform_octants: (descriptor >> UNIFORM_OCTANTS_SHIFT).to_le_bytes()[0],
+                uniform_regions: u16::try_from(descriptor >> UNIFORM_OCTANTS_SHIFT)
+                    .expect("upper sixteen bits"),
                 payload_offset: dst_offset,
                 dominant_material: dominant,
             });
@@ -880,7 +886,7 @@ enum LeafDescriptor {
         material: MaterialId,
     },
     Mixed {
-        uniform_octants: u8,
+        uniform_regions: u16,
         payload_offset: usize,
         dominant_material: MaterialId,
     },
@@ -1121,6 +1127,30 @@ fn uniform_octants(rows: &[u64; MIXED_LEAF_WORDS]) -> u8 {
     mask
 }
 
+/// Bits 56..60 mark uniform 4×4 layers. Store the axis with the most
+/// uniform layers in bits 60..62. Packed rows run along X, four per Z.
+fn uniform_slabs(rows: &[u64; MIXED_LEAF_WORDS]) -> u8 {
+    let mut masks = [0u8; 3];
+    // Repeating the first material in each of the four u16 lanes
+    // gives the only possible constant row.
+    let constant = |row: u64| row == (row & 0xffff) * 0x0001_0001_0001_0001;
+    for i in 0..LEAF_AXIS {
+        let lane = 0xffffu64 << (16 * i);
+        let x = rows[1..].iter().all(|r| (r ^ rows[0]) & lane == 0);
+        let y = constant(rows[i]) && (1..LEAF_AXIS).all(|z| rows[LEAF_AXIS * z + i] == rows[i]);
+        let plane = &rows[LEAF_AXIS * i..LEAF_AXIS * (i + 1)];
+        let z = constant(plane[0]) && plane[1..] == plane[..LEAF_AXIS - 1];
+        masks[0] |= u8::from(x) << i;
+        masks[1] |= u8::from(y) << i;
+        masks[2] |= u8::from(z) << i;
+    }
+    let (axis, mask) = (0u8..)
+        .zip(masks)
+        .max_by_key(|(_, mask)| mask.count_ones())
+        .expect("three axes");
+    mask | (axis << LEAF_AXIS)
+}
+
 fn pack_materials(materials: &[MaterialId; LEAF_VOLUME]) -> [u64; MIXED_LEAF_WORDS] {
     let mut words = [0u64; MIXED_LEAF_WORDS];
     for (index, material) in materials.iter().copied().enumerate() {
@@ -1244,6 +1274,29 @@ mod tests {
                 let mut changed = uniform;
                 changed[i] ^= bit;
                 assert_eq!(mask(&changed), u8::MAX ^ (1 << octant(i)), "voxel {i}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_layer_is_skippable_only_when_every_voxel_matches() {
+        // Rotate the same four distinct layers through all three axes.
+        let mask = |cells: &[u16; LEAF_VOLUME]| super::uniform_slabs(&super::pack_materials(cells));
+        for axis in 0..3u8 {
+            let layer = |i: usize| (i >> (2 * axis)) & 3;
+            let grid = std::array::from_fn(|i| u16::try_from(layer(i)).unwrap() * 0x101);
+            let full = (axis << 4) | 0b1111;
+            assert_eq!(mask(&grid), full);
+            for i in 0..LEAF_VOLUME {
+                for bit in [1, 0x8000] {
+                    let mut edited = grid;
+                    edited[i] ^= bit;
+                    assert_eq!(
+                        mask(&edited),
+                        full ^ (1 << layer(i)),
+                        "axis {axis}, voxel {i}"
+                    );
+                }
             }
         }
     }

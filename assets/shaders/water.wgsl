@@ -21,11 +21,14 @@ override PATH_SLOTS: u32 = 64u;
 //!include "common/scene.wgsl"
 @group(0) @binding(2) var pos_depth_in: texture_2d<f32>;
 @group(0) @binding(3) var normal_material_in: texture_2d<u32>;
+@group(0) @binding(4) var ice_sun_out: texture_storage_2d<rgba16float, write>;
 @group(0) @binding(5) var hdr_out: texture_storage_2d<rgba16float, write>;
 @group(0) @binding(6) var<uniform> atmo: AtmosphereParams;
 @group(0) @binding(7) var transmittance_lut: texture_2d<f32>;
 @group(0) @binding(8) var linear_sampler: sampler;
 @group(0) @binding(9) var surface_in: texture_2d<u32>;
+@group(0) @binding(11) var shadow_in: texture_2d<f32>;
+@group(0) @binding(12) var ice_sky_in: texture_2d<f32>;
 
 //!include "common/camera.wgsl"
 //!include "common/cloud_projection.wgsl"
@@ -468,8 +471,8 @@ fn filtered_light(q: SampleGroup, pos: vec3<f32>, face: vec3<f32>, kind: u32,
                   surface: WaterInterface) -> WaterLight {
     // The compatible leader always contributes, even at a partial tile.
     let direction = vec2<i32>(q.pixel) - vec2<i32>(q.leader);
-    let height = 4u * q.rows;
-    let pixel = vec2<i32>(q.pixel % vec2<u32>(16u, height));
+    let first = vec2<i32>(i32(q.thread % 8u), i32(q.thread / 8u));
+    let step = sign(direction);
     let axial = array<vec2<i32>, 4>(vec2<i32>(1, 0), vec2<i32>(-1, 0),
                                    vec2<i32>(0, 1), vec2<i32>(0, -1));
     var light: WaterLight;
@@ -477,28 +480,29 @@ fn filtered_light(q: SampleGroup, pos: vec3<f32>, face: vec3<f32>, kind: u32,
     let alpha = surface.roughness * surface.roughness;
     for (var i = 0; i < 4; i++) {
         var tap: vec2<i32>;
+        var group = 0u;
         var spatial = 1.0;
-        if (q.paired) {
-            tap = pixel + axial[i];
+        if (PATH_SLOTS > 32u && q.paired) {
+            let pixel = vec2<i32>(q.pixel % vec2<u32>(16u, 8u)) + axial[i];
+            tap = pixel >> vec2<u32>(1u);
+            group = u32(pixel.x & 1) ^ (q.phase & 1u);
         } else {
             let axes = vec2<i32>(i & 1, i >> 1);
             if (any((axes == vec2<i32>(1)) & (direction == vec2<i32>(0)))) {
                 continue;
             }
-            tap = pixel - direction + vec2<i32>(2, i32(q.rows)) * sign(direction) * axes;
+            tap = first + step * axes;
             if (q.rows == 3u && direction.y != 0) {
-                // Bilinear weights for the two unequally distant rows.
                 let far = f32(abs(direction.y)) / 3.0;
                 spatial = select(1.0 - far, far, axes.y == 1);
             }
         }
-        if (any(tap < vec2<i32>(0)) || any(tap >= vec2<i32>(16, i32(height)))) {
+        if (any(vec2<u32>(tap) >= vec2<u32>(8u, 4u))) {
             continue;
         }
-        let group = select(0u, u32(tap.x & 1) ^ (q.phase & 1u), PATH_SLOTS > 32u);
-        let index = u32((tap.y / i32(q.rows)) * 8 + (tap.x >> 1)) + 32u * group;
+        let index = u32(tap.y * 8 + tap.x) + 32u * group;
         let other = tile_light[index];
-        if (compatible(q, other, pos, face, kind)) {
+        if ((i == 0 && !q.paired) || compatible(q, other, pos, face, kind)) {
             // Suppress rays that cross a wave crest. Use the resolved GGX
             // width to measure the normal difference in slope space.
             let slope = other.wave - surface.normal;
@@ -556,11 +560,39 @@ fn surface_radiance(q: SampleGroup, normal_material: vec4<u32>) -> vec3<f32> {
     return water_col;
 }
 
+fn leader_offset(phase: u32) -> vec2<u32> {
+    return vec2<u32>(phase & 1u, phase >> 1u);
+}
+
+// The primary submerged paths of a 2×3 tile have one common first
+// contact per group. Trace both light probes outside the much larger
+// optical kernel. Neither attachment is needed for air shading here.
+@compute @workgroup_size(8, 8, 1)
+fn crystal_lighting(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let pixel = gid.xy * vec2<u32>(2u, 3u) + leader_offset(params.frame_index % 6u);
+    if (pixel.x >= params.width || pixel.y >= params.height) {
+        return;
+    }
+    let nm = textureLoad(normal_material_in, pixel, 0);
+    if (!crystal_boundary(nm.w)) {
+        return;
+    }
+    let point = camera_origin() + textureLoad(pos_depth_in, pixel, 0).xyz;
+    let up = radial_up_at(point);
+    let geometric = decode_normal(nm.xyz);
+    if (abs(dot(geometric, up)) < HORIZONTAL_COSINE) {
+        return;
+    }
+    let access = water_light_access(offset_interface(point, -geometric), up, sun_dir());
+    textureStore(ice_sun_out, pixel, vec4<f32>(access.sun, 1.0));
+    textureStore(hdr_out, pixel, vec4<f32>(access.sky, 1.0));
+}
+
 // Trace a connected sequence of panes, water and air gaps, integrating
 // the length inside each medium. Reflection in air is resolved by the
 // GGX pass. Underwater, trace both lobes from the boundary. Total
 // internal reflection always stays inside the incident medium.
-fn trace_crystal(pd: vec4<f32>, geometric: vec3<f32>, entry_face: vec3<f32>, first: u32,
+fn trace_crystal(q: SampleGroup, pd: vec4<f32>, geometric: vec3<f32>, entry_face: vec3<f32>, first: u32,
                  entry: u32, up: vec3<f32>, fresnel: f32) -> WaterLight {
     let origin = camera_origin();
     let view = pd.xyz / pd.w;
@@ -639,7 +671,24 @@ fn trace_crystal(pd: vec4<f32>, geometric: vec3<f32>, entry_face: vec3<f32>, fir
                     } else {
                         local_up = radial_up_at(pos);
                     }
-                    access = medium_light_access(sample_medium, sample_pos, local_up, outward);
+                    let incidence = dot(geometric, sun_dir());
+                    let tilt = dot(geometric, up);
+                    if (i == 0u && submerged && q.cohort == 0u && q.rows == 3u && abs(tilt) >= HORIZONTAL_COSINE) {
+                        access.sun = textureLoad(shadow_in, q.pixel, 0).rgb;
+                        access.sky = textureLoad(ice_sky_in, q.pixel, 0).rgb;
+                    } else if (i == 0u && !submerged && incidence > SUN_DISC_ANGULAR_RADIUS
+                               && tilt >= HORIZONTAL_COSINE && material_subsurface_of(first) > 0.0
+                               && dot(up, sun_dir()) > 0.0) {
+                        // Use the same solar-disc sample as the highlight.
+                        // Restore the short path from the face to the
+                        // interior probe, keeping skylight independent.
+                        let skin = dot(origin + pd.xyz - contact_pos, geometric) / incidence;
+                        let tr = exp(-crystal_extinction(first) * skin);
+                        access.sun = textureLoad(shadow_in, q.pixel, 0).rgb * tr;
+                        access.sky = trace_segment_transmittance(contact_pos, up, MAX_WATER_TRACE_DIST);
+                    } else {
+                        access = medium_light_access(sample_medium, sample_pos, local_up, outward);
+                    }
                     if (i == 0u) {
                         contact = access;
                         light.visibility = ice_illumination(up, access);
@@ -701,7 +750,14 @@ fn trace_crystal(pd: vec4<f32>, geometric: vec3<f32>, entry_face: vec3<f32>, fir
 var<workgroup> boundary_count: atomic<u32>;
 var<workgroup> boundary_lanes: array<u32, 160>;
 
-fn resolve_crystal(q: SampleGroup, nm: vec4<u32>, defer_boundary: bool) {
+fn resolve_crystal(q: SampleGroup, gather: bool) {
+    if (q.pixel.x >= params.width || q.pixel.y >= params.height) {
+        return;
+    }
+    let nm = textureLoad(normal_material_in, q.pixel, 0);
+    if (!crystal_boundary(nm.w)) {
+        return;
+    }
     let pd = textureLoad(pos_depth_in, q.pixel, 0);
     let first = unpack_gbuffer_material(nm.w);
     let surface = unpack_surface(textureLoad(surface_in, q.pixel, 0).xy);
@@ -722,15 +778,15 @@ fn resolve_crystal(q: SampleGroup, nm: vec4<u32>, defer_boundary: bool) {
     let rim = abs(cosine - critical) < 2.0 * pixel_radius_m(1.0);
     let kind = 4u * first + 2u * u32(f >= 1.0) + u32(cosine < critical);
     var light: WaterLight;
-    if (!rim && reuse_path(q, pd.xyz, geom, kind)) {
-        light = filtered_light(q, pd.xyz, geom, kind, WaterInterface(face, surface.roughness));
-    } else {
-        if (defer_boundary && !primary_path(q)) {
+    if (gather) {
+        if (rim || !reuse_path(q, pd.xyz, geom, kind)) {
             let slot = atomicAdd(&boundary_count, 1u);
             boundary_lanes[slot] = q.cohort * 32u + q.thread;
             return;
         }
-        light = trace_crystal(pd, geom, face, first, entry, up, f);
+        light = filtered_light(q, pd.xyz, geom, kind, WaterInterface(face, surface.roughness));
+    } else {
+        light = trace_crystal(q, pd, geom, face, first, entry, up, f);
         if (!rim) {
             publish_path(q, pd.xyz, geom, kind, face, light);
         }
@@ -781,7 +837,7 @@ fn wait_for_leaders(cohort: u32) {
 fn tile_sample(tile: vec2<u32>, thread: u32, cohort: u32, paired: bool, rows: u32) -> SampleGroup {
     let root = (tile * vec2<u32>(8, 4) + vec2<u32>(thread % 8u, thread / 8u)) * vec2<u32>(2u, rows);
     let phase = params.frame_index % (2u * rows);
-    let leader = root + vec2<u32>(phase & 1u, phase >> 1u);
+    let leader = root + leader_offset(phase);
     // Paired 2x2 groups visit their diagonal second. In a 2x3 group
     // visit each row in turn, starting on the frame's leading row.
     let lane = (cohort ^ ((cohort & 1u) << 1u)) ^ phase;
@@ -797,34 +853,31 @@ fn crystal(
     @builtin(workgroup_id) tile: vec3<u32>,
     @builtin(local_invocation_index) thread: u32,
 ) {
-    let paired = pair_tile(tile.xy, false);
+    let paired = PATH_SLOTS > 32u && pair_tile(tile.xy, false);
     let temporal = params.jitter_x != 0.0 || params.jitter_y != 0.0;
     let extended = (params.scene_flags & SCENE_WIDE_INTERFACE) != 0u;
-    let stride = select(2u, 3u, extended);
-    let count = 2u * stride;
-    // Finish the primary cohorts, then batch independent edge
-    // rays together so sparse rims do not serialize whole lane groups.
-    for (var batch = 0u; batch < select(count, 2u * count - 1u, temporal); batch++) {
-        wait_for_leaders(batch);
-        if (batch == count) {
+    let rows = select(2u, 3u, extended);
+    let count = 2u * rows;
+    // An unjittered view traces every pixel. On temporal frames, keep
+    // the neighbour filter out of the loop that carries full light paths.
+    let leaders = select(count, select(1u, 2u, paired), temporal);
+    for (var batch = 0u; batch < count; batch++) {
+        if (batch == leaders) {
+            workgroupBarrier();
+            for (var i = leaders; i < count; i++) {
+                resolve_crystal(tile_sample(tile.xy, thread, i, paired, rows), true);
+            }
             workgroupBarrier();
         }
         var lane = batch * 32u + thread;
-        if (batch >= count) {
-            let slot = (batch - count) * 32u + thread;
+        if (batch >= leaders) {
+            let slot = (batch - leaders) * 32u + thread;
             if (slot >= atomicLoad(&boundary_count)) {
-                continue;
+                return;
             }
             lane = boundary_lanes[slot];
         }
-        let q = tile_sample(tile.xy, lane % 32u, lane / 32u, paired, stride);
-        if (q.pixel.x >= params.width || q.pixel.y >= params.height) {
-            continue;
-        }
-        let nm = textureLoad(normal_material_in, q.pixel, 0);
-        if (crystal_boundary(nm.w)) {
-            resolve_crystal(q, nm, temporal && batch < count);
-        }
+        resolve_crystal(tile_sample(tile.xy, lane % 32u, lane / 32u, paired, rows), false);
     }
 }
 

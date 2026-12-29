@@ -33,6 +33,8 @@ Because a chunk has edge length `32 = 2 × 4 × 4` (`32³ = 32 768` voxels, wher
 - **Memory**: ≈ `0.19–0.5 B/voxel` (`~6–16 KB` per non-trivial terrain chunk; uniform chunks collapse to a handful of words).
 - **Traversal**: CPU and GPU traversal skip empty 32 m chunks, 16 m octants and 4 m leaves in one DDA step. When all eight bits for an aligned 2×2×2 group of leaves are clear in the branch mask, skip the entire 8 m cube.
 
+Bits 56–59 of a mixed leaf mark uniform 4×4×1 layers. Bits 60–61 select the axis with the most such layers. A ray inside a continuous medium may advance to the nearest face of a matching layer. Partial liquids always use the local free surface. For grass, a uniform region of bare ground can rule out the whole blade interval only when it contains both endpoints.
+
 ### CPU/GPU split
 
 - **CPU side**: dense `Box<[MaterialId; CHUNK_VOLUME]>` (64 KB) for `O(1)` simulation reads/writes.
@@ -50,6 +52,10 @@ The codebase implements S64 in `render/src/s64/mod.rs` with `S64` (containing `d
 
 All chunk S64 data lives in a single large storage buffer. An index table maps `ChunkCoord → buffer offset`. Shaders access any chunk by looking up the index table — no per-chunk rebinding.
 
+The interactive camera uses a read-only index for L2 and L1 terrain queries in a 128 m cube centred on the nearest chunk boundary. The index occupies 256 KiB between the scene header and payload. Each of its 4×4×4 chunk pages has 512 aligned entries of eight bytes each. A constant entry stores the material and skip extent. A mixed entry stores the absolute address of the existing S64 voxel data, the dominant material for L1 and the leaf masks. The decoder still resolves liquid heights from the palette.
+
+Wrap page coordinates modulo four. Update incoming pages on camera movement and refresh a resident page on edits, relocation or eviction. Upload only changed pages with the existing dirty ranges. Queries outside the cube, L0 queries and reference renders use the tree directly. Moving bodies keep their own transforms and S64 data.
+
 ### Indirect dispatch
 
 The CPU does not determine exact compute workload. The GPU uses indirect dispatch based on visible chunk count, self-dispatching the appropriate work volume.
@@ -61,6 +67,8 @@ Transfer (chunk upload) and compute (ray march, shading) are built as independen
 ### Incremental scene uploads
 
 The header addresses the S64 payload at the front of the buffer and the hash index at the back. Both grow into the free space between them. Rehash only the index when its capacity changes. On buffer growth, copy the old payload on the GPU and apply the batched dirty ranges after the copy in the same submission. The initial upload skips unused space.
+
+Keep the bounds of all resident chunks for terrain and horizon transitions. The final two header words record empty outer layers at the low and high faces, with ten bits per axis measured in chunks. Clip optical and shadow rays against the occupied bounds. Preserve the near grass interval where blades can extend into an empty chunk.
 
 Use shared primary storage on devices with `MAPPABLE_PRIMARY_BUFFERS`. Map at creation and stream subsequent edits through `queue.write_buffer()` so frames reading this storage never need to drain for a new CPU mapping. Use reusable staging buffers on other devices and for ordered writes during growth.
 
@@ -193,6 +201,8 @@ Reproject each reservoir with the motion vector and validate the previous surfac
 Keep the front face in the primary depth, motion and interaction buffers. For transparent crystal terrain, resolve the specular surface separately from transmission. An opaque backing such as a solar panel retains its ordinary surface response. Follow the refracted ray through connected cells to the next material change, bending at each interface by Snell’s law. Compute unpolarized Fresnel weights and retain the incident medium on total internal reflection. The real-time pass allows two crossings per reflection bounce plus a pair for internal reflection. The reference renderer independently samples the two lobes up to its path depth. Paths through transparent interfaces retain the solar disc unless a reflected glint already accounts for it.
 
 Use the same rotating 2×2 sampling pattern as water for secondary paths on smooth sheets. At the high tier’s lowest adaptive sampling budget, rotate one path pair through 2×3 pixels and interpolate by distance between the sampled rows. For a 2×3 group, limit reuse to the larger of 0.25 m and the group’s projected pixel-centre diagonal on the face, always below 1 m. Other groups retain the 0.25 m limit. Gather independent boundary paths into dense workgroup batches. Surface frost and colour remain per pixel. Share only across matching materials, planes and sides of the critical angle at entry and at a parallel exit. Trace the projected critical rim and unjittered frames independently. Compute the entry Fresnel split and the water segment to the eye per pixel.
+
+Keep sky and solar transmission separate. On sunlit upper ice faces, reuse the solar-disc shadow sample and attenuate it over the distance to the interior probe. For submerged 2×3 groups, compute both light terms for the first horizontal contact before tracing the two lobes. The shadow mask and scene colour carry these terms until the crystal pass reads them. Steep faces retain their lateral sky integral.
 
 Integrate RGB absorption over the actual distance in each medium. Model ice inclusions with scattering coefficient `-ln(1 - opacity) × subsurface` per metre and a tinted, isotropic single-scattering source. Steep faces integrate the outward half of the sky with two-point Gauss quadrature in both azimuth and sine of elevation so a snow cap can shade the top while admitting light through the side. Bilinearly interpolate the diffuse visibility at the four corners of the metre face, sampling just inside the cell. Use the excess roughness of frost and fractures above the clear finish to partition the transmitted lobe between a diffuse surface layer and the ice volume. Clear glass has neither kind of scattering. For a water column under ice, transmit the solar beam through both interfaces and account for the lid’s extinction. Use the crystal volume integral in place of the surface scattering approximation.
 

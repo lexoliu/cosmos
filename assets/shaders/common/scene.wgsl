@@ -12,6 +12,9 @@
 //   1            hash_capacity (power of two, possibly retained when empty)
 //   2            hash_base (independent of the payload position)
 //   3            payload_base
+//   4..10        resident voxel bounds (min inclusive, max exclusive)
+//   10..12       empty chunk layers at the low and high faces
+//   12..         optional near-field pages (512 S64 words per chunk)
 //   hash table   hash_capacity * 4: [coord.x, coord.y, coord.z, offset + 1]
 //   payload      S64 words, low half then high half
 //
@@ -25,7 +28,7 @@
 // WGSL has no 64-bit integers, so S64 words are carried as a vec2<u32> of
 // (low, high) halves and the bit arithmetic is split by hand.
 
-@group(0) @binding(1) var<storage, read> scene_words: array<u32>;
+@group(0) @binding(1) var<storage, read> scene_words: array<vec2<u32>>;
 
 /// GPU-aligned dynamic VoxelBody instance descriptor (192 bytes).
 /// Mirrors `DynamicBodyGpu` in `render/src/dynamic_bodies.rs`.
@@ -87,37 +90,49 @@ const SCENE_HASH_Z: u32 = 0xC2B2AE35u;
 const SCENE_MAX_STEPS: u32 = 512u;
 
 fn scene_chunk_count() -> u32 {
-    return scene_words[0];
+    return scene_words[0].x;
 }
 
 fn scene_is_empty() -> bool {
-    return scene_words[0] == 0u;
+    return scene_words[0].x == 0u;
 }
 
 fn scene_hash_capacity() -> u32 {
-    return scene_words[1];
+    return scene_words[0].y;
 }
 
 fn scene_hash_base() -> u32 {
-    return scene_words[2];
+    return scene_words[1].x >> 1u;
 }
 
 fn scene_payload_base() -> u32 {
-    return scene_words[3];
+    return scene_words[1].y >> 1u;
 }
 
 fn scene_aabb_min_i() -> vec3<i32> {
-    return vec3<i32>(i32(scene_words[4]), i32(scene_words[5]), i32(scene_words[6]));
+    return vec3<i32>(i32(scene_words[2].x), i32(scene_words[2].y), i32(scene_words[3].x));
 }
 
 fn scene_aabb_max_i() -> vec3<i32> {
-    return vec3<i32>(i32(scene_words[7]), i32(scene_words[8]), i32(scene_words[9]));
+    return vec3<i32>(i32(scene_words[3].y), i32(scene_words[4].x), i32(scene_words[4].y));
 }
 
-/// Read one packed material without fetching its unused neighbouring u32.
+// Ten bits per axis of padding outside all occupied chunks.
+fn air_layers(packed: u32) -> vec3<i32> {
+    return vec3<i32>((vec3<u32>(packed) >> vec3<u32>(0u, 10u, 20u)) & vec3<u32>(1023u)) * SCENE_CHUNK_AXIS;
+}
+
+fn occupied_min() -> vec3<i32> {
+    return scene_aabb_min_i() + air_layers(scene_words[5].x);
+}
+
+fn occupied_max() -> vec3<i32> {
+    return scene_aabb_max_i() - air_layers(scene_words[5].y);
+}
+
+/// Four 16-bit material slots fit in a single aligned S64 word.
 fn scene_lane(base: u32, lane: u32) -> u32 {
-    let pair = scene_words[base + (lane >> 1u)];
-    return (pair >> ((lane & 1u) * 16u)) & 0xFFFFu;
+    return extract_u16_lane(scene_words[base + (lane >> 2u)], lane & 3u);
 }
 
 /// Extract one 16-bit lane (0..4) from a 64-bit word carried as (low, high).
@@ -147,15 +162,13 @@ fn chunk_payload_offset(coord: vec3<i32>) -> u32 {
     let mask = capacity - 1u;
     var index = chunk_hash(coord) & mask;
     for (var probe = 0u; probe < capacity; probe += 1u) {
-        let slot = scene_hash_base() + index * 4u;
+        let slot = scene_hash_base() + index * 2u;
         // One aligned hash bucket. Read the three coordinates together so
         // the comparisons do not serialize the component loads.
-        let key = vec3<i32>(
-            i32(scene_words[slot]),
-            i32(scene_words[slot + 1u]),
-            i32(scene_words[slot + 2u]),
-        );
-        let biased = scene_words[slot + 3u];
+        let a = scene_words[slot];
+        let b = scene_words[slot + 1u];
+        let key = vec3<i32>(vec3<u32>(a, b.x));
+        let biased = b.y;
         if (biased == 0u || all(key == coord)) {
             // Empty slots have zero bias. Subtracting one maps them to SCENE_NO_CHUNK.
             return biased - 1u;
@@ -201,6 +214,8 @@ struct SceneSample {
     skip: i32,
     // Occupied height in the local vertical. Only partial liquids truncate a cell.
     fill: f32,
+    // Mixed leaves can also carry a mask of uniform 4×4×1 layers.
+    layers: u32,
 }
 
 // Diffuse rays often take several steps in a mixed 4×4×4 leaf. Keep
@@ -208,7 +223,7 @@ struct SceneSample {
 // Long refractive paths need the registers for their interface state.
 override CACHE_MIXED_LEAVES: bool = false;
 
-/// Cache the absolute u32 address of the chunk for the march.
+/// Cache the absolute S64 word address of the chunk for the march.
 struct ChunkCache {
     coord: vec3<i32>,
     address: u32,
@@ -230,7 +245,7 @@ fn cached_chunk_address(world: vec3<i32>, cache: ptr<function, ChunkCache>) -> u
             (*cache).leaf_key = SCENE_NO_CHUNK;
         }
         let offset = chunk_payload_offset(coord);
-        let address = scene_payload_base() + offset * 2u;
+        let address = scene_payload_base() + offset;
         (*cache).address = select(address, SCENE_NO_CHUNK, offset == SCENE_NO_CHUNK);
     }
     return (*cache).address;
@@ -248,7 +263,7 @@ fn sample_mixed_leaf(payload: u32, uniform_bits: u32, local: vec3<i32>) -> Scene
     let octant = ((lx >> 1u) & 1u) | (ly & 2u) | ((lz & 2u) << 1u);
     let uniform_block = (uniform_bits & (0x10000u << octant)) != 0u;
     let skip = uniform_block && (material == 0u || material == params.water_material_id);
-    return SceneSample(material, select(1, 2, skip), 1.0);
+    return SceneSample(material, select(1, 2, skip), 1.0, uniform_bits >> 24u);
 }
 
 /// Decode at max(stored_lod, min_lod) for a voxel local to this chunk.
@@ -260,10 +275,10 @@ fn sample_chunk_lod(address: u32, local: vec3<i32>, min_lod: u32,
     if (CACHE_MIXED_LEAVES && min_lod == SCENE_LOD_L2 && (*cache).leaf_key == key) {
         return sample_mixed_leaf((*cache).payload, (*cache).uniform_bits, local);
     }
-    let hx = scene_words[address];
+    let hx = scene_words[address].x;
     let root_mask = hx & 0xFFu;
     if (root_mask == 0u) {
-        return SceneSample(0u, SCENE_CHUNK_AXIS, 1.0);
+        return SceneSample(0u, SCENE_CHUNK_AXIS, 1.0, 0u);
     }
     let branch_count = (hx >> 8u) & 0xFu;
     let leaf_count = (hx >> 12u) & 0xFFFu;
@@ -275,27 +290,27 @@ fn sample_chunk_lod(address: u32, local: vec3<i32>, min_lod: u32,
     let lz = u32(local.z);
     let root_index = (lx >> 4u) | ((ly >> 4u) << 1u) | ((lz >> 4u) << 2u);
     if ((root_mask & (1u << root_index)) == 0u) {
-        return SceneSample(0u, SCENE_ROOT_CHILD_AXIS, 1.0);
+        return SceneSample(0u, SCENE_ROOT_CHILD_AXIS, 1.0, 0u);
     }
 
-    // The header occupies two u32s. Each ranked branch holds four:
-    // the mask halves, the leaf base and the dominant material.
+    // Each branch holds two S64 words after the one-word header.
+    // The child mask comes first, then the leaf base and dominant material.
     let root_prefix = (1u << root_index) - 1u;
     let branch_rank = countOneBits(root_mask & root_prefix);
-    let branch_addr = address + 2u + 4u * branch_rank;
+    let branch_addr = address + 1u + 2u * branch_rank;
     if (effective_lod >= SCENE_LOD_L0) {
         var mat = 0u;
         if (stored_lod == SCENE_LOD_L0) {
-            mat = scene_lane(address + 2u, root_index);
+            mat = scene_lane(address + 1u, root_index);
         } else {
-            mat = scene_words[branch_addr + 3u] & 0xFFFFu;
+            mat = scene_words[branch_addr + 1u].y & 0xFFFFu;
         }
-        return SceneSample(mat, select(1, SCENE_ROOT_CHILD_AXIS, mat == 0u), 1.0);
+        return SceneSample(mat, select(1, SCENE_ROOT_CHILD_AXIS, mat == 0u), 1.0, 0u);
     }
 
     // The whole branch is resident. Fetch its base alongside both mask halves.
-    let branch_mask = vec2<u32>(scene_words[branch_addr], scene_words[branch_addr + 1u]);
-    let leaf_base = scene_words[branch_addr + 2u];
+    let branch_mask = scene_words[branch_addr];
+    let leaf_base = scene_words[branch_addr + 1u].x;
 
     let leaf_index = i32(((lx & 15u) >> 2u) | (((ly & 15u) >> 2u) << 2u) | (((lz & 15u) >> 2u) << 4u));
     if (!test_bit64(branch_mask, leaf_index)) {
@@ -305,30 +320,30 @@ fn sample_chunk_lod(address: u32, local: vec3<i32>, min_lod: u32,
         let bits = select(branch_mask.x, branch_mask.y, leaf_index >= 32);
         let block = 0x00330033u << (u32(leaf_index) & 10u);
         let span = select(SCENE_LEAF_AXIS, SCENE_LEAF_AXIS * 2, (bits & block) == 0u);
-        return SceneSample(0u, span, 1.0);
+        return SceneSample(0u, span, 1.0, 0u);
     }
     let leaf = leaf_base + rank64(branch_mask, leaf_index);
-    let leaves_start = address + 2u + 4u * branch_count;
-    let desc_addr = leaves_start + 2u * leaf;
+    let leaves_start = address + 1u + 2u * branch_count;
+    let desc_addr = leaves_start + leaf;
     if (effective_lod == SCENE_LOD_L1) {
         var mat = 0u;
         if (stored_lod == SCENE_LOD_L1) {
             mat = scene_lane(leaves_start, leaf);
         } else {
-            mat = scene_words[desc_addr + 1u] & 0xFFFFu;
+            mat = scene_words[desc_addr].y & 0xFFFFu;
         }
-        return SceneSample(mat, select(1, SCENE_LEAF_AXIS, mat == 0u), 1.0);
+        return SceneSample(mat, select(1, SCENE_LEAF_AXIS, mat == 0u), 1.0, 0u);
     }
 
-    let desc_hi = scene_words[desc_addr + 1u];
-    let desc_lo = scene_words[desc_addr];
+    let desc_hi = scene_words[desc_addr].y;
+    let desc_lo = scene_words[desc_addr].x;
     if ((desc_hi & SCENE_UNIFORM_LEAF_FLAG_HI) != 0u) {
         let mat = desc_lo & 0xFFFFu;
         // A whole uniform water leaf is one continuous optical medium.
-        return SceneSample(mat, select(1, SCENE_LEAF_AXIS, mat == params.water_material_id), 1.0);
+        return SceneSample(mat, select(1, SCENE_LEAF_AXIS, mat == params.water_material_id), 1.0, 0u);
     }
 
-    let payload = leaves_start + 2u * (leaf_count + desc_lo);
+    let payload = leaves_start + leaf_count + desc_lo;
     if (CACHE_MIXED_LEAVES) {
         (*cache).leaf_key = key;
         (*cache).payload = payload;
@@ -337,24 +352,54 @@ fn sample_chunk_lod(address: u32, local: vec3<i32>, min_lod: u32,
     return sample_mixed_leaf(payload, desc_hi, local);
 }
 
+fn sample_terrain(
+    world: vec3<i32>,
+    cache: ptr<function, ChunkCache>,
+    min_lod: u32,
+) -> SceneSample {
+    let local = world & vec3<i32>(SCENE_CHUNK_AXIS - 1);
+    // The 4³ window is centred on the closest chunk boundary. Divide
+    // before adding the half-chunk bias to keep the high coordinates exact.
+    let first = ((scene_camera_voxel() >> vec3<u32>(4u)) - 3i) >> vec3<u32>(1u);
+    let chunk = scene_chunk_of(world);
+    if ((params.scene_flags & SCENE_NEAR_FIELD) != 0u && min_lod != SCENE_LOD_L0
+        && all(vec3<u32>(chunk - first) < vec3<u32>(4u))) {
+        let page = dot(vec3<u32>(chunk) & vec3<u32>(3u), vec3<u32>(1u, 4u, 16u));
+        let key = dot(vec3<u32>(local) >> vec3<u32>(2u), vec3<u32>(1u, 8u, 64u));
+        let leaf = scene_words[6u + 512u * page + key];
+        if ((leaf.y & SCENE_UNIFORM_LEAF_FLAG_HI) != 0u) {
+            let span = i32(leaf.y & ~SCENE_UNIFORM_LEAF_FLAG_HI);
+            let full_water = min_lod == SCENE_LOD_L2 && leaf.x == params.water_material_id;
+            let skip = select(1, span, leaf.x == 0u || full_water);
+            return SceneSample(leaf.x, skip, 1.0, 0u);
+        }
+        if (min_lod == SCENE_LOD_L1) {
+            // The mixed descriptor already contains the dominant material.
+            let mat = leaf.y & 0xFFFFu;
+            return SceneSample(mat, select(1, SCENE_LEAF_AXIS, mat == 0u), 1.0, 0u);
+        }
+        return sample_mixed_leaf(leaf.x, leaf.y, local);
+    }
+    let address = cached_chunk_address(world, cache);
+    if (address == SCENE_NO_CHUNK) {
+        return SceneSample(0u, SCENE_CHUNK_AXIS, 1.0, 0u);
+    }
+    return sample_chunk_lod(address, local, min_lod, cache);
+}
+
 /// Sample the scene at a world voxel with LOD floor `min_lod`, reusing `cache`.
 fn sample_scene_cached_lod(
     world: vec3<i32>,
     cache: ptr<function, ChunkCache>,
     min_lod: u32,
 ) -> SceneSample {
-    let address = cached_chunk_address(world, cache);
-    if (address == SCENE_NO_CHUNK) {
-        return SceneSample(0u, SCENE_CHUNK_AXIS, 1.0);
-    }
-    let local = world & vec3<i32>(SCENE_CHUNK_AXIS - 1);
-    let sample = sample_chunk_lod(address, local, min_lod, cache);
+    let sample = sample_terrain(world, cache, min_lod);
     if (sample.material >= params.first_liquid_layer) {
         // Render-only liquid entries store the optical material and negative
         // occupied height. Game probes always return the original species.
         let layer = material_of(sample.material).subsurface_color_pad;
         if (layer.w < 0.0) {
-            return SceneSample(u32(layer.x), 1, -layer.w);
+            return SceneSample(u32(layer.x), 1, -layer.w, 0u);
         }
     }
     return sample;
@@ -450,7 +495,7 @@ fn sample_dyn_s64_chunk(offset: u32, local: vec3<i32>) -> SceneSample {
         + (local.y / SCENE_ROOT_CHILD_AXIS) * 2
         + (local.z / SCENE_ROOT_CHILD_AXIS) * 4;
     if ((root_mask & (1u << u32(root_index))) == 0u) {
-        return SceneSample(0u, SCENE_ROOT_CHILD_AXIS, 1.0);
+        return SceneSample(0u, SCENE_ROOT_CHILD_AXIS, 1.0, 0u);
     }
 
     var root_prefix = 0u;
@@ -467,13 +512,13 @@ fn sample_dyn_s64_chunk(offset: u32, local: vec3<i32>) -> SceneSample {
         + ((local.y % SCENE_ROOT_CHILD_AXIS) / SCENE_LEAF_AXIS) * 4
         + ((local.z % SCENE_ROOT_CHILD_AXIS) / SCENE_LEAF_AXIS) * 16;
     if (!test_bit64(branch_mask, leaf_index)) {
-        return SceneSample(0u, SCENE_LEAF_AXIS, 1.0);
+        return SceneSample(0u, SCENE_LEAF_AXIS, 1.0, 0u);
     }
     let leaf_rank = rank64(branch_mask, leaf_index);
     let leaves_start = offset + 1u + branch_count * 2u;
     let descriptor = dyn_s64_word(leaves_start + leaf_base + leaf_rank);
     if ((descriptor.y & SCENE_UNIFORM_LEAF_FLAG_HI) != 0u) {
-        return SceneSample(descriptor.x & 0xFFFFu, 1, 1.0);
+        return SceneSample(descriptor.x & 0xFFFFu, 1, 1.0, 0u);
     }
 
     let payload_start = leaves_start + leaf_count;
@@ -483,9 +528,9 @@ fn sample_dyn_s64_chunk(offset: u32, local: vec3<i32>) -> SceneSample {
     let word = dyn_s64_word(payload_start + descriptor.x + u32(voxel_index / 4));
     let material = extract_u16_lane(word, u32(voxel_index % 4));
     if (material == 0u) {
-        return SceneSample(0u, 1, 1.0);
+        return SceneSample(0u, 1, 1.0, 0u);
     }
-    return SceneSample(material, 1, 1.0);
+    return SceneSample(material, 1, 1.0, 0u);
 }
 
 /// Sample a voxel inside a dynamic body's local grid (single-chunk fast path or
@@ -495,7 +540,7 @@ fn sample_dynamic_body_voxel(body: DynamicBodyGpu, local_voxel: vec3<i32>) -> Sc
     let rel_chunk = chunk_coord - body.chunk_min_id.xyz;
     let dims = vec3<i32>(body.grid_dims_flags.xyz);
     if (any(rel_chunk < vec3<i32>(0, 0, 0)) || any(rel_chunk >= dims)) {
-        return SceneSample(0u, SCENE_CHUNK_AXIS, 1.0);
+        return SceneSample(0u, SCENE_CHUNK_AXIS, 1.0, 0u);
     }
 
     var chunk_offset = body.payload_meta.x;
@@ -503,7 +548,7 @@ fn sample_dynamic_body_voxel(body: DynamicBodyGpu, local_voxel: vec3<i32>) -> Sc
         let slot = u32(rel_chunk.x + rel_chunk.y * dims.x + rel_chunk.z * dims.x * dims.y);
         let biased = dynamic_s64_words[body.payload_meta.x * 2u + slot];
         if (biased == 0u) {
-            return SceneSample(0u, SCENE_CHUNK_AXIS, 1.0);
+            return SceneSample(0u, SCENE_CHUNK_AXIS, 1.0, 0u);
         }
         chunk_offset = biased - 1u;
     }
@@ -1141,6 +1186,17 @@ fn trace_meadow(
         start = max(start, min(lo, hi));
         stop = min(stop, max(lo, hi));
     }
+    // If both ends of the blade interval are over the same
+    // uniform region, one soil test covers every clump along it.
+    if (span > 1) {
+        let near = origin_cell + vec3<i32>(floor(origin_frac + dir * start)) - vec3<i32>(up);
+        let far = origin_cell + vec3<i32>(floor(origin_frac + dir * stop)) - vec3<i32>(up);
+        let sample = sample_scene_cached(near, cache);
+        let extent = uniform_extent(sample, near);
+        if (all(((near ^ far) & ~(extent - 1i)) == vec3<i32>(0)) && material_surface_class(sample.material) != 3u) {
+            return scene_ray_miss();
+        }
+    }
     // Eight clumps per metre. Rotate the lattice off the voxel grid.
     let p = (vec3<f32>(surface_voxel(origin_cell)) + origin_frac) * basis;
     let d = dir * basis;
@@ -1205,20 +1261,41 @@ struct CellExit {
 
 fn cell_exit(cell: vec3<i32>, size: i32, base: vec3<i32>, frac: vec3<f32>,
              dir: vec3<f32>, inv_dir: vec3<f32>) -> CellExit {
+    return extent_exit(cell, vec3<i32>(size), base, frac, dir, inv_dir);
+}
+
+fn adjacent_voxel(cell: vec3<i32>, size: i32, rel: vec3<f32>, base: vec3<i32>,
+                  normal: vec3<i32>) -> vec3<i32> {
+    return adjacent_extent(cell, vec3<i32>(size), rel, base, normal);
+}
+
+fn extent_exit(cell: vec3<i32>, size: vec3<i32>, base: vec3<i32>, frac: vec3<f32>,
+               dir: vec3<f32>, inv_dir: vec3<f32>) -> CellExit {
     let positive = dir > vec3<f32>(0.0);
-    let bound = select(cell, cell + vec3<i32>(size), positive);
+    let bound = select(cell, cell + size, positive);
     let planes = (vec3<f32>(bound - base) - frac) * inv_dir;
     let times = select(vec3<f32>(1e30), planes, abs(dir) > vec3<f32>(1e-6));
     let t = min(times.x, min(times.y, times.z));
     return CellExit(t, crossing_normal(t, times, positive));
 }
 
-fn adjacent_voxel(cell: vec3<i32>, size: i32, rel: vec3<f32>, base: vec3<i32>,
-                  normal: vec3<i32>) -> vec3<i32> {
-    let last = cell + vec3<i32>(size - 1);
+fn adjacent_extent(cell: vec3<i32>, size: vec3<i32>, rel: vec3<f32>, base: vec3<i32>,
+                   normal: vec3<i32>) -> vec3<i32> {
+    let last = cell + size - 1i;
     let on_face = clamp(base + vec3<i32>(floor(rel)), cell, last);
     let across = select(cell - vec3<i32>(1), last + vec3<i32>(1), normal < vec3<i32>(0));
     return select(on_face, across, normal != vec3<i32>(0));
+}
+
+// Bits 0..4 identify full layers and bits 4..6 select the
+// perpendicular axis. A partial liquid always has a zero layer mask.
+fn uniform_extent(sample: SceneSample, voxel: vec3<i32>) -> vec3<i32> {
+    let axis = (sample.layers >> 4u) & 3u;
+    let layer = u32(voxel[axis]) & 3u;
+    let normal = vec3<u32>(0u, 1u, 2u) == vec3<u32>(axis);
+    let slab = select(vec3<i32>(SCENE_LEAF_AXIS), vec3<i32>(1), normal);
+    let uniform_layer = (sample.layers & (1u << layer)) != 0u;
+    return select(vec3<i32>(sample.skip), slab, uniform_layer && sample.skip == 1);
 }
 
 // Clip a ray segment in a one-metre cell against its free surface. Local
@@ -1313,14 +1390,15 @@ fn trace_medium_static(origin: vec3<f32>, dir: vec3<f32>, max_dist: f32, medium:
         }
         // Resolve edges in the same order as primary and shadow rays. Stepping
         // by a fixed epsilon could skip a narrow cell near a grazing corner.
-        let cell = voxel & vec3<i32>(~(sample.skip - 1));
-        let crossing = cell_exit(cell, sample.skip, base, frac, dir, inv);
+        let span = uniform_extent(sample, voxel);
+        let cell = voxel & ~(span - 1i);
+        let crossing = extent_exit(cell, span, base, frac, dir, inv);
         t = max(t, crossing.distance);
         if (t > max_dist) {
             break;
         }
         normal = crossing.normal;
-        voxel = adjacent_voxel(cell, sample.skip, frac + dir * t, base, normal);
+        voxel = adjacent_extent(cell, span, frac + dir * t, base, normal);
     }
     var miss = scene_ray_miss();
     miss.distance = max_dist;
@@ -1357,6 +1435,12 @@ fn trace_static_scene(origin: vec3<f32>, dir: vec3<f32>, max_distance: f32) -> R
     if (!scene_box.hit) {
         return scene_ray_miss();
     }
+    // Near grass can protrude into an empty chunk. Keep its full
+    // range and return the resident exit for distant terrain on a miss.
+    let far = select(occupied_min(), occupied_max(), dir > vec3<f32>(0.0));
+    let bound = (vec3<f32>(far - origin_cell) - origin_frac) * slopes.slabs;
+    let exit = select(bound, vec3<f32>(1e30), slopes.slabs == vec3<f32>(0.0));
+    let stop = max(MEADOW_RANGE, min(exit.x, min(exit.y, exit.z)));
     let t_limit = min(max_distance, scene_box.t_exit + 0.05);
     let step_sign = vec3<i32>(axis_sign(dir.x), axis_sign(dir.y), axis_sign(dir.z));
     let inv_dir = slopes.cells;
@@ -1422,7 +1506,7 @@ fn trace_static_scene(origin: vec3<f32>, dir: vec3<f32>, max_distance: f32) -> R
         }
 
         t = max(t, crossing.distance);
-        if (t > t_limit) {
+        if (t >= stop || t > t_limit) {
             break;
         }
         normal = crossing.normal;
@@ -1699,8 +1783,8 @@ fn trace_shadow_transmittance_impl(
 
     let origin_cell = vec3<i32>(floor(origin));
     let origin_frac = origin - vec3<f32>(origin_cell);
-    let aabb_min_i = scene_aabb_min_i();
-    let aabb_max_i = scene_aabb_max_i();
+    let aabb_min_i = occupied_min();
+    let aabb_max_i = occupied_max();
     let bmin_rel = vec3<f32>(aabb_min_i - origin_cell) - origin_frac;
     let bmax_rel = vec3<f32>(aabb_max_i - origin_cell) - origin_frac;
     let slopes = ray_slopes(dir);
@@ -1708,7 +1792,7 @@ fn trace_shadow_transmittance_impl(
     if (!scene_box.hit) {
         return moving;
     }
-    let t_limit = min(max_distance, scene_box.t_exit + 0.05);
+    let t_limit = scene_box.t_exit;
     let inv_dir = slopes.cells;
     var t = scene_box.t_enter;
     var voxel = origin_cell;
@@ -1781,7 +1865,7 @@ fn trace_shadow_transmittance_impl(
         }
 
         t = max(t, crossing.distance);
-        if (t > t_limit) {
+        if (t >= t_limit) {
             break;
         }
         voxel = adjacent_voxel(cell, span, origin_frac + dir * t, origin_cell, crossing.normal);
@@ -1845,8 +1929,8 @@ fn trace_static_optics(
 
     let origin_cell = vec3<i32>(floor(origin));
     let origin_frac = origin - vec3<f32>(origin_cell);
-    let aabb_min_i = scene_aabb_min_i();
-    let aabb_max_i = scene_aabb_max_i();
+    let aabb_min_i = occupied_min();
+    let aabb_max_i = occupied_max();
     let bmin_rel = vec3<f32>(aabb_min_i - origin_cell) - origin_frac;
     let bmax_rel = vec3<f32>(aabb_max_i - origin_cell) - origin_frac;
     let slopes = ray_slopes(dir);
@@ -1854,7 +1938,7 @@ fn trace_static_optics(
     if (!scene_box.hit) {
         return vec3<f32>(1.0);
     }
-    let t_limit = min(max_distance, scene_box.t_exit + 0.05);
+    let t_limit = scene_box.t_exit;
     let inv_dir = slopes.cells;
     var t = scene_box.t_enter;
     var voxel = origin_cell;
@@ -1899,7 +1983,7 @@ fn trace_static_optics(
         }
 
         t = max(t, crossing.distance);
-        if (t > t_limit) {
+        if (t >= t_limit) {
             break;
         }
         voxel = adjacent_voxel(cell, span, origin_frac + dir * t, origin_cell, crossing.normal);

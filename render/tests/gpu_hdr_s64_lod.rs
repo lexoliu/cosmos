@@ -420,6 +420,77 @@ fn partial_s64_rebuild_and_incremental_arena_upload_updates_rendered_pixel() {
 }
 
 #[test]
+fn near_pages_match_tree_traversal_after_wrapping_and_eviction() {
+    let mut builder = S64Builder::new();
+    // The two walls use the same page. A third wall lies beyond the
+    // directory so rays through a hole must resume tree traversal.
+    let west = ChunkCoord { x: -2, y: 0, z: -1 };
+    let east = ChunkCoord { x: 2, ..west };
+    let far = ChunkCoord { z: -4, ..west };
+    let mut material = solid_wall_chunk(1);
+    for x in 14..18 {
+        for y in 14..18 {
+            for z in 0..32 {
+                material[LocalPos::new(x, y, z).to_index()] = 0;
+            }
+        }
+    }
+    let red = builder.build_for_chunk_material(&material);
+    let green = builder.build_for_chunk_lod(&solid_wall_chunk(2), S64Lod::L1);
+    let blue = builder.build_for_chunk_lod(&solid_wall_chunk(3), S64Lod::L0);
+    let palette = test_palette();
+    let gpu = shared_gpu_optional();
+    let (d, q) = (&gpu.device, &gpu.queue);
+    let mut indexed = make_horizon_presenter(&gpu, &palette);
+    let mut tree = make_horizon_presenter(&gpu, &palette);
+    for (coord, wall) in [(west, &red), (east, &green), (far, &blue)] {
+        indexed.upsert_chunk_s64(coord, wall).unwrap();
+    }
+    for (step, x) in [-48, 80, -48, -48, -48, -48].into_iter().enumerate() {
+        if step == 3 {
+            // Close just the entrance to the hole, keeping the mixed leaf.
+            material[LocalPos::new(16, 16, 31).to_index()] = 1;
+            indexed
+                .upsert_chunk_s64(west, &builder.build_for_chunk_material(&material))
+                .unwrap();
+        } else if step == 4 {
+            assert!(indexed.remove_chunk_s64(west));
+        } else if step == 5 {
+            indexed.upsert_chunk_s64(west, &green).unwrap();
+        }
+        indexed.flush_scene_arena(d, q);
+        tree.upload_scene_words(d, q, indexed.scene_arena().arena().words());
+        for view in [&mut indexed, &mut tree] {
+            view.set_camera_origin(x, 16, 6);
+            view.set_camera_offset(0.5, 0.5, 0.5);
+            view.reset_temporal_history();
+        }
+        let actual = indexed.render_to_linear_hdr(d, q, 1);
+        let expected = tree.render_to_linear_hdr(d, q, 1);
+        assert!(expected.all_finite() && actual.all_finite());
+        // The centre sees blue through the hole, green in the wrapped
+        // page and red when a single voxel closes the opening.
+        let centre = actual.pixels[32 * 64 + 32];
+        let dominant = [2, 1, 2, 0, 2, 1][step];
+        assert!(
+            (0..3).all(|i| i == dominant || centre[dominant] > centre[i]),
+            "step {step}: {centre:?}"
+        );
+        for (pixel, (a, b)) in actual.pixels.iter().zip(&expected.pixels).enumerate() {
+            for channel in 0..3 {
+                // One half-precision unit at the reference radiance.
+                let tolerance = b[channel].max(1.0) / 1024.0;
+                assert!(
+                    (a[channel] - b[channel]).abs() <= tolerance,
+                    "step {step}, pixel {pixel}: {a:?} vs {b:?}"
+                );
+            }
+        }
+    }
+    drop(gpu);
+}
+
+#[test]
 fn growing_an_active_scene_keeps_old_edited_and_new_chunks_visible() {
     let mut builder = S64Builder::new();
     let [red, green, blue] =

@@ -1759,23 +1759,32 @@ fn temporal_crystal_paths_keep_the_ice_glass_seam_in_air_and_water() {
                 [0, w / 2 - 4, w / 2 + 1, w - 4].map(|x| mean_rgb(&pixels, w, x, 0, x + 4, h));
             (tint, bands)
         };
-        presenter.resize(device, 48, 48);
+        if presenter.output_dimensions() != (48, 48) {
+            presenter.resize(device, 48, 48);
+        }
         presenter.set_render_scale(device, RenderScale::new(37.0 / 48.0));
         presenter.set_temporal_upscaling_enabled(false);
         let (tint, full) = sample(&mut presenter);
         assert!(tint[1] < tint[2] * 0.85, "lost ice tint {tint:?}");
         presenter.set_temporal_upscaling_enabled(true);
-        for (tier, stressed) in [
-            (QualityTier::STANDARD, false),
-            (QualityTier::HIGH, false),
-            (QualityTier::HIGH, true),
+        // Exercise mixed single/paired tiles, the six positions of a
+        // wide group, and the first paired frame after each reduction.
+        for (tier, steps, phases) in [
+            (QualityTier::STANDARD, 0, 4),
+            (QualityTier::HIGH, 0, 4),
+            (QualityTier::HIGH, 5, 4),
+            (QualityTier::HIGH, 10, 6),
         ] {
             presenter.set_quality(tier);
-            if stressed {
-                common::reduce_sampling(&mut presenter, device, queue, 37, 37, 10);
+            if steps == 0 {
+                presenter.reset_temporal_history();
+            } else {
+                common::reduce_sampling(&mut presenter, device, queue, 37, 37, steps);
             }
-            presenter.reset_temporal_history();
-            for phase in 1..=if stressed { 6 } else { 4 } {
+            for phase in 1..=phases + u32::from(steps != 0) {
+                if phase > phases {
+                    presenter.set_render_scale(device, RenderScale::new(0.5));
+                }
                 presenter.set_frame_index(phase);
                 let (colour, sampled) = sample(&mut presenter);
                 for (a, b) in colour
@@ -1786,11 +1795,88 @@ fn temporal_crystal_paths_keep_the_ice_glass_seam_in_air_and_water() {
                     // Match the temporal water test's tenth-of-a-stop tolerance.
                     assert!(
                         (a / b).log2().abs() < 0.1,
-                        "pane {pane} medium {medium} {tier:?} phase {phase}: {colour:?} vs {tint:?}, {sampled:?} vs {full:?}"
+                        "pane {pane} medium {medium} {tier:?} steps {steps} phase {phase}: {colour:?} vs {tint:?}, {sampled:?} vs {full:?}"
                     );
                 }
             }
         }
+    }
+}
+
+#[test]
+fn ice_sheet_shadows_match_the_reference_from_air_and_water() {
+    let gpu = shared_test_gpu();
+    let (device, queue) = (&gpu.device, &gpu.queue);
+    let (registry, palette, _) = crystal_palette();
+    let water = registry.id_of("water").unwrap();
+    let ice = registry.id_of("ice").unwrap();
+    let roof = registry.id_of("coal").unwrap();
+    let sand = registry.id_of("sand").unwrap();
+    let mut presenter = crystal_presenter(&gpu, &palette, 37, 35);
+    presenter.set_quality(QualityTier::HIGH);
+    presenter.set_camera_offset(0.0, 0.5, 0.5);
+    presenter.set_sun_direction(0.0, 1.0, 0.0);
+    let cells = std::array::from_fn::<_, CHUNK_VOLUME, _>(|i| {
+        let p = LocalPos::from_index(i);
+        match p.y {
+            0..=10 => sand,
+            11..=15 => water,
+            16 => ice,
+            24 if p.x < 16 => roof,
+            _ => 0,
+        }
+    });
+    presenter
+        .upsert_chunk_s64(
+            ChunkCoord { x: 0, y: 0, z: 0 },
+            &S64Builder::new().build_for_chunk_material(&cells),
+        )
+        .unwrap();
+    presenter.flush_scene_arena(device, queue);
+    let tracer = ReferenceRenderer::new(device);
+    let config = ReferenceConfig::default()
+        .with_resolution(37, 35)
+        .with_spp(16)
+        .with_max_bounces(5);
+    // Integrate off-axis to exclude the solar disc, leaving a band
+    // around the penumbra and including the last partial tile.
+    let bands = |frame: &cosmos_render::LinearHdrImage| {
+        assert_eq!((frame.width, frame.height), (37, 35));
+        assert!(frame.all_finite());
+        [
+            mean_rgb(&frame.pixels, 37, 0, 0, 12, 35)[1],
+            mean_rgb(&frame.pixels, 37, 25, 0, 37, 35)[1],
+        ]
+    };
+    common::reduce_sampling(&mut presenter, device, queue, 37, 35, 10);
+    for (y, sign) in [(20, -1.0), (12, 1.0)] {
+        presenter.set_camera_origin(16, y, 16);
+        presenter.set_camera_angles(0.0, sign * std::f32::consts::FRAC_PI_2);
+        presenter.reset_temporal_history();
+        let reference = tracer
+            .render_presenter_scene(device, queue, &presenter, &config)
+            .unwrap();
+        let [shaded, open] = bands(&reference);
+        assert!(shaded < open, "eye {y}: reference {shaded} vs {open}");
+        let mut total = [0.0; 2];
+        for phase in 1..=6 {
+            presenter.set_frame_index(phase);
+            let [dark, bright] = bands(&presenter.render_to_linear_hdr(device, queue, 1));
+            assert!(
+                dark > 0.0 && dark < bright,
+                "eye {y} phase {phase}: {dark} vs {bright}"
+            );
+            total[0] += dark;
+            total[1] += bright;
+        }
+        let contrast = total[0] / total[1];
+        assert!(
+            (contrast - shaded / open).abs() < 0.1,
+            "eye {y}: {contrast} vs {} ({total:?}, {shaded}, {open})",
+            shaded / open
+        );
+        let probe = read_probe(&mut presenter, &gpu);
+        assert_eq!((probe.hit_y, probe.material), (16, u32::from(ice)));
     }
 }
 

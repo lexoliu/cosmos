@@ -13,7 +13,10 @@ use thiserror::Error;
 
 use crate::platform::BufferUploadPath;
 use crate::s64::{S64, S64Lod};
-use crate::scene::{SCENE_HASH_SLOT_WORDS, SCENE_HEADER_WORDS, SceneView, chunk_hash};
+use crate::scene::{
+    LEAVES_PER_CHUNK, ResolvedLeaf, SCENE_HASH_SLOT_WORDS, SCENE_HEADER_WORDS, SceneBounds,
+    SceneView, chunk_hash,
+};
 
 /// Default GPU voxel residency budget from spec 05 (~220 MB across L2 + L1 + L0).
 pub const GPU_VOXEL_BUDGET_BYTES: usize = 220 * 1024 * 1024;
@@ -228,12 +231,47 @@ pub struct ArenaFlushStats {
     pub upload_path: BufferUploadPath,
 }
 
+// A 128 m cube centred on the nearest chunk boundary. Chunk coordinates
+// wrap independently, so a one-chunk step replaces just the incoming plane.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct NearField {
+    first: [i32; 3],
+}
+
+impl NearField {
+    const EDGE: i32 = 4;
+    const WORDS: usize = Self::EDGE.pow(3) as usize * LEAVES_PER_CHUNK * 2;
+
+    fn around(camera: [i32; 3]) -> Self {
+        let size = i64::try_from(CHUNK_SIZE).expect("chunk edge");
+        let first = camera.map(|v| {
+            let boundary = (i64::from(v) + size / 2).div_euclid(size);
+            i32::try_from(boundary).expect("chunk boundary") - Self::EDGE / 2
+        });
+        Self { first }
+    }
+
+    fn contains(self, coord: ChunkCoord) -> bool {
+        [coord.x, coord.y, coord.z]
+            .into_iter()
+            .zip(self.first)
+            .all(|(v, low)| (low..low + Self::EDGE).contains(&v))
+    }
+
+    fn page(coord: ChunkCoord) -> usize {
+        let [x, y, z] = [coord.x, coord.y, coord.z].map(|v| v.rem_euclid(Self::EDGE));
+        let slot = x + Self::EDGE * (y + Self::EDGE * z);
+        SCENE_HEADER_WORDS + usize::try_from(slot).expect("near slot") * LEAVES_PER_CHUNK * 2
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct ArenaSlot {
     offset_u64: u32,
     class_index: usize,
     used_u64: u32,
     lod: S64Lod,
+    occupied: bool,
 }
 
 /// Persistent CPU-mirrored GPU scene arena with size-class free-list allocation,
@@ -250,8 +288,8 @@ pub struct SceneArena {
     dirty_ranges: Vec<DirtyWordRange>,
     full_sync_needed: bool,
     lod_counts: LodCounts,
-    bounds_min_chunk: [i32; 3],
-    bounds_max_chunk: [i32; 3],
+    bounds: SceneBounds,
+    near_field: Option<NearField>,
 }
 
 impl Default for SceneArena {
@@ -299,60 +337,82 @@ impl SceneArena {
             dirty_ranges: Vec::new(),
             full_sync_needed: true,
             lod_counts: LodCounts::default(),
-            bounds_min_chunk: [i32::MAX; 3],
-            bounds_max_chunk: [i32::MIN; 3],
+            bounds: SceneBounds::default(),
+            near_field: None,
         }
     }
 
-    fn write_bounds_header(&mut self) {
-        #[expect(
-            clippy::cast_possible_truncation,
-            clippy::cast_possible_wrap,
-            reason = "CHUNK_SIZE is 32"
-        )]
-        const CHUNK_AXIS: i32 = CHUNK_SIZE as i32;
-        if self.slots.is_empty() {
-            self.words[4..10].fill(0);
-        } else {
-            self.words[4] = self.bounds_min_chunk[0]
-                .saturating_mul(CHUNK_AXIS)
-                .cast_unsigned();
-            self.words[5] = self.bounds_min_chunk[1]
-                .saturating_mul(CHUNK_AXIS)
-                .cast_unsigned();
-            self.words[6] = self.bounds_min_chunk[2]
-                .saturating_mul(CHUNK_AXIS)
-                .cast_unsigned();
-            self.words[7] = self.bounds_max_chunk[0]
-                .saturating_add(1)
-                .saturating_mul(CHUNK_AXIS)
-                .cast_unsigned();
-            self.words[8] = self.bounds_max_chunk[1]
-                .saturating_add(1)
-                .saturating_mul(CHUNK_AXIS)
-                .cast_unsigned();
-            self.words[9] = self.bounds_max_chunk[2]
-                .saturating_add(1)
-                .saturating_mul(CHUNK_AXIS)
-                .cast_unsigned();
-        }
-        self.record_dirty(0, 10);
+    fn for_camera() -> Self {
+        // Keep the directory in the scene binding. Standalone arenas and
+        // exported scenes need no space for camera-dependent state.
+        let mut arena = Self::new(
+            DEFAULT_INITIAL_HASH_CAPACITY,
+            DEFAULT_INITIAL_PAYLOAD_WORDS + NearField::WORDS / 2,
+            GPU_VOXEL_BUDGET_BYTES,
+        );
+        arena.words[3] += u32::try_from(NearField::WORDS).expect("near index size");
+        arena
     }
 
-    fn recompute_chunk_bounds(&mut self) {
-        let mut min_c = [i32::MAX; 3];
-        let mut max_c = [i32::MIN; 3];
-        for &coord in self.slots.keys() {
-            min_c[0] = min_c[0].min(coord.x);
-            min_c[1] = min_c[1].min(coord.y);
-            min_c[2] = min_c[2].min(coord.z);
-            max_c[0] = max_c[0].max(coord.x);
-            max_c[1] = max_c[1].max(coord.y);
-            max_c[2] = max_c[2].max(coord.z);
+    fn payload_base(&self) -> usize {
+        self.words[3] as usize
+    }
+
+    fn update_page(&mut self, coord: ChunkCoord) {
+        let page = match self.slots.get(&coord) {
+            Some(slot) if slot.occupied => self.view().resolved_chunk(slot.offset_u64),
+            _ => [ResolvedLeaf::AIR; LEAVES_PER_CHUNK],
+        };
+        let start = NearField::page(coord);
+        let words: &[u32] = cast_slice(&page);
+        let end = start + words.len();
+        if self.words[start..end] != *words {
+            self.words[start..end].copy_from_slice(words);
+            self.record_dirty(start, end);
         }
-        self.bounds_min_chunk = min_c;
-        self.bounds_max_chunk = max_c;
-        self.write_bounds_header();
+    }
+
+    fn position_index(&mut self, camera: [i32; 3]) -> bool {
+        if self.payload_base() == SCENE_HEADER_WORDS || self.is_empty() {
+            return false;
+        }
+        let next = NearField::around(camera);
+        let previous = self.near_field.replace(next);
+        if previous == Some(next) {
+            return false;
+        }
+        let [xs, ys, zs] = next.first.map(|v| v..v + NearField::EDGE);
+        for z in zs {
+            for y in ys.clone() {
+                for x in xs.clone() {
+                    let coord = ChunkCoord { x, y, z };
+                    if !previous.is_some_and(|field| field.contains(coord)) {
+                        self.update_page(coord);
+                    }
+                }
+            }
+        }
+        true
+    }
+
+    fn update_directory(&mut self, coord: ChunkCoord, old: Option<bool>, new: Option<bool>) {
+        if self.near_field.is_some_and(|field| field.contains(coord)) {
+            self.update_page(coord);
+        }
+        if old == new {
+            return;
+        }
+        if let Some(occupied) = old {
+            self.bounds.remove(coord, occupied);
+        }
+        if let Some(occupied) = new {
+            self.bounds.insert(coord, occupied);
+        }
+        let bounds = self.bounds.header();
+        if self.words[4..SCENE_HEADER_WORDS] != bounds {
+            self.words[4..SCENE_HEADER_WORDS].copy_from_slice(&bounds);
+            self.record_dirty(4, SCENE_HEADER_WORDS);
+        }
     }
 
     /// Raw packed `u32` scene words matching the GPU storage buffer layout.
@@ -428,8 +488,8 @@ impl SceneArena {
         self.words[2] as usize
     }
 
-    const fn payload_end(&self) -> usize {
-        SCENE_HEADER_WORDS + self.payload_bump_u64 * 2
+    fn payload_end(&self) -> usize {
+        self.payload_base() + self.payload_bump_u64 * 2
     }
 
     // Payload and index grow towards one another. The unused gap is
@@ -491,6 +551,7 @@ impl SceneArena {
             return Ok(());
         }
         let lod = s64.lod_level();
+        let occupied = crate::s64::occupied_root(source[0]);
         let new_class = Self::size_class_for(source.len())?;
         let used_u64 = u32::try_from(source.len()).expect("s64 length overflowed u32");
 
@@ -511,8 +572,10 @@ impl SceneArena {
                     class_index: new_class,
                     used_u64,
                     lod,
+                    occupied,
                 },
             );
+            self.update_directory(coord, Some(existing.occupied), Some(occupied));
             return Ok(());
         }
 
@@ -529,6 +592,7 @@ impl SceneArena {
                 class_index: new_class,
                 used_u64,
                 lod,
+                occupied,
             },
         ) {
             self.free_lists[old.class_index].push(old.offset_u64);
@@ -537,27 +601,13 @@ impl SceneArena {
                 self.adjust_lod_count(lod, 1);
             }
             self.update_hash_slot(coord, new_offset);
+            self.update_directory(coord, Some(old.occupied), Some(occupied));
         } else {
             self.adjust_lod_count(lod, 1);
             self.insert_hash_slot(coord, new_offset);
             self.words[0] = u32::try_from(self.slots.len()).expect("chunk count overflowed u32");
-            let prev_min = self.bounds_min_chunk;
-            let prev_max = self.bounds_max_chunk;
-            self.bounds_min_chunk = [
-                self.bounds_min_chunk[0].min(coord.x),
-                self.bounds_min_chunk[1].min(coord.y),
-                self.bounds_min_chunk[2].min(coord.z),
-            ];
-            self.bounds_max_chunk = [
-                self.bounds_max_chunk[0].max(coord.x),
-                self.bounds_max_chunk[1].max(coord.y),
-                self.bounds_max_chunk[2].max(coord.z),
-            ];
-            if self.bounds_min_chunk != prev_min || self.bounds_max_chunk != prev_max {
-                self.write_bounds_header();
-            } else {
-                self.record_dirty(0, 1);
-            }
+            self.record_dirty(0, 1);
+            self.update_directory(coord, None, Some(occupied));
         }
 
         Ok(())
@@ -577,18 +627,8 @@ impl SceneArena {
         self.adjust_lod_count(old.lod, -1);
         self.delete_hash_slot(coord);
         self.words[0] = u32::try_from(self.slots.len()).expect("chunk count overflowed u32");
-        if self.slots.is_empty()
-            || coord.x == self.bounds_min_chunk[0]
-            || coord.y == self.bounds_min_chunk[1]
-            || coord.z == self.bounds_min_chunk[2]
-            || coord.x == self.bounds_max_chunk[0]
-            || coord.y == self.bounds_max_chunk[1]
-            || coord.z == self.bounds_max_chunk[2]
-        {
-            self.recompute_chunk_bounds();
-        } else {
-            self.record_dirty(0, 1);
-        }
+        self.record_dirty(0, 1);
+        self.update_directory(coord, Some(old.occupied), None);
         true
     }
 
@@ -604,10 +644,13 @@ impl SceneArena {
         }
         self.payload_bump_u64 = 0;
         self.lod_counts = LodCounts::default();
-        self.bounds_min_chunk = [i32::MAX; 3];
-        self.bounds_max_chunk = [i32::MIN; 3];
+        self.bounds = SceneBounds::default();
+        self.near_field = None;
         self.words[0] = 0;
-        self.words[4..SCENE_HEADER_WORDS].fill(0);
+        // We are discarding pending writes. Invalidate every CPU page so
+        // even a reload of the same region is uploaded on the next view.
+        let payload = self.payload_base();
+        self.words[4..payload].fill(0);
         let hash_base = self.hash_base();
         self.words[hash_base..].fill(0);
         self.dirty_ranges.clear();
@@ -677,7 +720,7 @@ impl SceneArena {
         // Linear probing at no more than half occupancy.
         let capacity = self.hash_capacity.max((2 * count).next_power_of_two());
         let new_bump = self.payload_bump_u64 + extra;
-        let required = SCENE_HEADER_WORDS + new_bump * 2 + capacity * SCENE_HASH_SLOT_WORDS;
+        let required = self.payload_base() + new_bump * 2 + capacity * SCENE_HASH_SLOT_WORDS;
         if required > self.words.len() {
             let max_words = self.budget_bytes / size_of::<u32>();
             if required > max_words {
@@ -686,7 +729,13 @@ impl SceneArena {
                     budget_bytes: self.budget_bytes,
                 });
             }
-            let grown = required.next_power_of_two().max(self.words.len() * 2);
+            // The camera directory has a fixed size. Only the space for
+            // terrain and the hash table should double on each growth.
+            let fixed = self.payload_base() - SCENE_HEADER_WORDS;
+            let grown = fixed
+                + (required - fixed)
+                    .next_power_of_two()
+                    .max((self.words.len() - fixed) * 2);
             // Keep pending edits, including writes made earlier in this
             // batch. The existing payload stays at the same offsets.
             self.words.resize(grown.min(max_words), 0);
@@ -703,7 +752,7 @@ impl SceneArena {
     }
 
     fn write_payload_words(&mut self, offset_u64: u32, source: &[u64]) {
-        let start_u32 = SCENE_HEADER_WORDS + offset_u64 as usize * 2;
+        let start_u32 = self.payload_base() + offset_u64 as usize * 2;
         for (i, &word) in source.iter().enumerate() {
             let dst = start_u32 + i * 2;
             #[expect(clippy::cast_possible_truncation, reason = "explicit low-32 split")]
@@ -859,7 +908,7 @@ impl GpuSceneArena {
         };
         Self::with_config(
             device,
-            SceneArena::default(),
+            SceneArena::for_camera(),
             upload_path,
             DEFAULT_RING_BUFFER_BYTES,
         )
@@ -992,6 +1041,21 @@ impl GpuSceneArena {
         self.staging.recall();
     }
 
+    pub(crate) fn sync_index(
+        &mut self,
+        camera: [i32; 3],
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+    ) {
+        if self.arena.position_index(camera) && self.arena.has_pending_writes() {
+            self.flush(device, queue);
+        }
+    }
+
+    pub(crate) const fn has_index(&self) -> bool {
+        self.arena.near_field.is_some()
+    }
+
     /// Borrow the underlying persistent GPU storage buffer.
     #[must_use]
     pub const fn buffer(&self) -> &wgpu::Buffer {
@@ -1099,7 +1163,7 @@ impl GpuSceneArena {
 mod tests {
     use cosmos_core::coord::{CHUNK_VOLUME, ChunkCoord, LocalPos};
 
-    use super::{GPU_VOXEL_BUDGET_BYTES, LodBandConfig, SceneArena};
+    use super::{GPU_VOXEL_BUDGET_BYTES, LEAVES_PER_CHUNK, LodBandConfig, NearField, SceneArena};
     use crate::s64::{L1_DIRTY_EMPTY, S64Builder, S64Lod, l1_mark_dirty};
 
     fn boxed_chunk(fill: u16) -> Box<[u16; CHUNK_VOLUME]> {
@@ -1157,6 +1221,117 @@ mod tests {
             arena.live_payload_bytes()
         );
         assert_eq!(arena.view().sample([2, 2, 2]).material, 12);
+    }
+
+    #[test]
+    fn directory_size_is_independent_of_terrain_growth() {
+        let mut indexed = SceneArena::for_camera();
+        let mut tree = SceneArena::default();
+        let mut cells = boxed_chunk(1);
+        for material in cells.iter_mut().step_by(2) {
+            *material = 2;
+        }
+        let chunk = S64Builder::new().build_for_chunk_material(&cells);
+        // Full mixed payloads cross multiple size classes and buffer sizes.
+        for x in -8..8 {
+            let coord = ChunkCoord { x, y: 0, z: 0 };
+            indexed.upsert_chunk(coord, &chunk).unwrap();
+            tree.upsert_chunk(coord, &chunk).unwrap();
+            assert_eq!(
+                indexed.buffer_bytes() - tree.buffer_bytes(),
+                NearField::WORDS * size_of::<u32>()
+            );
+        }
+    }
+
+    #[test]
+    fn near_field_streams_changed_pages_and_rebuilds_after_a_pending_edit_is_cleared() {
+        let mut arena = SceneArena::for_camera();
+        let mut builder = S64Builder::new();
+        let west = ChunkCoord { x: -2, y: 0, z: 0 };
+        let east = ChunkCoord { x: 2, ..west };
+        let red = builder.build_for_chunk_material(&boxed_chunk(1));
+        let green = builder.build_for_chunk_material(&boxed_chunk(2));
+        arena.upsert_chunk(west, &red).unwrap();
+        arena.upsert_chunk(east, &green).unwrap();
+        assert!(arena.position_index([-16, 0, 0]));
+        assert!(arena.take_full_sync_needed());
+        let page = NearField::page(west);
+        assert_eq!(page, NearField::page(east));
+        let mut gpu = arena.words().to_vec();
+        assert_eq!(gpu[page], 1);
+        assert!(!arena.position_index([15, 0, 0]));
+        assert!(!arena.has_pending_writes());
+
+        assert!(arena.position_index([16, 0, 0]));
+        let ranges = arena.take_dirty_ranges();
+        assert_eq!(ranges.len(), 1);
+        assert_eq!(ranges[0].start_u32, page);
+        assert_eq!(ranges[0].end_u32, page + 2 * LEAVES_PER_CHUNK);
+        gpu[page..ranges[0].end_u32].copy_from_slice(&arena.words()[page..ranges[0].end_u32]);
+        assert_eq!(gpu[page], 2);
+        // A distant edit in the same slot must not touch the visible page.
+        arena.upsert_chunk(west, &red).unwrap();
+        assert_eq!(arena.words()[page], 2);
+        arena.upsert_chunk(east, &red).unwrap();
+        assert_eq!(arena.words()[page], 1);
+        arena.clear();
+        arena.upsert_chunk(east, &red).unwrap();
+        assert!(arena.position_index([16, 0, 0]));
+        for dirty in arena.take_dirty_ranges() {
+            let part = dirty.start_u32..dirty.end_u32;
+            gpu[part.clone()].copy_from_slice(&arena.words()[part]);
+        }
+        assert_eq!(gpu[page], 1);
+        assert_eq!(
+            &gpu[..arena.payload_end()],
+            &arena.words()[..arena.payload_end()]
+        );
+    }
+
+    #[test]
+    fn empty_layers_follow_edits_and_evictions_without_changing_residency() {
+        let mut arena = SceneArena::default();
+        let mut builder = S64Builder::new();
+        // Empty and nonempty L0 payloads fit the same allocation class.
+        let air = builder.build_for_chunk_lod(&boxed_chunk(0), S64Lod::L0);
+        let stone = builder.build_for_chunk_lod(&boxed_chunk(3), S64Lod::L0);
+        let low = ChunkCoord {
+            x: -1,
+            y: -2,
+            z: -3,
+        };
+        let high = ChunkCoord { x: 3, y: 2, z: 1 };
+        let centre = ChunkCoord { x: 0, y: 0, z: 0 };
+        let lower = 1 | (2 << 10) | (3 << 20);
+        let upper = 3 | (2 << 10) | (1 << 20);
+        arena.upsert_chunk(low, &air).unwrap();
+        arena.upsert_chunk(high, &air).unwrap();
+        arena.upsert_chunk(centre, &stone).unwrap();
+        let bounds = arena.words()[4..10].to_vec();
+        assert_eq!(&arena.words()[10..12], &[lower, upper]);
+        assert!(arena.take_full_sync_needed());
+        let mut mirror = arena.words().to_vec();
+        for (value, expected) in [(&stone, 0), (&air, upper)] {
+            arena.upsert_chunk(high, value).unwrap();
+            for range in arena.take_dirty_ranges() {
+                let part = range.start_u32..range.end_u32;
+                mirror[part.clone()].copy_from_slice(&arena.words()[part]);
+            }
+            assert_eq!(mirror, arena.words());
+            assert_eq!(&mirror[4..10], &bounds);
+            assert_eq!(&mirror[10..12], &[lower, expected]);
+        }
+        arena.upsert_chunk(low, &stone).unwrap();
+        assert_eq!(&arena.words()[10..12], &[0, upper]);
+        assert!(arena.remove_chunk(centre));
+        let four = 4 | (4 << 10) | (4 << 20);
+        assert_eq!(&arena.words()[10..12], &[0, four]);
+        assert!(arena.remove_chunk(low));
+        assert_eq!(&arena.words()[10..12], &[0; 2]);
+        arena.clear();
+        arena.upsert_chunk(centre, &stone).unwrap();
+        assert_eq!(&arena.words()[10..12], &[0; 2]);
     }
 
     #[test]

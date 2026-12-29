@@ -19,8 +19,8 @@ use cosmos_core::direction::Direction;
 use cosmos_core::material::{MaterialRegistry, Phase};
 use cosmos_core::sim::{SimSalt, chunk_rng, next_unit_f32};
 use cosmos_core::voxel::{
-    MAX_ENCODABLE_PRESSURE_PASCAL, MaterialId, STANDARD_ATMOSPHERE_PASCAL, VACUUM_MATERIAL_ID,
-    Voxel, decode_liquid_fraction,
+    MAX_ENCODABLE_PRESSURE_PASCAL, MaterialId, PASCALS_PER_PRESSURE_UNIT,
+    STANDARD_ATMOSPHERE_PASCAL, VACUUM_MATERIAL_ID, Voxel, decode_liquid_fraction,
 };
 use cosmos_voxel::{ChunkData, VoxelWorld};
 
@@ -275,54 +275,39 @@ pub fn step_fluid_with_wakes(
         return (FluidStepStats::default(), Vec::new());
     }
 
+    let mut stats = FluidStepStats::default();
     let mut cross_chunk_wakes = FxHashSet::default();
+    // One proposal list per chunk containing liquid. A blocked pool can
+    // still spread or settle even when all its proposal lists are empty.
+    let inward = collect_inward_liquid_moves(world, &sorted_coords, materials, config, tick);
+    if !inward.is_empty() {
+        stats.downward_moves =
+            apply_liquid_transfers(world, inward, materials, &mut cross_chunk_wakes);
 
-    // 1. Radial inward liquid flow.
-    let inward_transfers =
-        collect_inward_liquid_moves(world, &sorted_coords, materials, config, tick);
-    let downward_moves =
-        apply_liquid_transfers(world, &inward_transfers, materials, &mut cross_chunk_wakes);
+        // Keep the full active set. Inward flow can wet a dry neighbour
+        // before lateral flow, buoyancy and surface settling see it.
+        let lateral =
+            collect_lateral_liquid_equalizations(world, &sorted_coords, materials, config, tick);
+        stats.lateral_equalizations =
+            apply_liquid_transfers(world, lateral, materials, &mut cross_chunk_wakes);
 
-    // 2. Same-shell lateral liquid equalisation (unbiased multi-neighbour splitting).
-    let lateral_transfers =
-        collect_lateral_liquid_equalizations(world, &sorted_coords, materials, config, tick);
-    let lateral_equalizations =
-        apply_liquid_transfers(world, &lateral_transfers, materials, &mut cross_chunk_wakes);
+        let swaps = collect_density_swaps(world, &sorted_coords, materials, config);
+        stats.density_swaps = apply_density_swaps(world, &swaps, materials);
 
-    // 3. Radial buoyancy density sorting between immiscible fluids.
-    let density_proposals = collect_density_swaps(world, &sorted_coords, materials, config);
-    let density_swaps = apply_density_swaps(world, &density_proposals, materials);
-
-    // 4. Periodic radial equipotential surface BFS sub-step.
-    let pressure_equalizations =
         if tick.is_multiple_of(u64::from(config.equalize_every_n_ticks.max(1))) {
-            let level_sets =
-                collect_equipotential_sets(world, &sorted_coords, materials, config.gravity);
-            let count = level_sets.len();
-            apply_level_sets(world, &level_sets);
-            count
-        } else {
-            0
-        };
+            let sets = collect_equipotential_sets(world, &sorted_coords, materials, config.gravity);
+            stats.pressure_equalizations = sets.len();
+            apply_level_sets(world, &sets);
+        }
+    }
 
-    // 5. Ideal-gas pressure update (`P = n * R * T / V`) and pressure-gradient gas flow.
-    let (gas_transfers, gas_pressure_updates) =
+    (stats.gas_transfers, stats.gas_pressure_updates) =
         step_gas(world, &sorted_coords, materials, config, tick);
 
     let mut wakes: Vec<ChunkCoord> = cross_chunk_wakes.into_iter().collect();
     wakes.sort_unstable_by_key(|c| (c.x, c.y, c.z));
 
-    (
-        FluidStepStats {
-            downward_moves,
-            lateral_equalizations,
-            pressure_equalizations,
-            density_swaps,
-            gas_transfers,
-            gas_pressure_updates,
-        },
-        wakes,
-    )
+    (stats, wakes)
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -604,22 +589,21 @@ fn collect_inward_liquid_moves(
     materials: &MaterialRegistry,
     config: FluidStepConfig,
     tick: u64,
-) -> Vec<FluidTransfer> {
+) -> Vec<Vec<FluidTransfer>> {
     if matches!(config.gravity, GravityField::Microgravity) {
         return Vec::new();
     }
 
-    let per_chunk: Vec<Vec<FluidTransfer>> = sorted_coords
+    let per_chunk: Vec<_> = sorted_coords
         .par_iter()
         .map(|&coord| {
-            let mut local_moves = Vec::new();
-            let Some(chunk) = world.get_chunk(coord) else {
-                return local_moves;
-            };
+            let chunk = world.get_chunk(coord)?;
+            let mut local_moves = None;
             let neighbors = fetch_face_neighbors(world, coord);
             let mut rng = chunk_rng(config.world_seed, coord, tick, SimSalt::FluidFlow);
 
             for (local, voxel, species) in liquid_cells(chunk, materials) {
+                let moves = local_moves.get_or_insert_with(Vec::new);
                 let pos = coord.to_world_pos(local);
                 let g_local = local_gravity_m_s2(pos, config.gravity);
                 if g_local < MICROGRAVITY_THRESHOLD_M_S2 {
@@ -692,7 +676,7 @@ fn collect_inward_liquid_moves(
                 for (to, amount) in
                     split_outflow_unbiased(total_out, &inward_targets, pos, tick, false)
                 {
-                    local_moves.push(FluidTransfer {
+                    moves.push(FluidTransfer {
                         from: pos,
                         to,
                         species,
@@ -703,7 +687,6 @@ fn collect_inward_liquid_moves(
             local_moves
         })
         .collect();
-
     per_chunk.into_iter().flatten().collect()
 }
 
@@ -719,12 +702,8 @@ fn collect_lateral_liquid_equalizations(
     materials: &MaterialRegistry,
     config: FluidStepConfig,
     tick: u64,
-) -> Vec<FluidTransfer> {
-    if matches!(config.gravity, GravityField::Microgravity) {
-        return Vec::new();
-    }
-
-    let per_chunk: Vec<Vec<FluidTransfer>> = sorted_coords
+) -> Vec<Vec<FluidTransfer>> {
+    sorted_coords
         .par_iter()
         .map(|&coord| {
             let mut local_moves = Vec::new();
@@ -830,9 +809,7 @@ fn collect_lateral_liquid_equalizations(
             }
             local_moves
         })
-        .collect();
-
-    per_chunk.into_iter().flatten().collect()
+        .collect()
 }
 
 #[allow(clippy::cast_possible_truncation)]
@@ -842,10 +819,6 @@ fn collect_density_swaps(
     materials: &MaterialRegistry,
     config: FluidStepConfig,
 ) -> Vec<DensitySwap> {
-    if matches!(config.gravity, GravityField::Microgravity) {
-        return Vec::new();
-    }
-
     let per_chunk: Vec<Vec<DensitySwap>> = sorted_coords
         .par_iter()
         .map(|&coord| {
@@ -1018,10 +991,6 @@ fn collect_equipotential_sets(
     materials: &MaterialRegistry,
     gravity: GravityField,
 ) -> Vec<FluidLevelSet> {
-    if matches!(gravity, GravityField::Microgravity) {
-        return Vec::new();
-    }
-
     let mut visited = FxHashSet::default();
     let mut sets = Vec::new();
 
@@ -1137,13 +1106,13 @@ fn move_levels(
 
 fn apply_liquid_transfers(
     world: &mut VoxelWorld,
-    transfers: &[FluidTransfer],
+    transfers: Vec<Vec<FluidTransfer>>,
     materials: &MaterialRegistry,
     cross_chunk_wakes: &mut FxHashSet<ChunkCoord>,
 ) -> usize {
     let mut applied = 0usize;
 
-    for transfer in transfers {
+    for transfer in transfers.into_iter().flatten() {
         if transfer.amount == 0 {
             continue;
         }
@@ -1241,36 +1210,32 @@ fn step_gas(
         .par_iter()
         .map(|&coord| {
             let mut plan = GasPlan::default();
-            let Some(chunk) = world.get_chunk(coord).filter(|c| c.ext.is_some()) else {
+            let Some(chunk) = world.get_chunk(coord) else {
                 return plan;
             };
-            let mut min_pressure_pa = f32::INFINITY;
+            let Some(ext) = chunk.ext.as_deref() else {
+                return plan;
+            };
             let samples: Vec<_> = (0..CHUNK_VOLUME)
                 .map(|index| {
+                    // A dry solid never participates in the pressure stencil.
+                    if ext.fluid_level[index] == 0 && chunk.material[index] != VACUUM_MATERIAL_ID {
+                        return None;
+                    }
                     let local = LocalPos::from_index(index);
                     let mut voxel = chunk.get(local);
                     let mut sample = PressureSample::read(voxel, materials)?;
                     if sample.refresh(&mut voxel) {
                         plan.updates.push((local, voxel));
-                        // The refreshed pressure can raise the boiling point. Test
-                        // emission in the same state that the transfer will see.
+                        // Refreshing pressure can raise the boiling point before flow.
                         if sample.source {
                             sample.source = is_gas_voxel(voxel, sample.species, materials);
                         }
                     }
-                    min_pressure_pa = min_pressure_pa.min(sample.pressure_pa);
                     Some(sample)
                 })
                 .collect();
-            plan.transfers = gas_transfers(
-                world,
-                coord,
-                &samples,
-                min_pressure_pa,
-                materials,
-                config,
-                tick,
-            );
+            plan.transfers = gas_transfers(world, coord, &samples, materials, config, tick);
             plan
         })
         .collect();
@@ -1303,7 +1268,6 @@ fn gas_transfers(
     world: &VoxelWorld,
     coord: ChunkCoord,
     samples: &[Option<PressureSample>],
-    min_pressure_pa: f32,
     materials: &MaterialRegistry,
     config: FluidStepConfig,
     tick: u64,
@@ -1327,18 +1291,25 @@ fn gas_transfers(
         if p_self <= 0.0 {
             continue;
         }
-        // Require at least two discrete fluid-level quanta or a 5% pressure
-        // gradient so natural barometric altitude steps and small biome
-        // temperature gradients in open planetary atmosphere remain in
-        // hydrostatic equilibrium instead of churning active chunks forever.
+        // Require a drop above both two level quanta and 5% of the source
+        // pressure. Smaller barometric and thermal gradients are stable.
         let p_per_unit = p_self / f64::from(cell.level);
-        let min_delta_p = (p_per_unit * 2.0).max(p_self * 0.05).max(16.0);
-        // Even the least pressurised cell cannot accept gas below this
-        // gradient. A boundary source can still discharge across the seam.
-        if p_self - f64::from(min_pressure_pa) <= min_delta_p
-            && [local.x, local.y, local.z]
+        let min_delta_p = (p_per_unit * 2.0)
+            .max(p_self * 0.05)
+            .max(f64::from(PASCALS_PER_PRESSURE_UNIT));
+        // Test only adjacent pressures, so a distant vacuum pocket cannot
+        // trigger a full transfer search. Seam cells need the face walk below.
+        let interior = [local.x, local.y, local.z]
+            .into_iter()
+            .all(|v| v > 0 && usize::from(v) < CHUNK_SIZE - 1);
+        let stable = |at: usize| {
+            samples[at].is_none_or(|n| p_self - f64::from(n.pressure_pa) <= min_delta_p)
+        };
+        // X-major strides for face neighbours within this chunk.
+        if interior
+            && [1, CHUNK_SIZE, CHUNK_SIZE * CHUNK_SIZE]
                 .into_iter()
-                .all(|v| v > 0 && usize::from(v) < CHUNK_SIZE - 1)
+                .all(|stride| stable(index - stride) && stable(index + stride))
         {
             continue;
         }
@@ -1540,6 +1511,53 @@ mod tests {
     }
 
     #[test]
+    fn neighbouring_gas_cells_keep_their_own_pressure_and_species() {
+        let materials = test_materials();
+        let air = materials.id_of("air").expect("air");
+        let oxygen = materials.id_of("oxygen").expect("oxygen");
+        let stone = materials.id_of("stone").expect("stone");
+        let mut world = VoxelWorld::new();
+        let coord = ChunkCoord { x: 0, y: 0, z: 0 };
+        world.get_or_create_chunk(coord).material.fill(stone);
+
+        // Pressure changes between neighbours of the same gas stay below
+        // the flow threshold. Each successive state changes just one field.
+        let cold = Voxel::VACUUM.with_fluid(air, 128);
+        let mut settled = cold;
+        assert!(super::update_gas_pressure(&mut settled, &materials));
+        let warm = settled.with_temperature_kelvin(294.0);
+        let dense = warm.with_fluid(air, 129);
+        let other = dense.with_fluid(oxygen, 129);
+        let mut blocked = other;
+        blocked.material = stone;
+        let row = [cold, cold, settled, warm, dense, other, other, blocked];
+        let position = |i| WorldPos {
+            x: i64::try_from(i).unwrap() + 2,
+            y: 3,
+            z: 4,
+        };
+        for (i, voxel) in row.into_iter().enumerate() {
+            let _ = world.set_voxel(position(i), voxel);
+        }
+        world.clear_render_dirty();
+        let stats = step_fluid(
+            &mut world,
+            &[coord],
+            &materials,
+            FluidStepConfig::default(),
+            1,
+        );
+        assert_eq!(stats.gas_transfers, 0);
+        let mut updates = 0;
+        for (i, mut voxel) in row.into_iter().enumerate() {
+            updates += usize::from(super::update_gas_pressure(&mut voxel, &materials));
+            assert_eq!(world.get_voxel(position(i)), voxel);
+        }
+        assert_eq!(stats.gas_pressure_updates, updates);
+        assert!(world.render_dirty().is_empty());
+    }
+
+    #[test]
     fn a_uniform_source_chunk_can_still_vent_across_a_seam() {
         let materials = test_materials();
         let air = materials.id_of("air").expect("air");
@@ -1570,7 +1588,7 @@ mod tests {
     }
 
     #[test]
-    fn face_gradients_use_ideal_pressure_on_both_sides_of_a_seam() {
+    fn face_gradients_use_ideal_pressure_inside_and_across_chunks() {
         let materials = test_materials();
         let air = materials.id_of("air").expect("air");
         let wall = Voxel::solid(materials.id_of("stone").expect("stone"));
@@ -1584,39 +1602,47 @@ mod tests {
             .with_temperature_kelvin(297.75);
         for dir in super::Direction::all() {
             let corner = WorldPos { x: 0, y: 0, z: 0 };
-            let (source, target) = if matches!(
+            let boundary = if matches!(
                 dir,
                 super::Direction::PosX | super::Direction::PosY | super::Direction::PosZ
             ) {
-                (super::neighbor_pos(corner, dir.opposite()), corner)
+                super::neighbor_pos(corner, dir.opposite())
             } else {
-                (corner, super::neighbor_pos(corner, dir))
+                corner
             };
-            let mut world = VoxelWorld::new();
-            for pos in [source, target] {
-                for face in super::Direction::all() {
-                    let _ = world.set_voxel(super::neighbor_pos(pos, face), wall);
+            let interior = WorldPos {
+                x: 12,
+                y: 13,
+                z: 14,
+            };
+            for source in [interior, boundary] {
+                let target = super::neighbor_pos(source, dir);
+                let mut world = VoxelWorld::new();
+                for pos in [source, target] {
+                    for face in super::Direction::all() {
+                        let _ = world.set_voxel(super::neighbor_pos(pos, face), wall);
+                    }
                 }
+                let _ = world.set_voxel(source, high);
+                let _ = world.set_voxel(target, low);
+                let coords = [target.to_chunk_and_local().0, source.to_chunk_and_local().0];
+                assert_eq!(coords[0] == coords[1], source == interior);
+                let stats = step_fluid(
+                    &mut world,
+                    &coords,
+                    &materials,
+                    FluidStepConfig::default(),
+                    1,
+                );
+                assert_eq!(stats.gas_transfers, 1, "{dir:?}");
+                let from = world.get_voxel(source);
+                let to = world.get_voxel(target);
+                assert!(from.fluid_level < high.fluid_level);
+                assert_eq!(
+                    high.fluid_level - from.fluid_level,
+                    to.fluid_level - low.fluid_level
+                );
             }
-            let _ = world.set_voxel(source, high);
-            let _ = world.set_voxel(target, low);
-            let coords = [target.to_chunk_and_local().0, source.to_chunk_and_local().0];
-            assert_ne!(coords[0], coords[1]);
-            let stats = step_fluid(
-                &mut world,
-                &coords,
-                &materials,
-                FluidStepConfig::default(),
-                1,
-            );
-            assert_eq!(stats.gas_transfers, 1, "{dir:?}");
-            let from = world.get_voxel(source);
-            let to = world.get_voxel(target);
-            assert!(from.fluid_level < high.fluid_level);
-            assert_eq!(
-                high.fluid_level - from.fluid_level,
-                to.fluid_level - low.fluid_level
-            );
         }
     }
 
@@ -1640,6 +1666,40 @@ mod tests {
         assert!(stats.downward_moves >= 1);
         assert!(world.get_voxel(below).fluid_level > 0);
         assert!(world.get_voxel(source).fluid_level < 200);
+    }
+
+    #[test]
+    fn water_crossing_a_chunk_face_spreads_in_the_same_step() {
+        let materials = test_materials();
+        let water = materials.id_of("water").expect("water");
+        let stone = materials.id_of("stone").expect("stone");
+        let mut world = VoxelWorld::new();
+        let source = WorldPos { x: 4, y: 0, z: 4 };
+        let below = WorldPos { y: -1, ..source };
+        let side = WorldPos { x: 5, ..below };
+        let active = [source, below].map(|p| p.to_chunk_and_local().0);
+        for coord in active {
+            world.get_or_create_chunk(coord).material.fill(stone);
+        }
+        let _ = world.set_voxel(source, Voxel::VACUUM.with_fluid(water, u8::MAX));
+        let _ = world.set_voxel(below, Voxel::VACUUM);
+        let _ = world.set_voxel(side, Voxel::VACUUM);
+        // Give the falling water time to exceed the minimum spill level.
+        let config = FluidStepConfig {
+            dt_seconds: 0.1,
+            ..FluidStepConfig::default()
+        };
+        let (stats, wakes) =
+            super::step_fluid_with_wakes(&mut world, &active, &materials, config, 1);
+        assert_eq!(wakes, [active[1]]);
+        assert_eq!(stats.downward_moves, 1);
+        assert_eq!(stats.lateral_equalizations, 1);
+        assert!(world.get_voxel(side).fluid_level > 0);
+        let total = [source, below, side]
+            .map(|p| u16::from(world.get_voxel(p).fluid_level))
+            .into_iter()
+            .sum::<u16>();
+        assert_eq!(total, u16::from(u8::MAX));
     }
 
     #[test]
@@ -1771,6 +1831,8 @@ mod tests {
             FluidStepConfig::default(),
             4,
         );
+        assert_eq!(stats.downward_moves, 0);
+        assert!(stats.lateral_equalizations > 0);
         assert!(stats.pressure_equalizations >= 1);
         let a = world.get_voxel(WorldPos { x: 0, y: 0, z: 0 }).fluid_level;
         let b = world.get_voxel(WorldPos { x: 1, y: 0, z: 0 }).fluid_level;

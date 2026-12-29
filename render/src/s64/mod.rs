@@ -550,6 +550,31 @@ impl S64Builder {
         self.payload.clear();
 
         let mut stats = PartialRebuildStats::default();
+        // A newly streamed chunk often contains just air or rock. A single
+        // contiguous scan replaces gathering and counting all 512 leaves.
+        // Partial edits must honour the previous tree outside the dirty mask.
+        if reusable.is_none()
+            && let Some(id) = uniform_material(material)
+        {
+            stats.rebuilt_leaves = ROOT_CHILDREN * LEAF_VOLUME;
+            let mask = if id == 0 {
+                0
+            } else {
+                self.branches
+                    .extend((0..ROOT_CHILDREN).map(|root| BranchRecord {
+                        mask: u64::MAX,
+                        leaf_base: root * LEAF_VOLUME,
+                        dominant_material: id,
+                    }));
+                self.leaves.resize(
+                    stats.rebuilt_leaves,
+                    LeafDescriptor::Uniform { material: id },
+                );
+                u8::MAX
+            };
+            return (self.serialize_l2_buffer(mask, id), stats);
+        }
+
         let mut root_mask = 0u8;
         let mut octant_dominants = [0u16; ROOT_CHILDREN];
 
@@ -628,26 +653,28 @@ impl S64Builder {
 
             stats.rebuilt_leaves += 1;
             let leaf_materials = sample_leaf(material, root_base, leaf_index);
-            let dominant = dominant_material_of(&leaf_materials);
-            if dominant == 0 {
-                continue;
-            }
+            let dominant = match uniform_material(&leaf_materials) {
+                Some(0) => continue,
+                Some(material) => {
+                    self.leaves.push(LeafDescriptor::Uniform { material });
+                    material
+                }
+                None => {
+                    // A mixed leaf has at least one non-empty voxel.
+                    let dominant_material = dominant_material_of(&leaf_materials);
+                    let rows = pack_materials(&leaf_materials);
+                    self.leaves.push(LeafDescriptor::Mixed {
+                        uniform_octants: uniform_octants(&rows),
+                        payload_offset: self.payload.len(),
+                        dominant_material,
+                    });
+                    self.payload.extend(rows);
+                    dominant_material
+                }
+            };
             branch_mask |= leaf_bit;
             leaf_dominants[leaf_dominant_count] = dominant;
             leaf_dominant_count += 1;
-            if let Some(uniform) = uniform_material(&leaf_materials) {
-                self.leaves
-                    .push(LeafDescriptor::Uniform { material: uniform });
-            } else {
-                let payload_offset = self.payload.len();
-                let rows = pack_materials(&leaf_materials);
-                self.payload.extend(rows);
-                self.leaves.push(LeafDescriptor::Mixed {
-                    uniform_octants: uniform_octants(&rows),
-                    payload_offset,
-                    dominant_material: dominant,
-                });
-            }
         }
 
         if branch_mask == 0 {
@@ -1032,18 +1059,20 @@ fn sample_leaf(
         root_base[2] + (leaf_index / (ROOT_CHILD_LEAF_AXIS * ROOT_CHILD_LEAF_AXIS)) * LEAF_AXIS,
     ];
     let mut leaf_materials = [0; LEAF_VOLUME];
-    for z in 0..LEAF_AXIS {
-        for y in 0..LEAF_AXIS {
-            for x in 0..LEAF_AXIS {
-                let index = x + y * LEAF_AXIS + z * LEAF_AXIS * LEAF_AXIS;
-                let local = LocalPos::new(
-                    u8::try_from(leaf_base[0] + x).expect("leaf x overflowed u8"),
-                    u8::try_from(leaf_base[1] + y).expect("leaf y overflowed u8"),
-                    u8::try_from(leaf_base[2] + z).expect("leaf z overflowed u8"),
-                );
-                leaf_materials[index] = material[local.to_index()];
-            }
-        }
+    let x = u8::try_from(leaf_base[0]).expect("leaf x overflowed u8");
+    for (row, values) in leaf_materials
+        .as_chunks_mut::<LEAF_AXIS>()
+        .0
+        .iter_mut()
+        .enumerate()
+    {
+        let first = LocalPos::new(
+            x,
+            u8::try_from(leaf_base[1] + row % LEAF_AXIS).expect("leaf y overflowed u8"),
+            u8::try_from(leaf_base[2] + row / LEAF_AXIS).expect("leaf z overflowed u8"),
+        )
+        .to_index();
+        values.copy_from_slice(&material[first..first + LEAF_AXIS]);
     }
     leaf_materials
 }
@@ -1071,12 +1100,10 @@ const fn rank_bits(mask: u64, child_index: usize) -> usize {
     (mask & prefix_mask).count_ones() as usize
 }
 
-fn uniform_material(materials: &[MaterialId; LEAF_VOLUME]) -> Option<MaterialId> {
-    let candidate = materials[0];
-    materials
-        .iter()
-        .all(|&material| material == candidate)
-        .then_some(candidate)
+// Compare adjacent IDs as overlapping slices so the entire test can use
+// a vectorised equality comparison without constructing a second array.
+fn uniform_material<const N: usize>(materials: &[MaterialId; N]) -> Option<MaterialId> {
+    (materials[1..] == materials[..N - 1]).then_some(materials[0])
 }
 
 /// A row packs four adjacent x values. Each pair of x lanes spans
@@ -1182,6 +1209,26 @@ mod tests {
         }
         assert_eq!(s64.query(LocalPos::new(0, 0, 0)), 7);
         assert_eq!(s64.query(LocalPos::new(31, 31, 31)), 7);
+    }
+
+    #[test]
+    fn streamed_uniform_chunks_match_a_rebuilt_last_leaf() {
+        let mut builder = S64Builder::new();
+        let last = LocalPos::new(31, 31, 31);
+        let mut mask = L1_DIRTY_EMPTY;
+        l1_mark_dirty(&mut mask, last);
+        for id in [0, 0x103, u16::MAX] {
+            let mut grid = boxed_chunk(id);
+            grid[last.to_index()] ^= 0x100;
+            let mixed = builder.build_for_chunk_material(&grid);
+            assert_eq!(mixed.query(last), id ^ 0x100);
+            grid[last.to_index()] = id;
+            let edited = builder.rebuild_partial(Some(&mixed), &grid, &mask);
+            let (fresh, stats) =
+                builder.rebuild_partial_with_stats(None, &grid, &super::L1_DIRTY_ALL);
+            assert_eq!(fresh, edited);
+            assert_eq!(stats.rebuilt_leaves, ROOT_CHILDREN * LEAF_VOLUME);
+        }
     }
 
     #[test]

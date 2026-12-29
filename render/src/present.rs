@@ -2686,12 +2686,25 @@ impl ComputePresenter {
 
     /// Set a fixed scale with the full sampling budget of the selected tier.
     pub fn set_render_scale(&mut self, device: &wgpu::Device, render_scale: RenderScale) {
-        self.sampling_budget_scale = 1.0;
-        self.apply_render_scale(device, render_scale);
+        self.apply_render_scale(device, render_scale, 1.0);
     }
 
     // DRS adjusts the active sub-viewport without reallocating the texture pool.
-    fn apply_render_scale(&mut self, device: &wgpu::Device, render_scale: RenderScale) {
+    fn apply_render_scale(
+        &mut self,
+        device: &wgpu::Device,
+        render_scale: RenderScale,
+        sampling_budget: f32,
+    ) {
+        // Feedback can lag several frames. A query for a different pixel
+        // area or sample count cannot size the next correction.
+        if self.render_scale == render_scale
+            && self.sampling_budget_scale.to_bits() == sampling_budget.to_bits()
+        {
+            return;
+        }
+        self.gpu_timer.require_fresh_drs_sample();
+        self.sampling_budget_scale = sampling_budget;
         if self.render_scale == render_scale {
             return;
         }
@@ -2733,6 +2746,7 @@ impl ComputePresenter {
     pub fn set_temporal_upscaling_enabled(&mut self, enabled: bool) {
         if self.temporal_upscaling_enabled != enabled {
             self.temporal_upscaling_enabled = enabled;
+            self.gpu_timer.require_fresh_drs_sample();
             self.upscaler.reset_history();
         }
     }
@@ -2828,21 +2842,8 @@ impl ComputePresenter {
         } else {
             controller.frame_control(self.frame_index, false)
         };
-        // Feedback can lag several frames. Do not spend the same headroom
-        // again before measuring the more expensive graph. Also measure
-        // each resolution floor before reducing resolution or sampling further.
-        let scale = control.render_scale.get();
-        if scale > self.render_scale.get()
-            || control.sampling_budget_scale > self.sampling_budget_scale
-            || (scale < self.render_scale.get() && (scale == RenderScale::MIN || scale <= minimum))
-        {
-            self.gpu_timer.require_fresh_drs_sample();
-        }
-        self.apply_render_scale(device, control.render_scale);
+        self.apply_render_scale(device, control.render_scale, control.sampling_budget_scale);
         self.sharpen_strength = control.sharpen_strength;
-        self.sampling_budget_scale = control
-            .sampling_budget_scale
-            .clamp(DynamicResolutionController::MIN_SAMPLING, 1.0);
         if control.reset_history {
             self.reset_temporal_history();
         }

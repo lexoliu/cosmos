@@ -141,11 +141,6 @@ impl Default for QualityTier {
 
 /// Scales the internal render resolution to hold a frame-time budget.
 ///
-/// This has existed and been unit-tested since the phase-5 work and was wired
-/// to nothing: the runtime set the internal resolution from a static setting,
-/// so a machine that could not hold the target simply ran slow. Spec 05 lists
-/// DRS settling under load as an acceptance criterion.
-///
 /// The player's configured render scale is the *ceiling*, not a fixed value —
 /// the controller only ever gives back resolution it has taken away.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -155,6 +150,7 @@ pub struct DynamicResolutionController {
     current: RenderScale,
     floor: f32,
     ema_frame_ms: f32,
+    previous_gpu_overrun_ms: Option<f32>,
     sampling_budget_scale: f32,
     last_timing_source: TimingSource,
 }
@@ -163,6 +159,8 @@ impl DynamicResolutionController {
     /// How much of the scale one frame may move, so the resolution drifts
     /// rather than visibly stepping.
     const ADJUST_STEP: f32 = 0.02;
+    // Limit a single correction to four normal steps, even on a camera cut.
+    const MAX_DOWN_STEP: f32 = 4.0 * Self::ADJUST_STEP;
     /// Lowest sampling density once resolution can no longer decrease.
     pub(crate) const MIN_SAMPLING: f32 = 0.5;
     // Ten steps span the lower half of the sample budget.
@@ -182,19 +180,7 @@ impl DynamicResolutionController {
     /// Panics if `target_frame_ms` is non-positive or non-finite.
     #[must_use]
     pub fn new(target_frame_ms: f32, ceiling: RenderScale) -> Self {
-        assert!(
-            target_frame_ms > 0.0 && target_frame_ms.is_finite(),
-            "target frame time must be positive, got {target_frame_ms}"
-        );
-        Self {
-            target_frame_ms,
-            ceiling,
-            current: ceiling,
-            floor: RenderScale::MIN,
-            ema_frame_ms: target_frame_ms,
-            sampling_budget_scale: 1.0,
-            last_timing_source: TimingSource::CpuFallback,
-        }
+        Self::with_initial_scale(target_frame_ms, ceiling, ceiling)
     }
 
     /// Construct a DRS controller targeting `target_frame_ms` with upper bound `ceiling`
@@ -219,13 +205,23 @@ impl DynamicResolutionController {
             current: RenderScale::clamp(initial.get().min(ceiling.get())),
             floor: RenderScale::MIN,
             ema_frame_ms: target_frame_ms,
+            previous_gpu_overrun_ms: None,
             sampling_budget_scale: 1.0,
             last_timing_source: TimingSource::CpuFallback,
         }
     }
 
     pub(crate) const fn set_reconstruction_limit(&mut self, minimum: f32) {
-        self.floor = minimum.clamp(RenderScale::ADAPTIVE_MIN, RenderScale::MIN);
+        let floor = minimum.clamp(RenderScale::ADAPTIVE_MIN, RenderScale::MIN);
+        if floor.to_bits() != self.floor.to_bits() {
+            self.floor = floor;
+            // A wider reconstruction range leaves room to reduce resolution
+            // before spending fewer rays per pixel.
+            if self.current.get() > floor {
+                self.sampling_budget_scale = 1.0;
+            }
+            self.reset_feedback();
+        }
         // A replacement upscaler can have a smaller reconstruction range.
         // Its limit applies even when no new GPU timing is ready this frame.
         self.current = RenderScale(self.current.get().max(self.floor));
@@ -266,8 +262,11 @@ impl DynamicResolutionController {
             target_frame_ms > 0.0 && target_frame_ms.is_finite(),
             "target frame time must be positive, got {target_frame_ms}"
         );
-        self.target_frame_ms = target_frame_ms;
-        self.ceiling = ceiling;
+        if self.target_frame_ms.to_bits() != target_frame_ms.to_bits() || self.ceiling != ceiling {
+            self.target_frame_ms = target_frame_ms;
+            self.ceiling = ceiling;
+            self.reset_feedback();
+        }
         self.current = RenderScale(self.current.get().clamp(self.floor, ceiling.get()));
     }
 
@@ -277,10 +276,24 @@ impl DynamicResolutionController {
     ///
     /// Panics if `frame_ms` is negative or non-finite.
     pub fn update_from_frame_time(&mut self, frame_ms: f32) {
-        self.update_cost(frame_ms, 0.0);
+        self.update_cost(frame_ms, TimingSource::CpuFallback);
     }
 
-    fn update_cost(&mut self, measured_ms: f32, reserve_ms: f32) {
+    const fn reset_feedback(&mut self) {
+        self.ema_frame_ms = self.target_frame_ms;
+        self.previous_gpu_overrun_ms = None;
+    }
+
+    fn update_cost(&mut self, measured_ms: f32, source: TimingSource) {
+        self.last_timing_source = source;
+        let gpu = source == TimingSource::GpuTimestamp;
+        // On M2 Max the scene query excludes encoding, atmosphere preparation
+        // and presentation. Reserve a fifth of the budget (3.33 ms at 60 Hz).
+        let reserve_ms = if gpu && self.floor < RenderScale::MIN {
+            self.target_frame_ms * 0.2
+        } else {
+            0.0
+        };
         let frame_ms = measured_ms + reserve_ms;
         assert!(
             frame_ms >= 0.0 && frame_ms.is_finite(),
@@ -290,16 +303,30 @@ impl DynamicResolutionController {
             frame_ms.mul_add(Self::SMOOTHING, self.ema_frame_ms * (1.0 - Self::SMOOTHING));
         let error = self.ema_frame_ms - self.target_frame_ms;
         let scale = self.current.get();
-        // An old, more expensive view can keep the average above target
-        // even after the current workload fits.
-        if error > Self::SLOWER_THAN_TARGET_MS && frame_ms > self.target_frame_ms {
+        // A camera turn can cost several extra milliseconds before the
+        // average catches up. Only accelerate after two GPU queries exceed
+        // the entire frame budget, even without the presentation reserve.
+        // Use the cheaper of the two so one outlier cannot size the cut.
+        let overrun = (gpu && measured_ms > self.target_frame_ms).then_some(measured_ms);
+        let sustained = self.previous_gpu_overrun_ms.zip(overrun);
+        self.previous_gpu_overrun_ms = overrun;
+        let slow = error > Self::SLOWER_THAN_TARGET_MS && frame_ms > self.target_frame_ms;
+        if slow || sustained.is_some() {
+            let fraction = sustained.map_or(1.0, |(prior, latest)| {
+                (self.target_frame_ms - reserve_ms) / prior.min(latest)
+            });
+            // Sampling cost scales with the count, pixel cost with the area.
             if scale <= self.floor {
-                self.sampling_budget_scale =
-                    (self.sampling_budget_scale - Self::SAMPLING_STEP).max(Self::MIN_SAMPLING);
+                self.sampling_budget_scale = (self.sampling_budget_scale * fraction)
+                    .min(self.sampling_budget_scale - Self::SAMPLING_STEP)
+                    .max(Self::MIN_SAMPLING);
                 return;
             }
-            let overload_ratio = (error / self.target_frame_ms).clamp(0.0, 2.0);
-            let down_step = overload_ratio.mul_add(0.04, Self::ADJUST_STEP).min(0.08);
+            let overload_ratio = (error / self.target_frame_ms).max(0.0);
+            let down_step = overload_ratio
+                .mul_add(0.04, Self::ADJUST_STEP)
+                .max(scale * (1.0 - fraction.sqrt()))
+                .min(Self::MAX_DOWN_STEP);
             // A fresh measurement at either floor must stand on its own.
             // Larger frames must not trigger a cut in sampling at the new size.
             let boundary = if scale > RenderScale::MIN {
@@ -310,7 +337,7 @@ impl DynamicResolutionController {
             let requested = scale - down_step;
             self.current = RenderScale(requested.max(boundary));
             if requested <= boundary {
-                self.ema_frame_ms = self.target_frame_ms;
+                self.reset_feedback();
             }
             return;
         }
@@ -350,18 +377,7 @@ impl DynamicResolutionController {
             Some(ms) if ms.is_finite() && ms > 0.0 => (TimingSource::GpuTimestamp, ms),
             _ => (TimingSource::CpuFallback, cpu_frame_ms),
         };
-        self.last_timing_source = timing_source;
-        // On the profiled MetalFX path the scene query excludes command
-        // encoding, atmosphere preparation and presentation. On M2 Max,
-        // reserving a fifth (3.33 ms at 60 Hz) kept the 1440p camera and
-        // player tracks on budget, including the waterline.
-        let reserve =
-            if timing_source == TimingSource::GpuTimestamp && self.floor < RenderScale::MIN {
-                self.target_frame_ms * 0.2
-            } else {
-                0.0
-            };
-        self.update_cost(measured_ms, reserve);
+        self.update_cost(measured_ms, timing_source);
         self.frame_control(frame_index, (self.current.get() - prev_scale).abs() > 0.25)
     }
 
@@ -532,6 +548,109 @@ mod tests {
         assert_eq!(first.render_scale, next.render_scale);
         let late = control.update_from_gpu_or_cpu_ms(Some(14.0), 0.0, 2);
         assert!(late.render_scale.get() < next.render_scale.get());
+    }
+
+    #[test]
+    fn a_walk_into_expensive_terrain_responds_before_the_average_catches_up() {
+        let target = 1000.0 / 60.0;
+        let ceiling = RenderScale::new(0.5);
+        let mut control = DynamicResolutionController::new(target, ceiling);
+        control.set_reconstruction_limit(RenderScale::ADAPTIVE_MIN);
+        for i in 0..40 {
+            control.update_from_gpu_or_cpu_ms(Some(10.0), 0.0, i);
+        }
+        // A pair of consecutive scene queries on the 1440p walking track.
+        let first = control.update_from_gpu_or_cpu_ms(Some(19.02), 0.0, 40);
+        assert_eq!(first.render_scale, ceiling);
+        // The runtime reapplies both settings every frame.
+        control.retarget(target, ceiling);
+        control.set_reconstruction_limit(RenderScale::ADAPTIVE_MIN);
+        let second = control.update_from_gpu_or_cpu_ms(Some(22.78), 0.0, 41);
+        assert!(control.smoothed_frame_ms() < target);
+        assert_eq!(
+            second.render_scale.get(),
+            ceiling.get() - DynamicResolutionController::MAX_DOWN_STEP
+        );
+        assert_eq!(second.sampling_budget_scale, 1.0);
+        let third = control.update_from_gpu_or_cpu_ms(Some(12.0), 0.0, 42);
+        assert_eq!(third.render_scale, second.render_scale);
+    }
+
+    #[test]
+    fn isolated_or_unrelated_overruns_do_not_compound() {
+        let half = RenderScale::new(0.5);
+        let mut control = DynamicResolutionController::new(16.0, half);
+        control.update_from_gpu_or_cpu_ms(Some(24.0), 0.0, 0);
+        let check = |mut drs: DynamicResolutionController| {
+            let before = drs;
+            let next = drs.update_from_gpu_or_cpu_ms(Some(24.0), 0.0, 2);
+            assert!(
+                next.sampling_budget_scale
+                    >= before.sampling_budget_scale() - DynamicResolutionController::SAMPLING_STEP
+            );
+            assert!(
+                before.render_scale().get() - next.render_scale.get()
+                    < DynamicResolutionController::MAX_DOWN_STEP
+            );
+        };
+
+        let mut recovered = control;
+        recovered.update_from_gpu_or_cpu_ms(Some(12.0), 0.0, 1);
+        check(recovered);
+
+        let mut fallback = control;
+        fallback.update_from_frame_time(24.0);
+        assert_eq!(
+            fallback.last_timing_source(),
+            super::TimingSource::CpuFallback
+        );
+        check(fallback);
+
+        let mut retargeted = control;
+        retargeted.retarget(17.0, half);
+        check(retargeted);
+
+        assert!(control.sampling_budget_scale() < 1.0);
+        control.set_reconstruction_limit(RenderScale::ADAPTIVE_MIN);
+        assert_eq!(control.sampling_budget_scale(), 1.0);
+        check(control);
+    }
+
+    #[test]
+    fn each_floor_needs_its_own_gpu_cost_before_cutting_samples() {
+        let mut control = DynamicResolutionController::new(16.0, RenderScale::new(0.51));
+        control.set_reconstruction_limit(RenderScale::ADAPTIVE_MIN);
+        let half = control.update_from_gpu_or_cpu_ms(Some(24.0), 0.0, 0);
+        assert_eq!(half.render_scale.get(), RenderScale::MIN);
+        let fresh = control.update_from_gpu_or_cpu_ms(Some(12.0), 0.0, 1);
+        assert_eq!(fresh.render_scale, half.render_scale);
+        for i in 2..10 {
+            let frame = control.update_from_gpu_or_cpu_ms(Some(24.0), 0.0, i);
+            assert_eq!(frame.sampling_budget_scale, 1.0);
+            if frame.render_scale.get() == RenderScale::ADAPTIVE_MIN {
+                break;
+            }
+        }
+        assert_eq!(control.render_scale().get(), RenderScale::ADAPTIVE_MIN);
+        let first = control.update_from_gpu_or_cpu_ms(Some(20.0), 0.0, 10);
+        assert_eq!(
+            first.sampling_budget_scale,
+            1.0 - DynamicResolutionController::SAMPLING_STEP
+        );
+        let second = control.update_from_gpu_or_cpu_ms(Some(24.0), 0.0, 11);
+        // 12.8 ms of scene time fits 64% of the cheaper sample's work.
+        assert!(
+            first
+                .sampling_budget_scale
+                .mul_add(-0.64, second.sampling_budget_scale)
+                .abs()
+                < 1e-5
+        );
+        for i in 12..160 {
+            control.update_from_gpu_or_cpu_ms(Some(5.0), 0.0, i);
+        }
+        assert_eq!(control.sampling_budget_scale(), 1.0);
+        assert_eq!(control.render_scale(), RenderScale::new(0.51));
     }
 
     #[test]

@@ -116,7 +116,7 @@ fn load_surface_fast(coord: vec2<i32>) -> SurfaceSample {
     let body = surface_body_index(nm.w);
     var albedo = material_albedo_of(material);
     if (material_surface_class(material) == 3u && terrain_hit(body)) {
-        let hit = terrain_point(pd.xyz, geom_n, v, body);
+        let hit = terrain_point(material, pd.xyz, geom_n, v, body);
         albedo = terrain_albedo(material, voxel_radial(hit.voxel), linear_sampler);
     }
     let roughness = material_roughness_of(material);

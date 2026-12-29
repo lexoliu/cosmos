@@ -1767,7 +1767,8 @@ fn scene_grid_point(pos_rel: vec3<f32>) -> vec3<f32> {
     return pos_rel + vec3<f32>(params.camera_frac_x, params.camera_frac_y, params.camera_frac_z);
 }
 
-fn terrain_point(pos_rel: vec3<f32>, geometric: vec3<f32>, v: vec3<f32>, body_index: u32) -> TerrainPoint {
+fn terrain_point(material: u32, pos_rel: vec3<f32>, geometric: vec3<f32>, v: vec3<f32>,
+                 body_index: u32) -> TerrainPoint {
     var relative = scene_grid_point(pos_rel);
     var origin = scene_camera_voxel();
     var face = geometric;
@@ -1779,7 +1780,10 @@ fn terrain_point(pos_rel: vec3<f32>, geometric: vec3<f32>, v: vec3<f32>, body_in
         view = quat_rotate(body.inv_rotation, v);
         origin = terrain_source(body);
     }
-    let cell = hit_cell_offset(relative, face);
+    // A blade protrudes into the air cell. Step past its tallest tip
+    // to recover the rooting voxel. Only the lookup moves, not the hit.
+    let height = select(0.0, MEADOW_HEIGHT, material_surface_class(material) == 3u);
+    let cell = hit_cell_offset(relative - face * height, face);
     return TerrainPoint(origin + vec3<i32>(cell), relative - cell, face, view);
 }
 
@@ -1788,7 +1792,7 @@ fn evaluate_hit(material: u32, pos_rel: vec3<f32>, geometric: vec3<f32>, v: vec3
                 distance: f32, body_index: u32, submerged: bool) -> ProceduralSurface {
     var surface: ProceduralSurface;
     if (terrain_hit(body_index)) {
-        let hit = terrain_point(pos_rel, geometric, v, body_index);
+        let hit = terrain_point(material, pos_rel, geometric, v, body_index);
         let voxel = hit.voxel;
         let face = hit.face;
         let view = hit.view;
@@ -1811,8 +1815,7 @@ fn evaluate_hit(material: u32, pos_rel: vec3<f32>, geometric: vec3<f32>, v: vec3
             sample_pos = foliage_point(voxel, hit.offset);
         } else if (kind == 3u && dot(face, basis[1]) > 0.5
                    && params.wind_strength > 1e-4 && params.time_s > 0.0 && distance < 32.0) {
-            let sway = wind_displacement(pos, normalize(r), params.time_s);
-            bend = (sway * basis).xz;
+            bend = (foliage_wind_offset_at(voxel, params.time_s) * basis).xz;
         }
         var wet = 0.0;
         if (granular_surface(kind)) {

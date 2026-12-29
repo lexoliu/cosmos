@@ -1523,6 +1523,71 @@ fn turf_and_reference_follow_the_climate_cube_without_tinting_soil() {
 }
 
 #[test]
+fn blades_above_the_ground_sample_the_climate_of_their_roots() {
+    use cosmos_render::{PlanetAtmosphereConfig, PlanetSurfaceMap, PlanetSurfaceSample};
+
+    let gpu = shared_test_gpu();
+    let (device, queue) = (&gpu.device, &gpu.queue);
+    let mut grass = opaque_material([0.12, 0.24, 0.06], 0.92, 0.0, 1.0, 1.45);
+    grass.subsurface_color_pad[3] = MATERIAL_FLAG_GRASS_TURF;
+    let mut p = ComputePresenter::new(device, wgpu::TextureFormat::Rgba16Float, 96, 64);
+    p.set_temporal_upscaling_enabled(false);
+    p.upload_material_palette(device, queue, &[MaterialGpu::empty(), grass]);
+    let row = build_chunk_s64(&mut S64Builder::new(), |cells| {
+        for x in 13..19 {
+            cells[LocalPos::new(x, 7, 13).to_index()] = 1;
+        }
+    });
+    p.upsert_chunk_s64(ChunkCoord { x: 0, y: 0, z: 0 }, &row)
+        .unwrap();
+    p.flush_scene_arena(device, queue);
+    // The horizontal view is four centimetres above the turf. Only
+    // protruding blades can contribute above the centre line.
+    p.set_camera_origin(16, 8, 15);
+    p.set_camera_offset(0.0, 0.04, 0.0);
+    p.set_camera_angles(0.0, 0.0);
+    p.set_camera_fov_degrees(60.0);
+    p.set_sun_direction(0.0, 1.0, 0.0);
+    p.set_atmosphere(PlanetAtmosphereConfig {
+        planet_center_m: [16, -1, 8],
+        planet_radius_m: 8.0,
+        ..PlanetAtmosphereConfig::airless()
+    });
+    let reference = ReferenceRenderer::new(device);
+    let config = ReferenceConfig::default()
+        .with_resolution(96, 64)
+        .with_spp(4)
+        .with_max_bounces(1);
+    // The roots have z/y = 5/8, while the cell above has z/y = 5/9.
+    let boundary = f64::midpoint(5.0 / 8.0, 5.0 / 9.0);
+    let [wet, split, dry] = [0.0, boundary, 1.0].map(|cut| {
+        let map = PlanetSurfaceMap::from_sampler(|[_, y, z]| PlanetSurfaceSample {
+            albedo: [0.14; 3],
+            elevation_m: 0.0,
+            senescence: f32::from(z < y * cut),
+        });
+        p.upload_planet_surface(queue, &map);
+        p.reset_temporal_history();
+        let (w, _, live) = p.render_and_readback_hdr_shaded(device, queue);
+        let traced = reference
+            .render_presenter_scene(device, queue, &p, &config)
+            .unwrap();
+        [
+            mean_rgb_region(&live, w, 16, 80, 28, 32),
+            mean_rgb_region(&traced.pixels, w, 16, 80, 28, 32),
+        ]
+    });
+    for i in 0..2 {
+        let contrast = dry[i][0] - wet[i][0];
+        assert!(contrast > 0.01, "wet {wet:?}, dry {dry:?}");
+        assert!(
+            (split[i][0] - wet[i][0]).abs() < 0.05 * contrast,
+            "wet {wet:?}, boundary {split:?}, dry {dry:?}"
+        );
+    }
+}
+
+#[test]
 fn grass_grows_only_on_the_outward_face_across_both_z_poles() {
     let gpu = shared_test_gpu();
     // Unit emission isolates albedo even on the unlit underside.

@@ -22,6 +22,18 @@ struct MaterialGpu {
 }
 
 @group(0) @binding(15) var<storage, read> material_palette: array<MaterialGpu>;
+@group(0) @binding(22) var grass_senescence: texture_cube<f32>;
+
+// The cube covers the whole sphere, including the soil beneath the canopy.
+// Read it only for turf and only after this planet's maps have arrived.
+fn terrain_albedo(id: u32, radial: vec3<f32>, filtering: sampler) -> vec3<f32> {
+    let base = material_albedo_of(id);
+    if (material_surface_class(id) == 3u && (params.scene_flags & SCENE_SURFACE_MAP) != 0u) {
+        let cured = textureSampleLevel(grass_senescence, filtering, radial, 0.0).r;
+        return mix(base, params.turf.rgb, cured);
+    }
+    return base;
+}
 
 /// Palette entry for a material id, clamped to the uploaded range so an id the
 /// palette does not cover shades as empty rather than reading out of bounds.

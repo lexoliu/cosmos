@@ -237,7 +237,7 @@ fn trace_water_paths(relative: vec3<f32>, outward: vec3<f32>, up: vec3<f32>,
                 }
                 radiance += ray.weight * shade_water_bed(hit, start, dir, local_up, visibility, beam, sunlight, bed, false);
             } else if (hit.hit) {
-                let albedo = bounce_color(hit, pos, hit.normal);
+                let albedo = bounce_color(hit, pos, hit.normal, linear_sampler);
                 let background = Surface(albedo, material_roughness_of(hit.material), hit.normal);
                 radiance += ray.weight * exterior_radiance(hit, pos, dir, background, IOR_AIR);
             } else {

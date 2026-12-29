@@ -205,7 +205,7 @@ fn reflected_daylight(origin: vec3<f32>, dir: vec3<f32>, up: vec3<f32>) -> vec3<
     if (!any(vis > vec3<f32>(0.0))) {
         return vec3<f32>(0.0);
     }
-    let albedo = bounce_color(hit, pos, n);
+    let albedo = bounce_color(hit, pos, n, linear_sampler);
     let diffuse = diffuse_reflectance(hit.material, albedo);
     return diffuse * light_table.sun_radiance_power.rgb * vis
         * (dot(n, sun) * cloud_visibility(pos, sun) / RESTIR_PI);
@@ -273,7 +273,7 @@ fn eval_bounce_radiance(
 ) -> vec3<f32> {
     let material = hit.material;
     let submerged = (params.scene_flags & SCENE_SUBMERGED) != 0u;
-    var hit_albedo = bounce_color(hit, x_s, n_s);
+    var hit_albedo = bounce_color(hit, x_s, n_s, linear_sampler);
     if (submerged && granular_surface(material_surface_class(material))) {
         hit_albedo = saturated_albedo(hit_albedo);
     }

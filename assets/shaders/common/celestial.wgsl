@@ -384,10 +384,10 @@ fn ground_light(hit_p: vec3<f32>, view: vec3<f32>, plant: u32, sun: vec3<f32>, d
             albedo = textureSampleLevel(planet_surface, linear_sampler, up, 0.0).rgb;
         }
         if (uv.z > 0.0) {
-            var local = material_albedo_of(cell.ground);
+            var local = terrain_albedo(cell.ground, up, linear_sampler);
             // Mean of the shaded root mat and tips in filtered_albedo.
             if (material_surface_class(cell.ground) == 3u) {
-                local *= 0.71;
+                local *= params.turf.w;
             }
             albedo = mix(albedo, local, uv.z);
         }

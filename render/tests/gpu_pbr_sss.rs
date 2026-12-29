@@ -938,6 +938,106 @@ fn zero_enable_f16_and_zero_allocation_drs_with_pbr_sss() {
     );
 }
 
+fn leaf_layer(builder: &mut S64Builder, x0: u8, y0: u8, z: u8) -> S64 {
+    build_chunk_s64(builder, |grid| {
+        for y in y0..y0 + 20 {
+            for x in x0..x0 + 20 {
+                grid[LocalPos::new(x, y, z).to_index()] = 1;
+            }
+        }
+    })
+}
+
+fn bundled_materials() -> MaterialRegistry {
+    MaterialRegistry::from_toml_str(include_str!("../../assets/materials.toml"))
+        .expect("parse bundled materials")
+}
+
+#[test]
+fn matching_leaf_pigments_resolve_different_shapes_only_up_close() {
+    fn relative_error<const N: usize>(before: &[[f32; N]], after: &[[f32; N]]) -> f32 {
+        let mut delta = 0.0;
+        let mut energy = 0.0;
+        for (left, right) in before.iter().zip(after) {
+            let l = luminance([left[0], left[1], left[2]]);
+            let r = luminance([right[0], right[1], right[2]]);
+            delta += (l - r).abs();
+            energy += l;
+        }
+        delta / energy
+    }
+    let registry = bundled_materials();
+    let palette = build_material_palette(&registry);
+    let lookup = |name| palette[usize::from(registry.id_of(name).unwrap())];
+    let broad = lookup("leaves");
+    // Isolate the surface pattern. Real needles also have different
+    // pigments, transmission and opacity, even at a distance.
+    let mut needles = broad;
+    needles.subsurface_color_pad[3] = lookup("frost_needles").subsurface_color_pad[3];
+    let wall = leaf_layer(&mut S64Builder::new(), 6, 6, 14);
+    let gpu = shared_test_gpu();
+    let (device, queue) = (&gpu.device, &gpu.queue);
+    let mut p = ComputePresenter::new(device, wgpu::TextureFormat::Rgba16Float, 64, 64);
+    p.upsert_chunk_s64(ChunkCoord { x: 0, y: 0, z: 0 }, &wall)
+        .unwrap();
+    p.flush_scene_arena(device, queue);
+    p.set_temporal_upscaling_enabled(false);
+    p.set_camera_angles(0.0, 0.0);
+    p.set_camera_fov_degrees(60.0);
+    p.set_sun_direction(0.5, 0.5, std::f32::consts::FRAC_1_SQRT_2);
+    let reference = ReferenceRenderer::new(device);
+    let config = ReferenceConfig::default()
+        .with_resolution(64, 64)
+        .with_spp(1)
+        .with_max_bounces(0);
+    // Look at the same leaf cluster. A pixel spans 4.5 mm on its
+    // front face at 25 cm, and more than a whole cluster at 7.25 m.
+    for z in [15, 22] {
+        p.set_camera_origin(17, 15, z);
+        p.set_camera_offset(0.5, 0.5, 0.25);
+        // Move the centre by ten full canopy periods to change the
+        // dominant gravity axis without changing the leaf coordinates.
+        // Keep the stellar flux fixed and isolate direct light from GI.
+        let mut capture = |leaves, centre| {
+            let mut atmosphere = cosmos_render::PlanetAtmosphereConfig::airless();
+            atmosphere.planet_center_m = centre;
+            p.set_atmosphere(atmosphere);
+            p.upload_material_palette(device, queue, &[MaterialGpu::empty(), leaves]);
+            p.reset_temporal_history();
+            p.set_frame_index(1);
+            let live = p.render_and_readback_di(device, queue).2;
+            let traced = reference
+                .render_presenter_scene(device, queue, &p, &config)
+                .unwrap();
+            (live, traced.pixels)
+        };
+        let a = capture(broad, [0, -5120, 0]);
+        let b = capture(needles, [0, -5120, 0]);
+        if z == 15 {
+            let moved = capture(broad, [-5120, 0, 0]);
+            for error in [
+                relative_error(&a.0, &moved.0),
+                relative_error(&a.1, &moved.1),
+            ] {
+                assert!(
+                    error < 0.001,
+                    "leaf pattern rotated across the tile: {error}"
+                );
+            }
+        }
+        for (path, error) in [
+            ("live", relative_error(&a.0, &b.0)),
+            ("reference", relative_error(&a.1, &b.1)),
+        ] {
+            if z == 15 {
+                assert!(error > 0.01, "{path} lost the needle pattern: {error}");
+            } else {
+                assert!(error < 0.001, "{path} aliased unresolved needles: {error}");
+            }
+        }
+    }
+}
+
 const fn porous_leaves() -> MaterialGpu {
     let mut leaves = translucent_material(
         [0.16, 0.42, 0.12],
@@ -989,16 +1089,7 @@ fn detached_leaves_keep_their_gaps_and_lighting_in_motion() {
     p.set_time_s(1.35);
     let coord = ChunkCoord { x: 0, y: 0, z: 0 };
     let mut builder = S64Builder::new();
-    let layer = |builder: &mut S64Builder, x0: u8, y0: u8, z: u8| {
-        build_chunk_s64(builder, |grid| {
-            for y in y0..y0 + 20 {
-                for x in x0..x0 + 20 {
-                    grid[LocalPos::new(x, y, z).to_index()] = 1;
-                }
-            }
-        })
-    };
-    p.upsert_chunk_s64(coord, &layer(&mut builder, 6, 6, 14))
+    p.upsert_chunk_s64(coord, &leaf_layer(&mut builder, 6, 6, 14))
         .unwrap();
     p.flush_scene_arena(device, queue);
     let reference = ReferenceRenderer::new(device);
@@ -1028,7 +1119,7 @@ fn detached_leaves_keep_their_gaps_and_lighting_in_motion() {
         1,
         pose(0.0),
         DYNAMIC_BODY_DEFAULT_FLAGS,
-        [(coord, layer(&mut builder, 0, 0, 0))],
+        [(coord, leaf_layer(&mut builder, 0, 0, 0))],
     )
     .unwrap();
     for (y, offset, dy) in [(16, 0.5, 0.0), (15, 0.125, -1.375)] {
@@ -1245,13 +1336,7 @@ fn porous_foliage_transparency_dappled_shadows_and_wind_sway() {
 
     // 3. Direct see-through porosity test: a 1-voxel-thick leaf wall reveals both
     //    green leaf clusters and open sky pixels (zero alpha in shaded HDR buffer).
-    let wall_chunk = build_chunk_s64(&mut builder, |voxels| {
-        for y in 6..26u8 {
-            for x in 6..26u8 {
-                voxels[LocalPos::new(x, y, 14).to_index()] = 1;
-            }
-        }
-    });
+    let wall_chunk = leaf_layer(&mut builder, 6, 6, 14);
     presenter.scene_arena_mut().clear();
     presenter
         .upsert_chunk_s64(ChunkCoord { x: 0, y: 0, z: 0 }, &wall_chunk)
@@ -1832,11 +1917,7 @@ fn dump_all_block_textures_gallery() {
         std::env::var("COSMOS_TEXTURE_GALLERY_DIR").expect("set COSMOS_TEXTURE_GALLERY_DIR");
     std::fs::create_dir_all(&out_dir).expect("create gallery output dir");
 
-    let registry = MaterialRegistry::from_toml_str(include_str!(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../assets/materials.toml"
-    )))
-    .expect("parse bundled materials");
+    let registry = bundled_materials();
     let palette = build_material_palette(&registry);
     let mat = |name: &str| registry.id_of(name).expect("material exists");
 

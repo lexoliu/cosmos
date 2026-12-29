@@ -671,7 +671,7 @@ fn evaluate_grass_turf_surface(
         let fibre = value_noise_2d_grad((ff.uv - bend * meadow_flex(h)) * 32.0);
         let green = base_albedo * mix(vec3<f32>(0.32, 0.42, 0.26), vec3<f32>(1.68, 1.57, 0.91), tip);
         let gold = smoothstep(0.63, 0.94, meadow_macro) * smoothstep(0.25, 0.82, fibre.x);
-        let color = mix(green, vec3<f32>(0.31, 0.24, 0.08), gold) * (0.76 + 0.52 * fibre.x);
+        let color = mix(green, params.turf.rgb, gold) * (0.76 + 0.52 * fibre.x);
         let normal = apply_tangent_grad_normal(geom_n, ff.t, ff.b, fibre.yz, 0.52, 0.85);
         return ProceduralSurface(color, mix(0.89, 0.58, tip), normal, tip);
     }
@@ -1368,6 +1368,7 @@ fn foliage_surface(base: vec3<f32>, roughness: f32, needles: bool,
 /// optional normal perturbation for any voxel surface hit.
 fn evaluate_procedural_surface_ex(
     material: u32,
+    base_albedo: vec3<f32>,
     saturation: f32,
     bend: vec2<f32>,
     world_pos: vec3<f32>,
@@ -1375,7 +1376,6 @@ fn evaluate_procedural_surface_ex(
     view_dir: vec3<f32>,
     distance: f32,
 ) -> ProceduralSurface {
-    let base_albedo = material_albedo_of(material);
     let base_roughness = material_roughness_of(material);
     let metallic = material_metallic_of(material);
     let emission = material_emission_of(material);
@@ -1397,7 +1397,7 @@ fn evaluate_procedural_surface_ex(
                                world_pos, geom_n, footprint);
     }
     if (detail_fade <= 1e-3 && surface_class != 6u) {
-        let far_albedo = filtered_albedo(material, world_pos, geom_n);
+        let far_albedo = filtered_albedo(material, base_albedo, world_pos, geom_n);
         return ProceduralSurface(far_albedo, base_roughness, geom_n, 0.5);
     }
 
@@ -1746,33 +1746,62 @@ fn animal_surface(body: DynamicBodyGpu, material: u32, pos: vec3<f32>, face: vec
                              roughness - grain * 0.08, normal, undercoat);
 }
 
+fn terrain_hit(body_index: u32) -> bool {
+    return body_index == SCENE_NO_BODY || dynamic_bodies[body_index].payload_meta.w != 0u;
+}
+
+struct TerrainPoint {
+    voxel: vec3<i32>,
+    offset: vec3<f32>,
+    face: vec3<f32>,
+    view: vec3<f32>,
+}
+
+// Do the subtraction before rounding. A point exactly on a face belongs
+// to the cell one millimetre inside it, even on a detached terrain body.
+fn hit_cell_offset(point: vec3<f32>, face: vec3<f32>) -> vec3<f32> {
+    return floor(point - face * 0.001);
+}
+
+fn scene_grid_point(pos_rel: vec3<f32>) -> vec3<f32> {
+    return pos_rel + vec3<f32>(params.camera_frac_x, params.camera_frac_y, params.camera_frac_z);
+}
+
+fn terrain_point(material: u32, pos_rel: vec3<f32>, geometric: vec3<f32>, v: vec3<f32>,
+                 body_index: u32) -> TerrainPoint {
+    var relative = scene_grid_point(pos_rel);
+    var origin = scene_camera_voxel();
+    var face = geometric;
+    var view = v;
+    if (body_index != SCENE_NO_BODY) {
+        let body = dynamic_bodies[body_index];
+        relative = quat_rotate(body.inv_rotation, pos_rel - body.pos_rel_radius.xyz);
+        face = quat_rotate(body.inv_rotation, geometric);
+        view = quat_rotate(body.inv_rotation, v);
+        origin = terrain_source(body);
+    }
+    // A blade protrudes into the air cell. Step past its tallest tip
+    // to recover the rooting voxel. Only the lookup moves, not the hit.
+    let height = select(0.0, MEADOW_HEIGHT, material_surface_class(material) == 3u);
+    let cell = hit_cell_offset(relative - face * height, face);
+    return TerrainPoint(origin + vec3<i32>(cell), relative - cell, face, view);
+}
+
 // All transport paths use body-local coordinates for moving surfaces.
 fn evaluate_hit(material: u32, pos_rel: vec3<f32>, geometric: vec3<f32>, v: vec3<f32>,
                 distance: f32, body_index: u32, submerged: bool) -> ProceduralSurface {
     var surface: ProceduralSurface;
-    let terrain = body_index == SCENE_NO_BODY || dynamic_bodies[body_index].payload_meta.w != 0u;
-    if (terrain) {
-        let frac = vec3<f32>(params.camera_frac_x, params.camera_frac_y, params.camera_frac_z);
-        var relative = pos_rel + frac;
-        var origin = scene_camera_voxel();
-        var face = geometric;
-        var view = v;
-        if (body_index != SCENE_NO_BODY) {
-            let body = dynamic_bodies[body_index];
-            relative = quat_rotate(body.inv_rotation, pos_rel - body.pos_rel_radius.xyz);
-            face = quat_rotate(body.inv_rotation, geometric);
-            view = quat_rotate(body.inv_rotation, v);
-            origin = terrain_source(body);
-        }
-        // Move a millimetre inside the hit face before choosing the owner.
-        let cell = floor(relative - face * 0.001);
-        let voxel = origin + vec3<i32>(cell);
+    if (terrain_hit(body_index)) {
+        let hit = terrain_point(material, pos_rel, geometric, v, body_index);
+        let voxel = hit.voxel;
+        let face = hit.face;
+        let view = hit.view;
         let r = voxel_radial(voxel);
         var basis = growth_frame(r);
         if (material_is_wood_bark(material) && distance < 64.0) {
             basis = wood_frame(voxel, material, basis, face, body_index);
         }
-        let pos = vec3<f32>(surface_voxel(voxel)) + (relative - cell);
+        let pos = vec3<f32>(surface_voxel(voxel)) + hit.offset;
         var sample_pos = pos;
         var bend = vec2<f32>(0.0);
         let kind = material_surface_class(material);
@@ -1783,11 +1812,10 @@ fn evaluate_hit(material: u32, pos_rel: vec3<f32>, geometric: vec3<f32>, v: vec3
             basis = mat3x3<f32>(vec3<f32>(1.0, 0.0, 0.0),
                                 vec3<f32>(0.0, 1.0, 0.0),
                                 vec3<f32>(0.0, 0.0, 1.0));
-            sample_pos = foliage_point(voxel, relative - cell);
+            sample_pos = foliage_point(voxel, hit.offset);
         } else if (kind == 3u && dot(face, basis[1]) > 0.5
                    && params.wind_strength > 1e-4 && params.time_s > 0.0 && distance < 32.0) {
-            let sway = wind_displacement(pos, normalize(r), params.time_s);
-            bend = (sway * basis).xz;
+            bend = (foliage_wind_offset_at(voxel, params.time_s) * basis).xz;
         }
         var wet = 0.0;
         if (granular_surface(kind)) {
@@ -1795,15 +1823,16 @@ fn evaluate_hit(material: u32, pos_rel: vec3<f32>, geometric: vec3<f32>, v: vec3
                 wet = 1.0;
             } else if (distance < 64.0) {
                 // Wetness is a property of the current shoreline, not the source grid.
-                let point = pos_rel + frac;
-                let owner = floor(point - geometric * 0.001);
+                let point = scene_grid_point(pos_rel);
+                let owner = hit_cell_offset(point, geometric);
                 let local = (point - owner - 0.5) * basis;
                 wet = sediment_saturation(scene_camera_voxel() + vec3<i32>(owner),
                     vec3<i32>(geometric), basis, local, kind)
                     * (1.0 - smoothstep(48.0, 64.0, distance));
             }
         }
-        surface = evaluate_procedural_surface_ex(material, wet, bend, sample_pos * basis,
+        let base = terrain_albedo(material, r, linear_sampler);
+        surface = evaluate_procedural_surface_ex(material, base, wet, bend, sample_pos * basis,
             face * basis, view * basis, distance);
         if (wet > 0.0) {
             surface.albedo = mix(surface.albedo, saturated_albedo(surface.albedo), wet);
@@ -1827,7 +1856,8 @@ fn evaluate_hit(material: u32, pos_rel: vec3<f32>, geometric: vec3<f32>, v: vec3
         if (kind == COAT || kind == WET_TISSUE) {
             surface = animal_surface(body, material, pos, n, view, distance);
         } else {
-            surface = evaluate_procedural_surface_ex(material, 0.0, vec2<f32>(0.0), pos, n, view, distance);
+            surface = evaluate_procedural_surface_ex(material, material_albedo_of(material), 0.0,
+                vec2<f32>(0.0), pos, n, view, distance);
         }
         surface.normal = normalize(quat_rotate(body.rotation, surface.normal));
     }

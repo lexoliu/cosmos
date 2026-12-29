@@ -640,10 +640,14 @@ fn relief_moves_the_horizon_and_surface_data_expires_when_the_planet_changes() {
     // At 100 m above a 2 km sphere the horizon dips 0.31 radians. Raise
     // the eastern plateau by 75 m so its horizon dips just 0.15 radians.
     let map = cosmos_render::PlanetSurfaceMap::from_sampler(|[x, _, _]| {
-        if x > 0.0 {
-            ([0.06, 0.35, 0.06], 75.0)
-        } else {
-            ([0.40, 0.06, 0.06], 0.0)
+        cosmos_render::PlanetSurfaceSample {
+            albedo: if x > 0.0 {
+                [0.06, 0.35, 0.06]
+            } else {
+                [0.40, 0.06, 0.06]
+            },
+            elevation_m: if x > 0.0 { 75.0 } else { 0.0 },
+            senescence: 0.0,
         }
     });
     presenter.upload_planet_surface(q, &map);
@@ -705,7 +709,12 @@ fn regional_canopy_resolves_a_narrow_ridge_and_expires_with_the_planet() {
     presenter.set_camera_angles(0.0, -0.08);
     presenter.set_camera_fov_degrees(60.0);
     presenter.set_sun_direction(0.0, 0.8, 0.6);
-    let globe = cosmos_render::PlanetSurfaceMap::from_sampler(|_| ([0.35, 0.05, 0.05], 0.0));
+    let globe =
+        cosmos_render::PlanetSurfaceMap::from_sampler(|_| cosmos_render::PlanetSurfaceSample {
+            albedo: [0.35, 0.05, 0.05],
+            elevation_m: 0.0,
+            senescence: 0.0,
+        });
     presenter.upload_planet_surface(q, &globe);
     // On this sphere the level horizon dips 0.14 radians. A six-metre
     // band of 19 m crowns 100 m ahead should break the eastern skyline.
@@ -765,6 +774,79 @@ fn regional_canopy_resolves_a_narrow_ridge_and_expires_with_the_planet() {
     let (_, _, bare) = presenter.render_and_readback_hdr_buffer(d, q);
     let switched = mean_rgb(&bare, w, 54, 31, 67, 33);
     assert!(switched[1] < 0.1 * crown[1], "stale region {switched:?}");
+}
+
+#[test]
+fn regional_grass_matches_the_globe_in_wet_and_dry_climates() {
+    use cosmos_core::biome::{PlantLayer, SurfaceColumn};
+    use cosmos_render::{PlanetSurfaceMap, PlanetSurfaceRegion, PlanetSurfaceSample};
+
+    let gpu = shared_test_gpu();
+    let (d, q) = (&gpu.device, &gpu.queue);
+    let mut p = ComputePresenter::new(d, wgpu::TextureFormat::Rgba16Float, 64, 48);
+    let mut palette = water_and_scene_palette();
+    let green = [0.135, 0.215, 0.071];
+    palette[1].albedo_roughness[..3].copy_from_slice(&green);
+    palette[1].subsurface_color_pad[3] = cosmos_render::MATERIAL_FLAG_GRASS_TURF;
+    p.upload_material_palette(d, q, &palette);
+    p.set_temporal_upscaling_enabled(false);
+    let world = PlanetAtmosphereConfig::airless();
+    p.set_camera_origin(0, 20, 0);
+    p.set_camera_offset(0.0, 0.0, 0.0);
+    p.set_camera_angles(0.0, -0.4);
+    p.set_camera_fov_degrees(60.0);
+    p.set_sun_direction(0.0, 1.0, 0.0);
+    let flat = SurfaceColumn {
+        material: 1,
+        elevation_m: 0.0,
+        wood: PlantLayer::default(),
+        leaves: PlantLayer::default(),
+    };
+    let terrain = PlanetSurfaceRegion::new(
+        [[1.0, 0.0, 0.0], [0.0, 0.0, -1.0]],
+        &vec![flat; (PlanetSurfaceRegion::EDGE as usize).pow(2)],
+    );
+    let reference = ReferenceRenderer::new(d);
+    let config = ReferenceConfig::default()
+        .with_resolution(64, 48)
+        .with_spp(1)
+        .with_max_bounces(1);
+    let [wet, dry] = [0.0, 1.0].map(|senescence| {
+        // Replace the global map while the one-metre region is in flight.
+        p.set_atmosphere(PlanetAtmosphereConfig {
+            planet_center_m: [0, -3000, 0],
+            ..world
+        });
+        p.set_atmosphere(world);
+        let map = PlanetSurfaceMap::from_sampler(|_| PlanetSurfaceSample {
+            albedo: PlanetSurfaceSample::turf_albedo(green, senescence),
+            elevation_m: 0.0,
+            senescence,
+        });
+        p.upload_planet_surface(q, &map);
+        let (w, _, global) = p.render_and_readback_hdr_buffer(d, q);
+        p.upload_surface_region(q, &terrain);
+        let (_, _, regional) = p.render_and_readback_hdr_buffer(d, q);
+        let traced = reference.render_presenter_scene(d, q, &p, &config).unwrap();
+        let globe = mean_rgb(&global, w, 16, 20, 48, 32);
+        for sample in [
+            mean_rgb(&regional, w, 16, 20, 48, 32),
+            mean_rgb(&traced.pixels, w, 16, 20, 48, 32),
+        ] {
+            for (a, b) in sample.into_iter().zip(globe) {
+                // Allow one 8-bit step on the dimmest blue channel.
+                assert!(
+                    (a - b).abs() < 0.08 * b,
+                    "regional {sample:?} vs globe {globe:?}"
+                );
+            }
+        }
+        globe
+    });
+    assert!(
+        wet[1] > wet[0] && dry[0] > dry[1],
+        "wet {wet:?} dry {dry:?}"
+    );
 }
 
 #[test]

@@ -130,6 +130,7 @@ pub(crate) struct Params {
     first_liquid_layer: u32,
     sky_filter: [f32; 3],
     surface_gravity_m_s2: f32,
+    turf: [f32; 4],
 }
 
 impl Params {
@@ -141,6 +142,7 @@ impl Params {
     const INTERLEAVED_ROWS: u32 = 16;
     const WIDE_INTERFACE: u32 = 32;
     const MIN_LIGHT_SAMPLES: u32 = 64;
+    const SURFACE_MAP: u32 = 128;
 
     pub(crate) fn for_reference(
         width: u32,
@@ -210,6 +212,7 @@ impl Params {
             // Only index zero is known to be empty without reading it.
             first_liquid_layer: 1,
             sky_filter: [1.0; 3],
+            turf: crate::PlanetSurfaceSample::TURF,
             surface_gravity_m_s2: PlanetAtmosphereConfig::earth_like().surface_gravity_m_s2,
         }
     }
@@ -1204,6 +1207,8 @@ impl GraphPipelines {
                     storage_buffer_entry(13, true),
                     texture_3d_entry(14),
                     storage_buffer_entry(15, true),
+                    texture_cube_entry(22),
+                    sampler_entry(23),
                     storage_buffer_entry(16, true),
                     storage_buffer_entry(17, true),
                     storage_buffer_entry(18, true),
@@ -1236,6 +1241,8 @@ impl GraphPipelines {
                     storage_buffer_entry(13, true),
                     texture_3d_entry(14),
                     storage_buffer_entry(15, true),
+                    texture_cube_entry(22),
+                    sampler_entry(23),
                     storage_buffer_entry(16, true),
                     storage_buffer_entry(17, true),
                     storage_buffer_entry(18, true),
@@ -1329,6 +1336,7 @@ impl GraphPipelines {
                     sampler_entry(20),
                     texture_entry(21, wgpu::TextureSampleType::Float { filterable: true }),
                     storage_buffer_entry(15, true),
+                    texture_cube_entry(22),
                     storage_buffer_entry(16, true),
                     storage_buffer_entry(17, true),
                     storage_buffer_entry(18, true),
@@ -1398,6 +1406,7 @@ impl GraphPipelines {
                 texture_entry(21, wgpu::TextureSampleType::Float { filterable: true }),
                 texture_3d_entry(14),
                 storage_buffer_entry(15, true),
+                texture_cube_entry(22),
                 storage_buffer_entry(16, true),
                 storage_buffer_entry(17, true),
                 storage_buffer_entry(18, true),
@@ -1442,6 +1451,7 @@ impl GraphPipelines {
                 storage_buffer_entry(10, false),
                 texture_entry(21, wgpu::TextureSampleType::Float { filterable: true }),
                 storage_buffer_entry(15, true),
+                texture_cube_entry(22),
                 storage_buffer_entry(16, true),
                 storage_buffer_entry(17, true),
                 storage_buffer_entry(18, true),
@@ -1507,6 +1517,7 @@ impl GraphPipelines {
                 texture_cube_entry(11),
                 texture_3d_filterable_entry(12),
                 storage_buffer_entry(15, true),
+                texture_cube_entry(22),
                 texture_entry(19, wgpu::TextureSampleType::Uint),
                 texture_entry(21, wgpu::TextureSampleType::Float { filterable: true }),
             ],
@@ -2465,6 +2476,9 @@ impl ComputePresenter {
         let air = atmosphere.to_gpu(self.camera_origin, self.camera_offset);
         Params {
             solar: air.sunlight(elevation),
+            scene_flags: (u32::from(self.dynamic_bodies.active_body_count() > 0)
+                * Params::DYNAMIC_BODIES)
+                | (u32::from(self.atmosphere.has_surface_map()) * Params::SURFACE_MAP),
             sky_filter: air.sky_filter(),
             surface_gravity_m_s2: atmosphere.surface_gravity_m_s2,
             time_s: self.time_s,
@@ -2517,6 +2531,7 @@ impl ComputePresenter {
 
     fn build_params(&self) -> Params {
         let jitter = self.current_jitter(self.preset);
+        let scene = self.scene_params(self.render_width, self.render_height, self.exposure);
         Params {
             preset: self.preset,
             frame_index: self.frame_index,
@@ -2548,14 +2563,14 @@ impl ComputePresenter {
             target_voxel_x: self.target_voxel.map_or(0, |v| v[0]),
             target_voxel_y: self.target_voxel.map_or(0, |v| v[1]),
             target_voxel_z: self.target_voxel.map_or(0, |v| v[2]),
-            scene_flags: (u32::from(self.target_voxel.is_some()) * Params::SELECTION)
-                | (u32::from(self.dynamic_bodies.active_body_count() > 0) * Params::DYNAMIC_BODIES)
+            scene_flags: scene.scene_flags
+                | (u32::from(self.target_voxel.is_some()) * Params::SELECTION)
                 | (u32::from(self.submerged) * Params::SUBMERGED)
                 | (u32::from(self.reuse_lighting()) * Params::LIGHTING_HISTORY)
                 | (u32::from(self.interleaved_rows()) * Params::INTERLEAVED_ROWS)
                 | (u32::from(self.wide_interface()) * Params::WIDE_INTERFACE)
                 | (u32::from(self.minimum_light_samples()) * Params::MIN_LIGHT_SAMPLES),
-            ..self.scene_params(self.render_width, self.render_height, self.exposure)
+            ..scene
         }
     }
 

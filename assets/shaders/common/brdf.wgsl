@@ -23,11 +23,11 @@ fn rooted_soil(height: f32) -> vec3<f32> {
 
 // Secondary rays integrate over a wider footprint. Retain the low-frequency
 // colour field without resolving individual pores or parallax.
-fn filtered_albedo(material: u32, pos: vec3<f32>, n: vec3<f32>) -> vec3<f32> {
+fn filtered_albedo(material: u32, base: vec3<f32>, pos: vec3<f32>, n: vec3<f32>) -> vec3<f32> {
     let variation = value_noise_3d(pos * 0.14) * 2.0 - 1.0;
     let amplitude = mix(0.04, 0.16, material_roughness_of(material))
         * (1.0 - material_metallic_of(material) * 0.8);
-    var color = material_albedo_of(material);
+    var color = base;
     if (material_surface_class(material) == 3u) {
         if (n.y < 0.5) {
             let height = select(fract(pos.y), 0.0, n.y < -0.5);
@@ -49,7 +49,7 @@ fn foliage_tint(base: vec3<f32>, p: vec3<f32>, footprint: f32) -> vec4<f32> {
     return vec4<f32>(tint, tips);
 }
 
-fn bounce_color(hit: RayHit, pos: vec3<f32>, n: vec3<f32>) -> vec3<f32> {
+fn bounce_color(hit: RayHit, pos: vec3<f32>, n: vec3<f32>, filtering: sampler) -> vec3<f32> {
     let material = hit.material;
     var voxel = hit.voxel;
     var offset = pos - vec3<f32>(voxel);
@@ -59,7 +59,8 @@ fn bounce_color(hit: RayHit, pos: vec3<f32>, n: vec3<f32>) -> vec3<f32> {
         let local = quat_rotate(body.inv_rotation, pos - scene_camera_origin() - body.pos_rel_radius.xyz);
         face = quat_rotate(body.inv_rotation, n);
         if (body.payload_meta.w == 0u) {
-            return coat_color(material, filtered_albedo(material, local, face), body.grid_dims_flags.w);
+            let color = filtered_albedo(material, material_albedo_of(material), local, face);
+            return coat_color(material, color, body.grid_dims_flags.w);
         }
         offset = local - vec3<f32>(voxel);
         voxel += terrain_source(body);
@@ -71,9 +72,10 @@ fn bounce_color(hit: RayHit, pos: vec3<f32>, n: vec3<f32>) -> vec3<f32> {
         let footprint = max(1.0 / f32(FOLIAGE_SUB_RES), 2.0 * pixel_radius_m(hit.distance));
         return foliage_tint(material_albedo_of(material), point, footprint).rgb;
     }
-    let basis = growth_frame(voxel_radial(voxel));
+    let r = voxel_radial(voxel);
+    let basis = growth_frame(r);
     let point = vec3<f32>(surface_voxel(voxel)) + offset;
-    return filtered_albedo(material, point * basis, face * basis);
+    return filtered_albedo(material, terrain_albedo(material, r, filtering), point * basis, face * basis);
 }
 
 // Diffuse energy remaining after the hemispherical Fresnel return.

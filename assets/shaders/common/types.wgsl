@@ -81,6 +81,8 @@ struct Params {
     first_liquid_layer: u32,
     sky_filter: vec3<f32>,
     surface_gravity_m_s2: f32,
+    // Linear straw reflectance and mean turf shading at the horizon.
+    turf: vec4<f32>,
 }
 
 // Shared with the host's Params.
@@ -91,6 +93,7 @@ const SCENE_LIGHTING_HISTORY = 8u;
 const SCENE_INTERLEAVED_ROWS = 16u;
 const SCENE_WIDE_INTERFACE = 32u;
 const SCENE_MIN_LIGHT_SAMPLES = 64u;
+const SCENE_SURFACE_MAP = 128u;
 
 /// Dynamic `VoxelBody` motion region for body-relative motion vector emission.
 /// Mirrors `BodyMotionRegion` in `render/src/drs.rs`.

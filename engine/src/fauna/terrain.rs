@@ -248,8 +248,11 @@ impl<Occupied: Fn(WorldPos) -> bool> HabitatTerrain<'_, Occupied> {
                 let vertical = self.planet.surface_up(from);
                 let (dx, dz) = vertical.surface_delta(from, pos);
                 let flat = vertical.surface_offset(from, dx, 0, dz);
+                // The walker's marker disappears on the first step. A route
+                // that climbs back onto it would lose its footing on every replan.
                 if (dx == 0 && dz == 0)
                     || super::squared_dist_i64(flat, pos) > 1
+                    || self.planet.habitat_offset(pos, 0, -1, 0) == origin
                     || !self.can_occupy(def, pos, true)
                 {
                     return false;

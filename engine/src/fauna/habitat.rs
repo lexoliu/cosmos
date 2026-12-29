@@ -1,6 +1,6 @@
 //! Local perception and behaviour for the active habitat in each authoritative game mode.
 
-use std::num::NonZeroU32;
+use std::num::{NonZeroU32, NonZeroU64};
 
 use cosmos_core::actor::ActorPose;
 use cosmos_core::coord::WorldPos;
@@ -284,6 +284,26 @@ pub fn leap_clearance_m(def: &CreatureDef) -> f64 {
     f64::from(def.senses.eye_height_m) / 6.0
 }
 
+// Turning away from danger takes it out of sight. Remember where to run,
+// without following a player the animal can no longer see or hear.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Retreat {
+    destination: WorldPos,
+    strides: NonZeroU64,
+}
+
+impl Retreat {
+    fn toward(ctx: &BehaviourContext, destination: WorldPos) -> Option<Self> {
+        // One opportunity per metre of the unobstructed cardinal route.
+        let (east, north) = ctx.up.surface_delta(ctx.position, destination);
+        let strides = NonZeroU64::new(east.unsigned_abs() + north.unsigned_abs())?;
+        Some(Self {
+            destination,
+            strides,
+        })
+    }
+}
+
 /// Persistent drives plus short-lived reactions between perception updates.
 #[derive(Debug, Default, Clone, Copy, PartialEq)]
 pub struct HabitatState {
@@ -293,6 +313,7 @@ pub struct HabitatState {
     pub patrol_index: usize,
     threatened: bool,
     rally: Option<WorldPos>,
+    retreat: Option<Retreat>,
     resting: bool,
     next_strike: u64,
     landing_tick: u64,
@@ -307,6 +328,17 @@ impl HabitatState {
             patrol_index,
             ..Self::default()
         }
+    }
+
+    fn pending_destination(&mut self, ctx: &BehaviourContext, urgent: bool) -> Option<WorldPos> {
+        // Direct perception supersedes both an ally's call and an earlier escape.
+        let rally = self.rally.take().filter(|_| !urgent);
+        self.retreat = self.retreat.filter(|run| {
+            !urgent
+                && rally.is_none()
+                && ctx.up.surface_delta(ctx.position, run.destination) != (0, 0)
+        });
+        rally.or_else(|| self.retreat.map(|run| run.destination))
     }
 
     /// Advance the actor and its occupancy together, returning the two
@@ -341,6 +373,13 @@ impl HabitatState {
     ) -> Option<WorldPos> {
         if tick < self.landing_tick {
             return None;
+        }
+        // A blocked route costs a stride too. Time in flight does not.
+        if let Some(retreat) = self.retreat.take()
+            && retreat.destination == target
+        {
+            self.retreat = NonZeroU64::new(retreat.strides.get() - 1)
+                .map(|strides| Retreat { strides, ..retreat });
         }
         let next = terrain.next_step(def, origin, target)?;
         if matches!(
@@ -457,14 +496,11 @@ impl HabitatStep {
     }
 
     fn resolve(&mut self, ctx: &BehaviourContext, actor: &HabitatActor<'_>, env: &HabitatTick<'_>) {
-        self.state.threatened =
-            ctx.sight.visible || ctx.hearing.heard || ctx.photophobic_discomfort;
         let urgent = ctx.sight.visible || ctx.hearing.heard;
-        if let Some(source) = self.state.rally.take()
-            && !urgent
-        {
+        self.state.threatened = urgent || ctx.photophobic_discomfort;
+        if let Some(destination) = self.state.pending_destination(ctx, urgent) {
             self.state.resting = false;
-            self.destination = Some(source);
+            self.destination = Some(destination);
             return;
         }
         // Keep resting until recovered, or wake immediately when disturbed.
@@ -478,9 +514,14 @@ impl HabitatStep {
         }
         for intent in &ctx.intents {
             match *intent {
-                BehaviourIntent::MoveTo { destination, .. }
-                | BehaviourIntent::FleeFrom { destination, .. } => {
+                BehaviourIntent::MoveTo { destination, .. } => {
                     self.destination.get_or_insert(destination);
+                }
+                BehaviourIntent::FleeFrom { destination, .. } => {
+                    if self.destination.is_none() {
+                        self.destination = Some(destination);
+                        self.state.retreat = Retreat::toward(ctx, destination);
+                    }
                 }
                 BehaviourIntent::Hide { cover_pos } => {
                     let below = ctx.home_up.surface_offset(cover_pos, 0, -1, 0);

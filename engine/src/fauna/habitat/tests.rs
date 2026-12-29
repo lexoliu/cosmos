@@ -262,6 +262,87 @@ fn rest_yields_to_danger_and_liquid_water_quenches_thirst() {
 }
 
 #[test]
+fn turning_away_does_not_send_a_fleeing_animal_back_to_the_player() {
+    use cosmos_core::creature::creature_display_material_runtime;
+
+    let creatures = assets::creatures();
+    for species in ["wolf", "boar"] {
+        let def = creatures.get_by_name(species).unwrap();
+        let mut env = Habitat::new("start");
+        for z in -8..=0 {
+            env.solid(Direction::PosY.surface_offset(ORIGIN, 0, -1, z), "grass");
+        }
+        let mut animal = actor(def, 1, ORIGIN);
+        let marker = creature_display_material_runtime(def, env.planet.surface_material);
+        terrain::occupy(&mut env.world, ORIGIN, marker, def, &env.materials);
+        let mut state = HabitatState::default();
+        let observer = player(offset(0, 3));
+        let mut steps = 0;
+        for tick in 1..=40 {
+            let step = env
+                .step(tick, 20, &[observer], &[(animal, state)])
+                .remove(0);
+            state = step.state;
+            if !step.due {
+                continue;
+            }
+            let goal = step.destination.unwrap();
+            assert_eq!(goal, offset(0, -8));
+            state
+                .stride(
+                    &mut env.terrain(),
+                    tick,
+                    def,
+                    &mut animal.pose,
+                    marker,
+                    goal,
+                )
+                .unwrap();
+            steps += 1;
+            assert_eq!(animal.pose.position, offset(0, -steps));
+            assert_eq!(animal.pose.facing, Direction::NegZ);
+            if animal.pose.position == goal {
+                break;
+            }
+        }
+        assert_eq!(steps, 8);
+        assert!(state.retreat.is_none());
+    }
+}
+
+#[test]
+fn a_new_threat_redirects_a_retreat_and_a_blocked_route_expires() {
+    let creatures = assets::creatures();
+    let def = creatures.get_by_name("boar").unwrap();
+    let boar = actor(def, 1, ORIGIN);
+    let mut env = Habitat::new("start");
+    let first = env
+        .step(
+            1,
+            20,
+            &[player(offset(0, 3))],
+            &[(boar, HabitatState::default())],
+        )
+        .remove(0);
+    assert_eq!(first.destination, Some(offset(0, -8)));
+    // The player steps behind the boar, outside its field of view.
+    let alert = env
+        .step(5, 20, &[player(offset(0, -3))], &[(boar, first.state)])
+        .remove(0);
+    assert_eq!(alert.destination, Some(offset(0, 8)));
+    let mut state = alert.state;
+    // No floor here. The boar must give up even when no stride succeeds.
+    for tick in (5..=33).step_by(4) {
+        assert!(state.retreat.is_some());
+        assert_eq!(
+            state.stride_target(&mut env.terrain(), tick, def, ORIGIN, offset(0, 8)),
+            None
+        );
+    }
+    assert!(state.retreat.is_none());
+}
+
+#[test]
 fn pack_hunts_when_hungry_and_cannot_bite_through_cover_or_on_every_stride() {
     let creatures = assets::creatures();
     let wolf = actor(creatures.get_by_name("wolf").unwrap(), 1, ORIGIN);
@@ -480,6 +561,34 @@ fn walkers_detour_around_trunks_and_follow_the_surface_to_a_waypoint() {
     assert_eq!(current, at(5, -1, 0));
     assert_eq!(env.terrain().next_step(def, current, goal), None);
     assert_eq!(env.world.voxels().len(), resident);
+}
+
+#[test]
+fn a_walker_cannot_use_its_own_marker_as_a_step() {
+    let mut env = Habitat::new("start");
+    let animals = assets::creatures();
+    let def = animals.get_by_name("wolf").unwrap();
+    let at = |x, y| Direction::PosY.surface_offset(ORIGIN, x, y, 0);
+    // The ledge is two metres high. Turning back from the flat cell on
+    // the left must not reveal a one-metre stair under the walker.
+    for x in [-1, 0] {
+        env.solid(at(x, -1), "grass");
+    }
+    for y in -1..=1 {
+        env.solid(at(1, y), "stone");
+    }
+    let marker =
+        cosmos_core::creature::creature_display_material_runtime(def, env.planet.surface_material);
+    terrain::occupy(&mut env.world, ORIGIN, marker, def, &env.materials);
+    let goal = at(1, 2);
+    assert_eq!(env.terrain().next_step(def, ORIGIN, goal), None);
+    // A real block at the same position does support the approach.
+    terrain::vacate(&mut env.world, ORIGIN, marker);
+    env.solid(ORIGIN, "stone");
+    assert_eq!(
+        env.terrain().next_step(def, at(-1, 0), goal),
+        Some(at(0, 1))
+    );
 }
 
 #[test]

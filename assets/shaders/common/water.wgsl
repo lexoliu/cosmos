@@ -137,12 +137,23 @@ fn wave_footprint(relative: vec3<f32>, up: vec3<f32>, incident: vec3<f32>) -> f3
     return width / max(abs(dot(incident, up)), 0.08);
 }
 
-fn water_interface(relative: vec3<f32>, face: vec3<f32>, up: vec3<f32>, incident: vec3<f32>) -> WaterInterface {
+fn voxel_behind_interface(relative: vec3<f32>, face: vec3<f32>) -> vec3<i32> {
+    let eye = vec3<f32>(params.camera_frac_x, params.camera_frac_y, params.camera_frac_z);
+    return scene_camera_voxel() + vec3<i32>(floor(offset_interface(eye + relative, -face)));
+}
+
+fn water_interface(relative: vec3<f32>, face: vec3<f32>, up: vec3<f32>,
+                   incident: vec3<f32>, leaving: bool) -> WaterInterface {
     let roughness = material_roughness_of(params.water_material_id);
     // The calm-water intercept of the Cox–Munk mean-square slope model.
     var variance = 0.003;
     var normal = face;
-    if (abs(dot(face, up)) > 0.5) {
+    // Use the same integer column and tie order as liquid_interval. Near a
+    // diagonal two faces can be within 60 degrees of the radial vertical,
+    // but only the top of the water column carries gravity waves.
+    let outward = select(face, -face, leaving);
+    let column = voxel_behind_interface(relative, outward);
+    if (all(outward == growth_frame(voxel_radial(column))[1])) {
         let p = relative - atmo.planet_center_radius.xyz;
         let wind = atmo.wind_and_flags.xyz;
         let tangent_wind = wind - up * dot(wind, up);
@@ -157,13 +168,20 @@ fn water_interface(relative: vec3<f32>, face: vec3<f32>, up: vec3<f32>, incident
             let filter_weight = 1.0 - smoothstep(1.570796327, 3.141592654, wave.k * footprint);
             grad += axis * (slope * filter_weight);
         }
-        normal = normalize(up - (grad - up * dot(grad, up)));
+        let wave = normalize(up - (grad - up * dot(grad, up)));
+        // A steep step can mask a tilted wave. Orient the slope to the
+        // incident medium, then test the outgoing lobes against the mesh.
+        // Entry bends towards the normal. Exit can bend back into the water.
+        normal = dielectric_normal(incident, face, select(wave, -wave, leaving));
+        if (leaving && dot(refract(incident, normal, IOR_WATER / IOR_AIR), face) > 0.0) {
+            normal = face;
+        }
     }
     // Match the median slope of the unresolved Gaussian field to GGX
     // (alpha² = ln(2) * variance), then add the material's micro-roughness.
     let alpha = roughness * roughness;
     let filtered = sqrt(sqrt(alpha * alpha + 0.69314718 * variance));
-    return WaterInterface(select(normal, -normal, dot(normal, incident) > 0.0), filtered);
+    return WaterInterface(normal, filtered);
 }
 
 /// Exact unpolarized dielectric Fresnel reflectance for `n1 -> n2`.
@@ -324,7 +342,7 @@ fn medium_ior(medium: u32) -> f32 {
 
 // The procedural micro-normal shapes the entry lobe, but cannot send a
 // reflected ray into the solid or turn the face away at grazing incidence.
-fn crystal_normal(view: vec3<f32>, geometric: vec3<f32>, finish: vec3<f32>) -> vec3<f32> {
+fn dielectric_normal(view: vec3<f32>, geometric: vec3<f32>, finish: vec3<f32>) -> vec3<f32> {
     return select(geometric, finish, dot(view, finish) < 0.0
         && dot(reflect(view, finish), geometric) > 0.0);
 }

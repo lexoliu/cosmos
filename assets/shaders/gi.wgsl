@@ -217,7 +217,7 @@ fn gi_water_exit(point: vec3<f32>, geometric: vec3<f32>, dir: vec3<f32>, materia
                  up: vec3<f32>, draw: f32) -> vec4<f32> {
     var face = geometric;
     if (material == 0u) {
-        face = water_interface(point - camera_origin(), geometric, up, dir).normal;
+        face = water_interface(point - camera_origin(), geometric, up, dir, true).normal;
     }
     let ior = medium_ior(material);
     let f = fresnel_dielectric_exact(dot(-dir, face), IOR_WATER, ior);

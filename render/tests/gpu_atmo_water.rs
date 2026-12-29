@@ -1779,6 +1779,99 @@ fn wind_focuses_sunlight_on_an_open_bed_but_not_under_an_ice_lid() {
 }
 
 #[test]
+fn water_steps_transmit_through_an_air_gap_in_both_renderers() {
+    let gpu = shared_test_gpu();
+    let (d, q) = (&gpu.device, &gpu.queue);
+    let (mut presenter, layers) = layered_water(&gpu);
+    presenter.set_water_material_id(5);
+    presenter.set_camera_offset(0.5, 0.5, 0.5);
+    presenter.set_camera_angles(0.0, 0.0);
+    presenter.set_camera_fov_degrees(60.0);
+    // The site's vertical has a 3/5 projection onto the side of the
+    // step. The top of the partial layer still follows the Y face.
+    presenter.set_atmosphere(PlanetAtmosphereConfig {
+        planet_center_m: [0, -4_000, -3_000],
+        ..PlanetAtmosphereConfig::earth_like()
+    });
+    let reference = ReferenceRenderer::new(d);
+    let config = cosmos_render::ReferenceConfig::default()
+        .with_resolution(64, 64)
+        .with_spp(8)
+        .with_max_bounces(5);
+
+    // Look along -Z, through a full column, across a lower step, then
+    // through a second column to a lamp. Both banks mask the sky.
+    let mut sample = |eye, second, lamp| {
+        let mut cells = [0; CHUNK_VOLUME];
+        for (index, id) in cells.iter_mut().enumerate() {
+            let pos = LocalPos::from_index(index);
+            *id = if pos.y != 16 || pos.z > 15 {
+                2
+            } else if pos.z == lamp {
+                3
+            } else if pos.z == 14 || (lamp..=second).contains(&pos.z) {
+                5
+            } else if pos.z < 14 {
+                layers.material(64)
+            } else {
+                0
+            };
+        }
+        let chunk = S64Builder::new().build_for_chunk_material(&cells);
+        presenter
+            .upsert_chunk_s64(ChunkCoord { x: 0, y: 0, z: 0 }, &chunk)
+            .unwrap();
+        presenter.flush_scene_arena(d, q);
+        presenter.set_camera_origin(16, 16, eye);
+        presenter.reset_temporal_history();
+        let (width, height, live) = presenter.render_and_readback_hdr_buffer(d, q);
+        let traced = reference
+            .render_presenter_scene(d, q, &presenter, &config)
+            .unwrap();
+        assert!(traced.all_finite());
+        let pick = read_probe(&mut presenter, &gpu);
+        assert_eq!((pick.material, pick.hit_z), (3, i32::from(lamp)));
+        // At 60 degrees the central four rows clear the low step.
+        let centre = (width / 2 - 2, height / 2 - 2, width / 2 + 2, height / 2 + 2);
+        [
+            mean_rgb(&live, width, centre.0, centre.1, centre.2, centre.3),
+            mean_rgb(
+                &traced.pixels,
+                width,
+                centre.0,
+                centre.1,
+                centre.2,
+                centre.3,
+            ),
+        ]
+    };
+    for eye in [14, 15] {
+        let near = sample(eye, 12, 11);
+        let gap = sample(eye, 11, 10);
+        let deep = sample(eye, 12, 10);
+        for pair in [near, gap, deep] {
+            for (live, traced) in pair[0].into_iter().zip(pair[1]) {
+                assert!(
+                    live > 0.5 && (live - traced).abs() < 0.1 * traced,
+                    "eye {eye}: {pair:?}"
+                );
+            }
+        }
+        for ((base, air), extra) in near.into_iter().zip(gap).zip(deep) {
+            // One extra metre of air leaves the spectrum intact. One
+            // metre of water attenuates red much more strongly than blue.
+            for (a, b) in base.into_iter().zip(air) {
+                assert!((a - b).abs() < 0.05 * a, "eye {eye}: {base:?} vs {air:?}");
+            }
+            assert!(
+                extra[0] < base[0] * 0.8 && extra[2] > base[2] * 0.8,
+                "eye {eye}: {base:?} vs {extra:?}"
+            );
+        }
+    }
+}
+
+#[test]
 fn partial_water_refracts_only_below_the_free_surface() {
     let gpu = shared_test_gpu();
     let (d, q) = (&gpu.device, &gpu.queue);

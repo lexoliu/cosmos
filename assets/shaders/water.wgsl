@@ -121,28 +121,6 @@ fn shade_water_bed(
     return (direct + ambient + emission) * volume.transmission + volume.scatter;
 }
 
-/// Evaluate an above-water ray (used for both surface reflection and underwater
-/// Snell's window refraction): traces the S64 scene (including porous foliage,
-/// overhangs, cliffs, and dynamic bodies) before falling back to the physical
-/// radial sky.
-fn trace_water_above_surface(
-    entry_pos: vec3<f32>,
-    ray_dir: vec3<f32>,
-    out_normal: vec3<f32>,
-    r_hat: vec3<f32>,
-    transmit_sun: bool,
-) -> vec3<f32> {
-    let start = offset_interface(entry_pos, out_normal);
-    let hit = trace_scene(start, ray_dir, 96.0);
-    if (!hit.hit) {
-        return water_sky_sample(ray_dir, r_hat, transmit_sun);
-    }
-    let hit_pos = start + ray_dir * hit.distance;
-    let albedo = bounce_color(hit, hit_pos, hit.normal);
-    let background = Surface(albedo, material_roughness_of(hit.material), hit.normal);
-    return exterior_radiance(hit, hit_pos, ray_dir, background, IOR_AIR);
-}
-
 // The geometric normal locates the air-side shadow origin. A normal map
 // may rotate the highlight but cannot move the ray into the solid.
 fn exterior_radiance(hit: RayHit, pos: vec3<f32>, dir: vec3<f32>, surface: Surface,
@@ -165,56 +143,120 @@ fn exterior_radiance(hit: RayHit, pos: vec3<f32>, dir: vec3<f32>, surface: Surfa
     return max(direct + amb + emission, vec3<f32>(0.0));
 }
 
-// A refracted ray may meet a second interface (a waterfall or the side
-// of a river step) before seeing the bed. Resolve its transmitted lobe and
-// trace the return path, including total internal reflection.
-fn shade_submerged(hit: RayHit, origin: vec3<f32>, view: vec3<f32>,
-                   up: vec3<f32>, visibility: WaterLightAccess) -> vec3<f32> {
-    var point = origin;
-    var dir = view;
-    var current = hit;
-    // Paraxial ray cone. Across a flat interface Snell's law scales
-    // angular separation by n1 / n2. Reflection preserves it.
-    var footprint_distance = distance(origin, camera_origin());
-    let spread = select(IOR_AIR / IOR_WATER, 1.0, SUBMERGED);
-    var weight = vec3<f32>(1.0);
-    var radiance = vec3<f32>(0.0);
-    let beam = refracted_sun(up, sun_dir());
-    // Two internal reflections span both sides of a single water column.
-    for (var bounce = 0u; bounce < 2u; bounce += 1u) {
-        if (!current.hit || current.material != 0u) {
-            break;
+// The two primary lobes start on opposite sides of the same face.
+// A transmitted path can meet another column before it sees the shore.
+// Retain its reflected branch while following the transmitted one. One
+// pending branch bounds the live state, including in a succession of gaps.
+struct WaterRay {
+    origin: vec3<f32>,
+    direction: vec3<f32>,
+    weight: vec3<f32>,
+    footprint: f32,
+    immersed: bool,
+    transmit_sun: bool,
+}
+
+fn trace_water_paths(relative: vec3<f32>, outward: vec3<f32>, up: vec3<f32>,
+                     water_dir: vec3<f32>, air_dir: vec3<f32>, access: WaterLightAccess) -> WaterLight {
+    let entry_pos = camera_origin() + relative;
+    let incident_ior = select(IOR_AIR, IOR_WATER, SUBMERGED);
+    var light: WaterLight;
+    light.visibility = access.sun;
+    light.bed_distance = MAX_WATER_TRACE_DIST;
+    // A column has two faces. Reserve another pair for each reflection.
+    let segments = 2u * (1u + params.reflection_bounces);
+    let has_window = any(air_dir != vec3<f32>(0.0));
+    for (var lobe = 0u; lobe < select(1u, 2u, has_window); lobe++) {
+        let wet = lobe == 0u;
+        var ray = WaterRay(offset_interface(entry_pos, select(outward, -outward, wet)),
+                           select(air_dir, water_dir, wet), vec3<f32>(1.0), length(relative), wet, SUBMERGED);
+        var visibility = access;
+        var pending: WaterRay;
+        var saved_light: WaterLightAccess;
+        var resume = false;
+        var radiance = vec3<f32>(0.0);
+        for (var step = 0u; step < segments; step++) {
+            let dir = ray.direction;
+            let start = ray.origin;
+            var hit: RayHit;
+            if (ray.immersed) {
+                hit = trace_water_medium(start, dir, MAX_WATER_TRACE_DIST);
+                if (step == 0u && hit.hit && hit.material != 0u) {
+                    light.bed_distance = hit.distance;
+                }
+            } else {
+                hit = trace_scene(start, dir, 96.0);
+            }
+            let pos = start + dir * hit.distance;
+            let local_up = select(radial_up_at(start), up, step == 0u);
+            let n1 = select(IOR_AIR, IOR_WATER, ray.immersed);
+            ray.footprint += hit.distance * incident_ior / n1;
+            let boundary = hit.hit && select(is_liquid_water(hit.material), hit.material == 0u, ray.immersed);
+            if (boundary) {
+                let interface_up = radial_up_at(pos);
+                let surface = water_interface(pos - camera_origin(), hit.normal, interface_up, dir, ray.immersed);
+                let n2 = select(IOR_WATER, IOR_AIR, ray.immersed);
+                let f = fresnel_dielectric_exact(dot(-dir, surface.normal), n1, n2);
+                if (ray.immersed) {
+                    let beam = refracted_sun(local_up, sun_dir());
+                    let volume = water_segment(hit.distance, dir, local_up, beam, visibility);
+                    radiance += ray.weight * volume.scatter;
+                    ray.weight *= volume.transmission;
+                } else {
+                    visibility = water_light_access(offset_interface(pos, hit.normal), interface_up, sun_dir());
+                    radiance += ray.weight * water_glint(surface, dir, sun_dir(), visibility.sun);
+                }
+                // A reflected sky path already sampled the solar disc in
+                // water_glint. Only a transmitted ray can see it directly.
+                let reflected = WaterRay(offset_interface(pos, hit.normal), reflect(dir, surface.normal),
+                                         ray.weight * f, ray.footprint, ray.immersed, false);
+                if (f >= 1.0) {
+                    ray = reflected;
+                    continue;
+                }
+                if (!resume) {
+                    pending = reflected;
+                    saved_light = visibility;
+                    resume = true;
+                }
+                ray.direction = refract(dir, surface.normal, n1 / n2);
+                ray.origin = offset_interface(pos, -hit.normal);
+                ray.weight *= 1.0 - f;
+                ray.transmit_sun = ray.immersed;
+                ray.immersed = !ray.immersed;
+                continue;
+            }
+            if (ray.immersed) {
+                let beam = refracted_sun(local_up, sun_dir());
+                let sunlight = bed_visibility(hit, start, dir, beam);
+                var bed: Surface;
+                if (hit.hit) {
+                    let sample = evaluate_hit(hit.material, pos - camera_origin(), hit.normal, -dir,
+                                              ray.footprint, hit.body_index, true);
+                    bed = Surface(sample.albedo, sample.roughness, sample.normal);
+                }
+                radiance += ray.weight * shade_water_bed(hit, start, dir, local_up, visibility, beam, sunlight, bed, false);
+            } else if (hit.hit) {
+                let albedo = bounce_color(hit, pos, hit.normal);
+                let background = Surface(albedo, material_roughness_of(hit.material), hit.normal);
+                radiance += ray.weight * exterior_radiance(hit, pos, dir, background, IOR_AIR);
+            } else {
+                radiance += ray.weight * water_sky_sample(dir, local_up, ray.transmit_sun);
+            }
+            if (!resume) {
+                break;
+            }
+            ray = pending;
+            visibility = saved_light;
+            resume = false;
         }
-        let volume = water_segment(current.distance, dir, up, beam, visibility);
-        radiance += weight * volume.scatter;
-        weight *= volume.transmission;
-        footprint_distance += spread * current.distance;
-        let boundary = point + dir * current.distance;
-        let inward = water_interface(boundary - camera_origin(), current.normal, up, dir).normal;
-        let f = fresnel_dielectric_exact(dot(-dir, inward), IOR_WATER, IOR_AIR);
-        if (f < 1.0) {
-            let outside = refract(dir, inward, IOR_WATER / IOR_AIR);
-            radiance += weight * (1.0 - f) * trace_water_above_surface(boundary, outside, -current.normal, up, true);
+        if (wet == SUBMERGED) {
+            light.reflected = radiance;
+        } else {
+            light.refracted = radiance;
         }
-        weight *= f;
-        dir = reflect(dir, inward);
-        point = offset_interface(boundary, current.normal);
-        current = trace_water_medium(point, dir, MAX_WATER_TRACE_DIST);
     }
-    if (current.hit && current.material == 0u) {
-        return radiance + weight * water_segment(current.distance, dir, up, beam, visibility).scatter;
-    }
-    let transmission = bed_visibility(current, point, dir, beam);
-    // A reflected or refracted path has no primary surface cache.
-    var surface: Surface;
-    if (current.hit) {
-        let relative = (point - camera_origin()) + dir * current.distance;
-        let sample = evaluate_hit(current.material, relative, current.normal, -dir,
-                                  footprint_distance + spread * current.distance,
-                                  current.body_index, true);
-        surface = Surface(sample.albedo, sample.roughness, sample.normal);
-    }
-    return radiance + weight * shade_water_bed(current, point, dir, up, visibility, beam, transmission, surface, false);
+    return light;
 }
 
 // All submerged paths start at the same eye. Trace these two rays
@@ -322,16 +364,14 @@ fn submerged_radiance(q: SampleGroup, origin: vec3<f32>, nm: vec4<u32>) -> vec3<
     // The primary pass already found the first boundary, including its
     // body slot. Reconstruct the terrain cell in camera-relative metres.
     let n = decode_normal(nm.xyz);
-    let eye = vec3<f32>(params.camera_frac_x, params.camera_frac_y, params.camera_frac_z);
-    let voxel = scene_camera_voxel() + vec3<i32>(floor(eye + pd.xyz - n * 0.0005));
+    let voxel = voxel_behind_interface(pd.xyz, n);
     let slot = unpack_gbuffer_body_slot(nm.w);
     let hit = RayHit(true, voxel, vec3<i32>(n), n, pd.w, unpack_gbuffer_material(nm.w),
                      select(SCENE_NO_BODY, slot - 1u, slot != 0u));
     let pos = pd.xyz;
     if (hit.hit && hit.material == 0u) {
-        let exit_pos = origin + pos;
-        let surf_up = radial_up_at(exit_pos);
-        let surface = water_interface(pos, hit.normal, surf_up, view);
+        let surf_up = radial_up_at(origin + pos);
+        let surface = water_interface(pos, hit.normal, surf_up, view, true);
         let n_down = surface.normal;
         let cos_i = max(dot(-view, n_down), 0.0);
         let sin_i2 = max(1.0 - cos_i * cos_i, 0.0);
@@ -359,14 +399,8 @@ fn submerged_radiance(q: SampleGroup, origin: vec3<f32>, nm: vec4<u32>) -> vec3<
         if (!rim && reuse_path(q, pos, hit.normal, kind)) {
             light = filtered_light(q, pos, hit.normal, kind, surface);
         } else {
-            let r_tir = reflect(view, n_down);
-            let tir_origin = offset_interface(exit_pos, hit.normal);
-            let tir_hit = trace_water_medium(tir_origin, r_tir, MAX_WATER_TRACE_DIST);
-            light.reflected = shade_submerged(tir_hit, tir_origin, r_tir, surf_up, cam_light);
-            if (kind == TRANSMITTED_PATH) {
-                // The wave bends the ray. Cross the same voxel face as the reference path.
-                light.refracted = trace_water_above_surface(exit_pos, refr_primary, -hit.normal, surf_up, true);
-            }
+            light = trace_water_paths(pos, -hit.normal, surf_up, reflect(view, n_down),
+                                      refr_primary, cam_light);
             if (!rim) {
                 publish_path(q, pos, hit.normal, kind, n_down, light);
             }
@@ -425,17 +459,9 @@ fn submerged_radiance(q: SampleGroup, origin: vec3<f32>, nm: vec4<u32>) -> vec3<
 fn trace_surface(pos: vec3<f32>, face: vec3<f32>, view: vec3<f32>, r_hat: vec3<f32>,
                  n: vec3<f32>) -> WaterLight {
     let entry_pos = camera_origin() + pos;
-    let sun = sun_dir();
-    var light: WaterLight;
-    light.reflected = trace_water_above_surface(entry_pos, reflect(view, n), face, r_hat, false);
-    let access = water_light_access(offset_interface(entry_pos, face), r_hat, sun);
-    light.visibility = access.sun;
-    let refr_dir = normalize(refract(view, n, IOR_AIR / IOR_WATER));
-    let refr_origin = offset_interface(entry_pos, -face);
-    let hit = trace_water_medium(refr_origin, refr_dir, MAX_WATER_TRACE_DIST);
-    light.refracted = shade_submerged(hit, refr_origin, refr_dir, r_hat, access);
-    light.bed_distance = select(MAX_WATER_TRACE_DIST, hit.distance, hit.hit && hit.material != 0u);
-    return light;
+    let access = water_light_access(offset_interface(entry_pos, face), r_hat, sun_dir());
+    let into_water = refract(view, n, IOR_AIR / IOR_WATER);
+    return trace_water_paths(pos, face, r_hat, into_water, reflect(view, n), access);
 }
 
 fn filtered_light(q: SampleGroup, pos: vec3<f32>, face: vec3<f32>, kind: u32,
@@ -497,7 +523,7 @@ fn surface_radiance(q: SampleGroup, normal_material: vec4<u32>) -> vec3<f32> {
     let view = pos_depth.xyz / pos_depth.w;
     let r_hat = radial_up_at(camera_origin() + pos_depth.xyz);
     let face = decode_normal(normal_material.xyz);
-    let surface = water_interface(pos_depth.xyz, face, r_hat, view);
+    let surface = water_interface(pos_depth.xyz, face, r_hat, view, false);
     let sun = sun_dir();
     var light: WaterLight;
     if (reuse_path(q, pos_depth.xyz, face, SURFACE_PATH)) {
@@ -642,13 +668,13 @@ fn trace_crystal(pd: vec4<f32>, geometric: vec3<f32>, entry_face: vec3<f32>, fir
             next = hit.material;
             if (next == 0u || is_liquid_water(next)) {
                 if (water || medium == 0u) {
-                    face = water_interface(pos - origin, geom, up, dir).normal;
+                    face = water_interface(pos - origin, geom, up, dir, water).normal;
                 }
                 continue;
             }
             let finish = evaluate_hit(next, pos - origin, geom, -dir, footprint, hit.body_index, water);
             if (terrain_crystal(hit)) {
-                face = crystal_normal(dir, geom, finish.normal);
+                face = dielectric_normal(dir, geom, finish.normal);
                 frost = ice_frost(next, finish.albedo, finish.roughness);
                 continue;
             }
@@ -684,7 +710,7 @@ fn resolve_crystal(q: SampleGroup, nm: vec4<u32>, defer_boundary: bool) {
     let submerged = (params.scene_flags & SCENE_SUBMERGED) != 0u;
     let entry = select(0u, params.water_material_id, submerged);
     let geom = decode_normal(nm.xyz);
-    let face = crystal_normal(view, geom, surface.normal);
+    let face = dielectric_normal(view, geom, surface.normal);
     let n1 = medium_ior(entry);
     let n2 = medium_ior(first);
     let f = fresnel_dielectric_exact(dot(-view, face), n1, n2);

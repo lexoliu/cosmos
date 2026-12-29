@@ -331,10 +331,10 @@ fn trace_path(pixel: vec2<u32>, sample_idx: u32) -> vec3<f32> {
             if (entering_crystal) {
                 let finish = evaluate_hit(material, hit_pos - camera_origin(), geometric, -ray_dir,
                                           footprint_distance, hit.body_index, submerged);
-                face = crystal_normal(ray_dir, geometric, finish.normal);
+                face = dielectric_normal(ray_dir, geometric, finish.normal);
                 ice_layer = ice_frost(material, finish.albedo, finish.roughness);
             } else if (submerged || medium == 0u) {
-                let wave = water_interface(hit_pos - camera_origin(), geometric, up, ray_dir);
+                let wave = water_interface(hit_pos - camera_origin(), geometric, up, ray_dir, submerged);
                 face = wave.normal;
                 if (entering_water) {
                     water_access = water_light_access(offset_interface(hit_pos, geometric), up, sun);

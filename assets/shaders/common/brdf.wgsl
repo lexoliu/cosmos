@@ -41,26 +41,41 @@ fn filtered_albedo(material: u32, base: vec3<f32>, pos: vec3<f32>, n: vec3<f32>)
     return color * (1.0 + variation * amplitude);
 }
 
+// Exposed tips transmit more yellow-green light than the shaded
+// interiors. The alpha channel carries the tip weight for close views.
+fn foliage_tint(base: vec3<f32>, p: vec3<f32>, footprint: f32) -> vec4<f32> {
+    let tips = 1.0 - smoothstep(0.38, 0.78, foliage_density(p, footprint));
+    let tint = base * mix(vec3<f32>(0.54, 0.65, 0.61), vec3<f32>(1.22, 1.16, 0.85), tips);
+    return vec4<f32>(tint, tips);
+}
+
 fn bounce_color(hit: RayHit, pos: vec3<f32>, n: vec3<f32>, filtering: sampler) -> vec3<f32> {
     let material = hit.material;
+    var voxel = hit.voxel;
+    var offset = pos - vec3<f32>(voxel);
+    var face = n;
     if (hit.body_index != SCENE_NO_BODY) {
         let body = dynamic_bodies[hit.body_index];
         let local = quat_rotate(body.inv_rotation, pos - scene_camera_origin() - body.pos_rel_radius.xyz);
-        let face = quat_rotate(body.inv_rotation, n);
-        if (body.payload_meta.w != 0u) {
-            let source = terrain_source(body);
-            let r = voxel_radial(source + hit.voxel);
-            let basis = growth_frame(r);
-            return filtered_albedo(material, terrain_albedo(material, r, filtering),
-                (vec3<f32>(surface_voxel(source)) + local) * basis, face * basis);
+        face = quat_rotate(body.inv_rotation, n);
+        if (body.payload_meta.w == 0u) {
+            let color = filtered_albedo(material, material_albedo_of(material), local, face);
+            return coat_color(material, color, body.grid_dims_flags.w);
         }
-        let color = filtered_albedo(material, material_albedo_of(material), local, face);
-        return coat_color(material, color, body.grid_dims_flags.w);
+        offset = local - vec3<f32>(voxel);
+        voxel += terrain_source(body);
     }
-    let r = voxel_radial(hit.voxel);
+    if (material_is_porous_foliage(material)) {
+        // Diffuse hits resolve a cluster at best. Keep its colour attached
+        // to the density field, even when the branch has left the grid.
+        let point = foliage_point(voxel, offset);
+        let footprint = max(1.0 / f32(FOLIAGE_SUB_RES), 2.0 * pixel_radius_m(hit.distance));
+        return foliage_tint(material_albedo_of(material), point, footprint).rgb;
+    }
+    let r = voxel_radial(voxel);
     let basis = growth_frame(r);
-    return filtered_albedo(material, terrain_albedo(material, r, filtering),
-        (surface_origin() + (pos - scene_camera_origin())) * basis, n * basis);
+    let point = vec3<f32>(surface_voxel(voxel)) + offset;
+    return filtered_albedo(material, terrain_albedo(material, r, filtering), point * basis, face * basis);
 }
 
 // Diffuse energy remaining after the hemispherical Fresnel return.

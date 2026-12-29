@@ -294,6 +294,27 @@ impl TemporalUpscaler for ComputeTAAU {
         encoder: &mut wgpu::CommandEncoder,
         inputs: &TemporalUpscaleInputs<'_>,
     ) {
+        self.encode_timed(device, queue, encoder, inputs, None);
+    }
+
+    fn output_view(&self) -> &wgpu::TextureView {
+        &self.history_views[self.write_index]
+    }
+
+    fn texture_allocation_count(&self) -> u64 {
+        self.texture_allocations
+    }
+}
+
+impl ComputeTAAU {
+    pub(crate) fn encode_timed(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        inputs: &TemporalUpscaleInputs<'_>,
+        timestamp_writes: Option<wgpu::ComputePassTimestampWrites<'_>>,
+    ) {
         let read_index = self.write_index;
         let write_index = 1 - read_index;
         let use_history = self.has_valid_history && inputs.history_valid && !inputs.reset_history;
@@ -360,7 +381,7 @@ impl TemporalUpscaler for ComputeTAAU {
 
         let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
             label: Some("compute taau"),
-            timestamp_writes: None,
+            timestamp_writes,
         });
         cpass.set_pipeline(&self.pipeline);
         cpass.set_bind_group(0, bind_group, &[]);
@@ -372,14 +393,6 @@ impl TemporalUpscaler for ComputeTAAU {
 
         self.write_index = write_index;
         self.has_valid_history = true;
-    }
-
-    fn output_view(&self) -> &wgpu::TextureView {
-        &self.history_views[self.write_index]
-    }
-
-    fn texture_allocation_count(&self) -> u64 {
-        self.texture_allocations
     }
 }
 
@@ -416,7 +429,9 @@ fn create_history_pair(
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
             format: wgpu::TextureFormat::Rgba16Float,
-            usage: wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::TEXTURE_BINDING,
+            usage: wgpu::TextureUsages::STORAGE_BINDING
+                | wgpu::TextureUsages::TEXTURE_BINDING
+                | wgpu::TextureUsages::COPY_SRC,
             view_formats: &[],
         });
         let view = tex.create_view(&wgpu::TextureViewDescriptor::default());

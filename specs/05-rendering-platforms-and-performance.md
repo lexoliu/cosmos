@@ -504,6 +504,10 @@ All backends consume the same semantic inputs: `hdr_color`, `depth`, `motion`, `
 
 On macOS the MetalFX temporal scaler consumes the active colour rectangle, reverse-Z depth and unjittered previous-minus-current motion in input pixels. Pass the negative of the camera ray sample offset on both axes as the projection jitter. The renderer encodes it on the same Metal queue after the scene command buffer and resets its history on camera cuts and resize. The portable path remains available when the native scaler is unavailable.
 
+The window receives linear HDR from either temporal upscaler with a texture copy. This keeps the native scaler's output private and allows the UI to load the result on shared Metal drawables. SDR, resampling and packed readbacks keep the display resolve.
+
+An offscreen RGBA16F storage target can receive the MetalFX result directly if it has the requested size, private storage and all required usage flags. Register the destination with wgpu before reconstruction so initialization precedes the native write. Release the target after encoding. For linear MetalFX presentation, read the first and last Metal command buffers’ GPU start and end times on completion. This covers reconstruction and the optional window copy even when independent compute work overlaps them. ComputeTAAU and display resolves take their end timestamp on the final image dispatch.
+
 Backend selection priority:
 
 1. User-explicit override.

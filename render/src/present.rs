@@ -43,6 +43,59 @@ use crate::upscale::{ComputeTAAU, TemporalUpscaleInputs, TemporalUpscaler};
 use crate::{DynamicResolutionController, GpuContext, QualityTier, RenderScale};
 pub(crate) use bindings::HistoryBindings;
 
+/// A linear HDR frame needs no display transform. Copies also work on
+/// drawables that lack storage-write support.
+struct LinearTarget<'a> {
+    frame: &'a wgpu::Texture,
+    timer: &'a mut GpuFrameTimer,
+}
+
+impl LinearTarget<'_> {
+    fn can_copy(&self) -> bool {
+        self.frame.usage().contains(wgpu::TextureUsages::COPY_DST)
+    }
+
+    fn copy_from(&self, encoder: &mut wgpu::CommandEncoder, source: &wgpu::TextureView) {
+        encoder.copy_texture_to_texture(
+            source.texture().as_image_copy(),
+            self.frame.as_image_copy(),
+            self.frame.size(),
+        );
+    }
+}
+
+trait PresentUpscaler: TemporalUpscaler {
+    /// Return true when the frame no longer needs a display resolve.
+    fn reconstruct(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        inputs: &TemporalUpscaleInputs<'_>,
+        target: Option<LinearTarget<'_>>,
+    ) -> bool;
+}
+
+impl PresentUpscaler for ComputeTAAU {
+    fn reconstruct(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        inputs: &TemporalUpscaleInputs<'_>,
+        target: Option<LinearTarget<'_>>,
+    ) -> bool {
+        // Keep the history for reprojection even when the output is linear.
+        let Some(target) = target.filter(LinearTarget::can_copy) else {
+            self.encode(device, queue, encoder, inputs);
+            return false;
+        };
+        self.encode_timed(device, queue, encoder, inputs, target.timer.end_writes());
+        target.copy_from(encoder, self.output_view());
+        true
+    }
+}
+
 /// Minimum allowed vertical camera field of view in degrees.
 pub const MIN_CAMERA_FOV_DEGREES: f32 = 60.0;
 /// Maximum allowed vertical camera field of view in degrees.
@@ -1929,7 +1982,7 @@ pub struct ComputePresenter {
     particles: ParticleSystem,
     stbn: StbnTexture,
     kulla_conty: KullaContyLut,
-    upscaler: Box<dyn TemporalUpscaler>,
+    upscaler: Box<dyn PresentUpscaler>,
     gpu_timer: GpuFrameTimer,
 
     packed_resolve: ResolvePipeline,
@@ -1956,8 +2009,8 @@ pub struct ComputePresenter {
     exposure_histogram: wgpu::Buffer,
     render_target: wgpu::Texture,
     render_target_view: wgpu::TextureView,
-    /// Packed output of [`Self::encode_compute_only`] and presentations to
-    /// `COPY_DST` textures. Direct storage writes leave this buffer untouched.
+    /// Packed output of [`Self::encode_compute_only`] and [`Self::encode_and_present`]
+    /// to `COPY_DST` textures. Direct presentation leaves this buffer untouched.
     pub out: wgpu::Buffer,
     output_bytes_per_row: u32,
     output_width: u32,
@@ -2181,9 +2234,9 @@ impl ComputePresenter {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        let upscaler: Box<dyn TemporalUpscaler> = {
+        let upscaler: Box<dyn PresentUpscaler> = {
             let portable =
-                || Box::new(ComputeTAAU::new(device, width, height)) as Box<dyn TemporalUpscaler>;
+                || Box::new(ComputeTAAU::new(device, width, height)) as Box<dyn PresentUpscaler>;
             match preferred {
                 #[cfg(all(target_os = "macos", feature = "metalfx"))]
                 UpscalerBackend::MetalFx => metalfx::MetalFx::new(
@@ -2194,7 +2247,7 @@ impl ComputePresenter {
                     &overlay_params,
                 )
                 .map_or_else(portable, |native| {
-                    Box::new(native) as Box<dyn TemporalUpscaler>
+                    Box::new(native) as Box<dyn PresentUpscaler>
                 }),
                 _ => portable(),
             }
@@ -2738,7 +2791,10 @@ impl ComputePresenter {
     /// display transform after temporal reconstruction so toggling HDR
     /// preserves linear history. Eight-bit surfaces always use `AgX`.
     pub const fn set_hdr_output(&mut self, enabled: bool) {
-        self.hdr_output = enabled;
+        if self.hdr_output != enabled {
+            self.gpu_timer.require_fresh_drs_sample();
+            self.hdr_output = enabled;
+        }
     }
 
     /// Enable or disable temporal upscaling (`ComputeTAAU`). Enabled by default
@@ -3464,7 +3520,7 @@ impl ComputePresenter {
         encoder: &mut wgpu::CommandEncoder,
         source_view: &wgpu::TextureView,
         surface: Option<&wgpu::TextureView>,
-        end_timestamp: Option<(&wgpu::QuerySet, u32)>,
+        timestamp_writes: Option<wgpu::ComputePassTimestampWrites<'_>>,
     ) {
         let (resolve, output) = self.surface_resolve.as_ref().zip(surface).map_or_else(
             || (&self.packed_resolve, self.out.as_entire_binding()),
@@ -3480,12 +3536,6 @@ impl ComputePresenter {
                 (resolve.output_binding, output),
             ],
         );
-        let timestamp_writes =
-            end_timestamp.map(|(query_set, idx)| wgpu::ComputePassTimestampWrites {
-                query_set,
-                beginning_of_pass_write_index: None,
-                end_of_pass_write_index: Some(idx),
-            });
         let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
             label: Some("present upscale compute"),
             timestamp_writes,
@@ -3702,13 +3752,57 @@ impl ComputePresenter {
         );
     }
 
+    fn reconstruct(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        curr_jitter: [f32; 2],
+        target: Option<&wgpu::Texture>,
+    ) -> bool {
+        let curr_hist = self.history_index;
+        let prev_hist = 1 - curr_hist;
+        let cam_delta = self.camera_delta_from_prev();
+        let inputs = TemporalUpscaleInputs {
+            color: &self.render_target_view,
+            pos_depth: &self.graph_textures.pos_depth_views[curr_hist],
+            prev_pos_depth: &self.graph_textures.pos_depth_views[prev_hist],
+            motion: &self.graph_textures.motion_view,
+            normal_material: &self.graph_textures.normal_material_views[curr_hist],
+            prev_normal_material: &self.graph_textures.normal_material_views[prev_hist],
+            exposure: &self.exposure_state,
+            render_extent: (self.render_width, self.render_height),
+            prev_render_extent: (self.prev_render_width, self.prev_render_height),
+            output_extent: (self.output_width, self.output_height),
+            jitter_offset: curr_jitter,
+            camera_delta: cam_delta,
+            sharpen_strength: self.sharpen_strength,
+            reactive_weight: 0.0,
+            history_valid: self.history_valid,
+            reset_history: self.pending_history_reset,
+            is_hdr: matches!(self.format_kind, FormatKind::Rgba16Float),
+        };
+        self.upscaler.reconstruct(
+            device,
+            queue,
+            encoder,
+            &inputs,
+            target
+                .filter(|_| self.hdr_output)
+                .map(|frame| LinearTarget {
+                    frame,
+                    timer: &mut self.gpu_timer,
+                }),
+        )
+    }
+
     fn encode_frame(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         encoder: &mut wgpu::CommandEncoder,
         preset: u32,
-        surface: Option<&wgpu::TextureView>,
+        target: Option<&wgpu::Texture>,
         diagnostics: FrameDiagnostics<'_>,
     ) {
         // Upload the 128x128x64 STBN 3D texture and 32x32 R16Float Kulla-Conty
@@ -3736,6 +3830,7 @@ impl ComputePresenter {
         } else {
             None
         };
+        let mut presented = false;
         if is_scene_preset(preset) {
             self.encode_game_graph_with_ts(
                 device,
@@ -3747,29 +3842,7 @@ impl ComputePresenter {
             );
 
             if taau_active {
-                let curr_hist = self.history_index;
-                let prev_hist = 1 - curr_hist;
-                let cam_delta = self.camera_delta_from_prev();
-                let inputs = TemporalUpscaleInputs {
-                    color: &self.render_target_view,
-                    pos_depth: &self.graph_textures.pos_depth_views[curr_hist],
-                    prev_pos_depth: &self.graph_textures.pos_depth_views[prev_hist],
-                    motion: &self.graph_textures.motion_view,
-                    normal_material: &self.graph_textures.normal_material_views[curr_hist],
-                    prev_normal_material: &self.graph_textures.normal_material_views[prev_hist],
-                    exposure: &self.exposure_state,
-                    render_extent: (self.render_width, self.render_height),
-                    prev_render_extent: (self.prev_render_width, self.prev_render_height),
-                    output_extent: (self.output_width, self.output_height),
-                    jitter_offset: curr_jitter,
-                    camera_delta: cam_delta,
-                    sharpen_strength: self.sharpen_strength,
-                    reactive_weight: 0.0,
-                    history_valid: self.history_valid,
-                    reset_history: self.pending_history_reset,
-                    is_hdr: matches!(self.format_kind, FormatKind::Rgba16Float),
-                };
-                self.upscaler.encode(device, queue, encoder, &inputs);
+                presented = self.reconstruct(device, queue, encoder, curr_jitter, target);
             }
         } else {
             self.clear_probe(queue);
@@ -3781,14 +3854,16 @@ impl ComputePresenter {
             self.upscaler.reset_history();
         }
 
-        let source_view = if taau_active {
-            self.upscaler.output_view()
-        } else {
-            &self.render_target_view
-        };
-        let end_ts =
-            ts_span.and_then(|span| self.gpu_timer.query_set().map(|qs| (qs, span.end_index)));
-        self.encode_upscale(device, encoder, source_view, surface, end_ts);
+        if !presented {
+            let source = if taau_active {
+                self.upscaler.output_view()
+            } else {
+                &self.render_target_view
+            };
+            let surface = target.map(|t| t.create_view(&wgpu::TextureViewDescriptor::default()));
+            let writes = ts_span.and_then(|_| self.gpu_timer.end_writes());
+            self.encode_upscale(device, encoder, source, surface.as_ref(), writes);
+        }
 
         if !cfg!(target_os = "macos")
             && let Some(span) = ts_span
@@ -4361,22 +4436,45 @@ impl ComputePresenter {
         frame: &wgpu::Texture,
         preset: u32,
     ) {
+        let storage = self.surface_resolve.is_some()
+            && !frame.usage().contains(wgpu::TextureUsages::COPY_DST)
+            && frame.usage().contains(wgpu::TextureUsages::STORAGE_BINDING);
+        self.submit_frame(device, queue, frame, preset, storage);
+    }
+
+    fn present_window(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        frame: &wgpu::Texture,
+        preset: u32,
+    ) {
+        let linear = self.hdr_output
+            && self.format_kind == FormatKind::Rgba16Float
+            && self.should_use_taau(preset);
+        self.submit_frame(device, queue, frame, preset, linear);
+    }
+
+    fn submit_frame(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        frame: &wgpu::Texture,
+        preset: u32,
+        bypass_packing: bool,
+    ) {
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("present encoder"),
         });
-        let surface = (self.surface_resolve.is_some()
-            && !frame.usage().contains(wgpu::TextureUsages::COPY_DST)
-            && frame.usage().contains(wgpu::TextureUsages::STORAGE_BINDING))
-        .then(|| frame.create_view(&wgpu::TextureViewDescriptor::default()));
         self.encode_frame(
             device,
             queue,
             &mut encoder,
             preset,
-            surface.as_ref(),
+            bypass_packing.then_some(frame),
             FrameDiagnostics::default(),
         );
-        if surface.is_none() {
+        if !bypass_packing {
             encoder.copy_buffer_to_texture(
                 wgpu::TexelCopyBufferInfo {
                     buffer: &self.out,
@@ -5226,7 +5324,7 @@ impl GpuContext {
         preset: u32,
     ) -> InteractionProbe {
         self.presenter
-            .encode_and_present(&self.device, &self.queue, &frame.texture, preset);
+            .present_window(&self.device, &self.queue, &frame.texture, preset);
         self.presenter.collect_interaction_probe(&self.device)
     }
 

@@ -6,11 +6,9 @@
 //! - 128x128x64 STBN + temporal-spatial denoiser convergence on 1-spp GI
 //! - `ComputeTAAU` (`TemporalUpscaler`) DRS convergence without disocclusion ghosting
 
-use std::future::Future;
-use std::pin::pin;
-use std::sync::Arc;
-use std::task::{Context, Poll, Wake, Waker};
-use std::thread;
+#[path = "common/block_on.rs"]
+mod executor;
+use executor::block_on;
 
 use cosmos_core::coord::{CHUNK_VOLUME, ChunkCoord, LocalPos};
 use cosmos_render::{
@@ -18,26 +16,6 @@ use cosmos_render::{
     PlatformCapabilities, PresentedSurfaceBytes, RenderScale, S64Builder, TimingSource,
     UpscalerBackend, optional_device_features, request_device_with_optional_features,
 };
-
-struct ThreadWaker(thread::Thread);
-
-impl Wake for ThreadWaker {
-    fn wake(self: Arc<Self>) {
-        self.0.unpark();
-    }
-}
-
-fn block_on<F: Future>(future: F) -> F::Output {
-    let waker = Waker::from(Arc::new(ThreadWaker(thread::current())));
-    let mut cx = Context::from_waker(&waker);
-    let mut future = pin!(future);
-    loop {
-        match future.as_mut().poll(&mut cx) {
-            Poll::Ready(out) => return out,
-            Poll::Pending => thread::park(),
-        }
-    }
-}
 
 struct TestGpu {
     adapter: wgpu::Adapter,
@@ -198,12 +176,30 @@ fn half_channels(image: &PresentedSurfaceBytes) -> impl Iterator<Item = u16> + '
 fn compare_surface(
     gpu: &TestGpu,
     p: &mut ComputePresenter,
-    image: &wgpu::Texture,
+    usage: wgpu::TextureUsages,
     scale: RenderScale,
     hdr: bool,
 ) {
     let (d, q) = (&gpu.device, &gpu.queue);
     let backend = p.upscaler_backend();
+    // A new drawable for each frame exposes first-use clears.
+    let (width, height) = p.output_dimensions();
+    let target = || {
+        d.create_texture(&wgpu::TextureDescriptor {
+            label: Some("HDR presentation surface"),
+            size: wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba16Float,
+            usage: usage | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        })
+    };
     let prepare = |p: &mut ComputePresenter| {
         p.set_render_scale(d, scale);
         p.set_hdr_output(hdr);
@@ -211,7 +207,7 @@ fn compare_surface(
         p.reset_temporal_history();
         p.set_frame_index(0);
         p.set_camera_offset(0.25, 0.5, 0.5);
-        p.encode_and_present(d, q, image, 1);
+        p.encode_and_present(d, q, &target(), 1);
         p.set_camera_offset(0.5, 0.5, 0.5);
         p.set_frame_index(1);
     };
@@ -220,7 +216,8 @@ fn compare_surface(
     let _ = p.wait_gpu_frame_ms(d, q);
     p.update_drs(d, q, &mut drs, 16.67);
     prepare(p);
-    p.encode_and_present(d, q, image, 1);
+    let image = target();
+    p.encode_and_present(d, q, &image, 1);
     let elapsed = p.wait_gpu_frame_ms(d, q);
     let mut drs = DynamicResolutionController::new(16.67, scale);
     let control = p.update_drs(d, q, &mut drs, 16.67);
@@ -232,7 +229,7 @@ fn compare_surface(
         elapsed.is_some_and(|ms| ms > 0.0),
         p.supports_gpu_timestamps()
     );
-    let actual = surface_pixels(gpu, image);
+    let actual = surface_pixels(gpu, &image);
     let hit = p.collect_interaction_probe(d);
     assert_eq!((hit.has_hit, hit.material, hit.hit_z), (1, 2, -1));
 
@@ -264,26 +261,10 @@ fn a_reconstructed_hdr_surface_matches_the_packed_readback() {
     // Odd dimensions exercise both the last pixel and padded readback rows.
     let (width, height) = (193, 109);
     let format = wgpu::TextureFormat::Rgba16Float;
-    let target = |usage| {
-        d.create_texture(&wgpu::TextureDescriptor {
-            label: Some("HDR presentation surface"),
-            size: wgpu::Extent3d {
-                width,
-                height,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format,
-            usage: usage | wgpu::TextureUsages::COPY_SRC,
-            view_formats: &[],
-        })
-    };
     // With no COPY_DST the first target must exercise the texture dispatch.
     let storage = wgpu::TextureUsages::STORAGE_BINDING;
-    let image = target(storage);
-    let both = target(storage | wgpu::TextureUsages::COPY_DST);
+    let drawable = storage | wgpu::TextureUsages::RENDER_ATTACHMENT;
+    let both = storage | wgpu::TextureUsages::COPY_DST;
 
     let mut palette = test_palette();
     // Place an orange emitter beside the darker green wall.
@@ -318,12 +299,13 @@ fn a_reconstructed_hdr_surface_matches_the_packed_readback() {
         p.set_delta_time_s(0.0);
         let allocs = p.total_texture_allocations();
         for (scale, hdr) in [(0.5, true), (1.0, false), (1.0, true)] {
-            compare_surface(&gpu, &mut p, &image, RenderScale::new(scale), hdr);
+            compare_surface(&gpu, &mut p, storage, RenderScale::new(scale), hdr);
+            compare_surface(&gpu, &mut p, drawable, RenderScale::new(scale), hdr);
         }
         assert_eq!(p.total_texture_allocations(), allocs);
-        compare_surface(&gpu, &mut p, &both, RenderScale::new(0.5), true);
+        compare_surface(&gpu, &mut p, both, RenderScale::new(0.5), true);
         p.set_temporal_upscaling_enabled(false);
-        compare_surface(&gpu, &mut p, &image, RenderScale::new(0.75), true);
+        compare_surface(&gpu, &mut p, storage, RenderScale::new(0.75), true);
     }
 }
 

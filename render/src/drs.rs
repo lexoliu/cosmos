@@ -24,7 +24,7 @@ const TIMESTAMP_PAIR_BYTES: u64 = 16;
 /// Which clock supplied the frame duration fed into DRS.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TimingSource {
-    /// Hardware `wgpu::QueryType::Timestamp` duration on the GPU timeline.
+    /// Hardware timestamp duration on the GPU timeline.
     GpuTimestamp,
     /// Smoothed CPU frame-interval fallback when timestamps are unsupported.
     CpuFallback,
@@ -160,7 +160,8 @@ pub fn sharpen_for_scale(render_scale: RenderScale) -> f32 {
 
 struct TimestampSlot {
     readback: wgpu::Buffer,
-    completion: Option<flume::Receiver<()>>,
+    // A native duration is final. A wgpu query still needs a resolve.
+    completion: Option<flume::Receiver<Option<f32>>>,
     pending: Option<flume::Receiver<Result<(), wgpu::BufferAsyncError>>>,
     sequence: u64,
 }
@@ -196,6 +197,17 @@ pub struct FrameTimestampSpan {
     pub end_index: u32,
 }
 
+impl FrameTimestampSpan {
+    fn for_slot(slot: usize) -> Self {
+        let begin_index = u32::try_from(slot).expect("ring slot") * QUERIES_PER_SLOT;
+        Self {
+            slot,
+            begin_index,
+            end_index: begin_index + 1,
+        }
+    }
+}
+
 // A diagnostic read keeps the most recent result. DRS consumes it once,
 // and only if the query belongs to the current rendering workload.
 #[derive(Default)]
@@ -227,7 +239,7 @@ pub struct GpuFrameTimer {
     query_set: Option<wgpu::QuerySet>,
     resolve_buffer: Option<wgpu::Buffer>,
     slots: Option<[TimestampSlot; TIMESTAMP_SLOTS]>,
-    recorded: Option<usize>,
+    recorded: Option<FrameTimestampSpan>,
     next_slot: usize,
     next_sequence: u64,
     timings: FrameTimings,
@@ -329,16 +341,17 @@ impl GpuFrameTimer {
             }
         }
         let slot = chosen?;
-        let slot_u32 = u32::try_from(slot).expect("timestamp slot count fits in u32");
-        let begin_index = slot_u32 * QUERIES_PER_SLOT;
-        let end_index = begin_index + 1;
         slots[slot].sequence = self.next_sequence;
         self.next_sequence += 1;
-        self.recorded = Some(slot);
-        Some(FrameTimestampSpan {
-            slot,
-            begin_index,
-            end_index,
+        self.recorded = Some(FrameTimestampSpan::for_slot(slot));
+        self.recorded
+    }
+
+    pub(crate) fn end_writes(&self) -> Option<wgpu::ComputePassTimestampWrites<'_>> {
+        Some(wgpu::ComputePassTimestampWrites {
+            query_set: self.query_set()?,
+            beginning_of_pass_write_index: None,
+            end_of_pass_write_index: Some(self.recorded?.end_index),
         })
     }
 
@@ -369,6 +382,23 @@ impl GpuFrameTimer {
         );
     }
 
+    fn completion_sender(&mut self) -> Option<flume::Sender<Option<f32>>> {
+        let index = self.recorded.take()?.slot;
+        let (tx, rx) = flume::bounded(1);
+        self.slots.as_mut().expect("reserved timestamp slot")[index].completion = Some(rx);
+        Some(tx)
+    }
+
+    /// The scaler finishes the presentation on Metal. Report the GPU
+    /// duration on command buffer completion in the same sequence as queries.
+    #[cfg(all(target_os = "macos", feature = "metalfx"))]
+    pub(crate) fn native_completion(&mut self) -> Option<impl FnOnce(f32) + Send + use<>> {
+        let tx = self.completion_sender()?;
+        Some(move |elapsed| {
+            let _ = tx.try_send(Some(elapsed));
+        })
+    }
+
     /// Metal end-of-pass samples can still be stale when the final blit
     /// resolves them. Defer resolution until the sampling submission completes.
     pub(crate) fn submitted(&mut self, queue: &wgpu::Queue) {
@@ -376,11 +406,9 @@ impl GpuFrameTimer {
             self.start_mapping();
             return;
         }
-        if let Some(index) = self.recorded.take() {
-            let (tx, rx) = flume::bounded(1);
-            self.slots.as_mut().expect("reserved timestamp slot")[index].completion = Some(rx);
+        if let Some(tx) = self.completion_sender() {
             queue.on_submitted_work_done(move || {
-                let _ = tx.send(());
+                let _ = tx.try_send(None);
             });
         }
     }
@@ -388,24 +416,23 @@ impl GpuFrameTimer {
     fn resolve_completed(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) -> bool {
         let mut encoder = None;
         let mut ready = [false; TIMESTAMP_SLOTS];
-        for (index, slot) in self.slots.iter().flatten().enumerate() {
-            if slot
-                .completion
-                .as_ref()
-                .is_some_and(|rx| rx.try_recv().is_ok())
-            {
-                let begin_index = u32::try_from(index).expect("ring slot") * QUERIES_PER_SLOT;
+        for (index, resolve) in ready.iter_mut().enumerate() {
+            let slot = &mut self.slots.as_mut().expect("timer enabled")[index];
+            let Some(rx) = &slot.completion else { continue };
+            let Ok(duration) = rx.try_recv() else {
+                continue;
+            };
+            slot.completion = None;
+            if let Some(ms) = duration {
+                self.timings.record(slot.sequence, ms);
+            } else {
                 self.resolve_and_copy(
                     encoder.get_or_insert_with(|| {
                         device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default())
                     }),
-                    FrameTimestampSpan {
-                        slot: index,
-                        begin_index,
-                        end_index: begin_index + 1,
-                    },
+                    FrameTimestampSpan::for_slot(index),
                 );
-                ready[index] = true;
+                *resolve = true;
             }
         }
         let Some(encoder) = encoder else {
@@ -414,7 +441,6 @@ impl GpuFrameTimer {
         queue.submit([encoder.finish()]);
         for (index, slot) in self.slots.iter_mut().flatten().enumerate() {
             if ready[index] {
-                slot.completion = None;
                 Self::map_slot(slot);
             }
         }
@@ -424,13 +450,13 @@ impl GpuFrameTimer {
     /// Queue async mapping for the slot recorded in the submission that just
     /// went to `queue.submit(...)`.
     pub fn start_mapping(&mut self) {
-        let Some(slot_index) = self.recorded.take() else {
+        let Some(span) = self.recorded.take() else {
             return;
         };
         let Some(slots) = self.slots.as_mut() else {
             return;
         };
-        Self::map_slot(&mut slots[slot_index]);
+        Self::map_slot(&mut slots[span.slot]);
     }
 
     fn map_slot(slot: &mut TimestampSlot) {

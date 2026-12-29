@@ -10,6 +10,11 @@ use crate::platform::PlatformCapabilities;
 use crate::present::ComputePresenter;
 use crate::quality::{QualityTier, RenderScale};
 
+// wgpu 27 reports storage capability on Metal surfaces, but acquired
+// views lack the storage-write format feature. The HUD loads the copy.
+pub(crate) const WINDOW_USAGE: wgpu::TextureUsages =
+    wgpu::TextureUsages::RENDER_ATTACHMENT.union(wgpu::TextureUsages::COPY_DST);
+
 /// Live GPU instance, window surface, device, queue, and compute presenter.
 #[derive(Debug)]
 pub struct GpuContext {
@@ -134,17 +139,8 @@ impl GpuContext {
 
         let mut detected_capabilities = PlatformCapabilities::detect(&adapter, device.features());
 
-        let output_usage = if render_ctx.surface.format == wgpu::TextureFormat::Rgba16Float
-            && capabilities
-                .usages
-                .contains(wgpu::TextureUsages::STORAGE_BINDING)
-        {
-            wgpu::TextureUsages::STORAGE_BINDING
-        } else {
-            wgpu::TextureUsages::COPY_DST
-        };
         let surface_config = wgpu::SurfaceConfiguration {
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | output_usage,
+            usage: WINDOW_USAGE,
             format: render_ctx.surface.format,
             width: render_ctx.surface.width,
             height: render_ctx.surface.height,

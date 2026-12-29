@@ -1,10 +1,9 @@
-# Start each count partition with one comparison that compiles both
-# real-time and path-tracing shaders. Run it alone so other cases can
-# reuse the compiled pipelines instead of racing to compile them.
+# Count partitions distribute consecutive test names round-robin.
+# Keep the six comparisons together so each runner warms the real-time
+# and path-tracing pipelines before starting concurrent tests.
 [[profile.lavapipe.overrides]]
 filter = '''
-package(=cosmos-render) & binary(=gpu_atmo_water) &
-test(/^(reference_screenshot_|regional_canopy_|relief_moves_|rotated_camera_|solar_disc_)/)
+package(=cosmos-render) & binary(=gpu_atmo_water) & test(/^compare_/)
 '''
 priority = 1
 threads-required = "num-test-threads"

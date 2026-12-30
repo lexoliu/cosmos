@@ -95,6 +95,7 @@ const SCENE_WIDE_INTERFACE = 32u;
 const SCENE_MIN_LIGHT_SAMPLES = 64u;
 const SCENE_SURFACE_MAP = 128u;
 const SCENE_NEAR_FIELD = 256u;
+const SCENE_NO_TURF = 512u;
 
 /// Dynamic `VoxelBody` motion region for body-relative motion vector emission.
 /// Mirrors `BodyMotionRegion` in `render/src/drs.rs`.

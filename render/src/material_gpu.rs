@@ -138,6 +138,11 @@ impl LiquidLayers {
 }
 
 impl MaterialGpu {
+    pub(crate) const fn is_grass_turf(&self) -> bool {
+        self.subsurface_color_pad[3].round_ties_even().to_bits()
+            == MATERIAL_FLAG_GRASS_TURF.to_bits()
+    }
+
     /// Mirror the class tag and opaque-panel exception in `is_crystal`.
     pub(crate) fn is_transparent_crystal(&self) -> bool {
         self.subsurface_color_pad[3].round_ties_even().to_bits()

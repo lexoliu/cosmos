@@ -467,10 +467,13 @@ pub fn extract_chunk_emissives(
 struct ChunkLighting {
     emitters: Vec<RawEmissiveVoxel>,
     has_crystals: bool,
+    has_bulk_crystals: bool,
+    has_turf: bool,
 }
 
-// Discover both kinds of light transport in a single walk of the
-// occupied leaves. Only L2 can emit, but any LOD can transmit.
+// Short paths through sheets stay in the tile. A full 4 m crystal leaf
+// signals connected terrain with potentially long, divergent paths.
+// Only full-detail leaves establish depth. All LODs can shade a surface.
 #[expect(
     clippy::cast_possible_truncation,
     clippy::cast_possible_wrap,
@@ -485,6 +488,11 @@ fn chunk_lighting(coord: ChunkCoord, s64: &S64, palette: &[MaterialGpu]) -> Chun
                     .get(usize::from(id))
                     .is_some_and(MaterialGpu::is_transparent_crystal)
             }),
+            has_turf: s64.any_dominant_material(|id| {
+                palette
+                    .get(usize::from(id))
+                    .is_some_and(MaterialGpu::is_grass_turf)
+            }),
             ..ChunkLighting::default()
         };
     }
@@ -492,14 +500,17 @@ fn chunk_lighting(coord: ChunkCoord, s64: &S64, palette: &[MaterialGpu]) -> Chun
     let base_x = coord.x * chunk_axis;
     let base_y = coord.y * chunk_axis;
     let base_z = coord.z * chunk_axis;
-    let mut out = Vec::new();
-    let mut has_crystals = false;
+    let mut lighting = ChunkLighting::default();
 
     s64.visit_l2_occupied(|local, mat, is_uniform| {
         let Some(entry) = palette.get(usize::from(mat)) else {
             return;
         };
-        has_crystals |= entry.is_transparent_crystal();
+        if entry.is_transparent_crystal() {
+            lighting.has_crystals = true;
+            lighting.has_bulk_crystals |= is_uniform;
+        }
+        lighting.has_turf |= entry.is_grass_turf();
         if !is_emissive_material(entry) {
             return;
         }
@@ -509,7 +520,7 @@ fn chunk_lighting(coord: ChunkCoord, s64: &S64, palette: &[MaterialGpu]) -> Chun
             if face_mask == 0 {
                 return;
             }
-            out.push(RawEmissiveVoxel {
+            lighting.emitters.push(RawEmissiveVoxel {
                 world_center: [
                     (base_x + i32::from(leaf_origin[0])) as f32 + 2.0,
                     (base_y + i32::from(leaf_origin[1])) as f32 + 2.0,
@@ -525,7 +536,7 @@ fn chunk_lighting(coord: ChunkCoord, s64: &S64, palette: &[MaterialGpu]) -> Chun
             if face_mask == 0 {
                 return;
             }
-            out.push(RawEmissiveVoxel {
+            lighting.emitters.push(RawEmissiveVoxel {
                 world_center: [
                     (base_x + i32::from(local.x)) as f32 + 0.5,
                     (base_y + i32::from(local.y)) as f32 + 0.5,
@@ -539,9 +550,35 @@ fn chunk_lighting(coord: ChunkCoord, s64: &S64, palette: &[MaterialGpu]) -> Chun
         }
     });
 
-    ChunkLighting {
-        emitters: out,
-        has_crystals,
+    lighting
+}
+
+#[derive(Debug, Default)]
+struct TerrainSurfaces {
+    crystals: FxHashSet<ChunkCoord>,
+    bulk_crystals: FxHashSet<ChunkCoord>,
+    turf: FxHashSet<ChunkCoord>,
+}
+
+impl TerrainSurfaces {
+    fn update(&mut self, coord: ChunkCoord, chunk: &ChunkLighting) {
+        for (set, present) in [
+            (&mut self.crystals, chunk.has_crystals),
+            (&mut self.bulk_crystals, chunk.has_bulk_crystals),
+            (&mut self.turf, chunk.has_turf),
+        ] {
+            if present {
+                set.insert(coord);
+            } else {
+                set.remove(&coord);
+            }
+        }
+    }
+
+    fn remove(&mut self, coord: ChunkCoord) {
+        self.crystals.remove(&coord);
+        self.bulk_crystals.remove(&coord);
+        self.turf.remove(&coord);
     }
 }
 
@@ -555,19 +592,19 @@ pub fn extract_scene_words_emissives(
     if !palette.iter().any(is_emissive_material) {
         return FxHashMap::default();
     }
-    scene_lighting(scene_words, palette, |_| {})
+    scene_lighting(scene_words, palette, |_, _| {})
 }
 
 fn scene_lighting(
     scene_words: &[u32],
     palette: &[MaterialGpu],
-    mut crystal_chunk: impl FnMut(ChunkCoord),
+    mut inspect: impl FnMut(ChunkCoord, &ChunkLighting),
 ) -> FxHashMap<ChunkCoord, Vec<RawEmissiveVoxel>> {
     let mut map = FxHashMap::default();
     if scene_words.is_empty()
-        || !palette
-            .iter()
-            .any(|entry| is_emissive_material(entry) || entry.is_transparent_crystal())
+        || !palette.iter().any(|entry| {
+            is_emissive_material(entry) || entry.is_transparent_crystal() || entry.is_grass_turf()
+        })
     {
         return map;
     }
@@ -575,9 +612,7 @@ fn scene_lighting(
     view.for_each_chunk(|coord, offset| {
         let s64 = view.extract_chunk_s64(offset);
         let lighting = chunk_lighting(coord, &s64, palette);
-        if lighting.has_crystals {
-            crystal_chunk(coord);
-        }
+        inspect(coord, &lighting);
         if !lighting.emitters.is_empty() {
             map.insert(coord, lighting.emitters);
         }
@@ -678,7 +713,7 @@ pub fn sample_alias_table(lights: &[EmissiveLightGpu], u: f32) -> Option<usize> 
 #[derive(Debug)]
 pub struct GpuLightTable {
     sources: emitters::Emitters,
-    crystal_chunks: FxHashSet<ChunkCoord>,
+    terrain: TerrainSurfaces,
     packed_lights: Vec<EmissiveLightGpu>,
     total_emissive_power: f32,
     emissive_aabb_min_max_flux: [f32; 4],
@@ -699,7 +734,7 @@ impl GpuLightTable {
         let buffer = Self::create_buffer(device, cap);
         Self {
             sources: emitters::Emitters::default(),
-            crystal_chunks: FxHashSet::default(),
+            terrain: TerrainSurfaces::default(),
             packed_lights: Vec::new(),
             total_emissive_power: 0.0,
             emissive_aabb_min_max_flux: [0.0; 4],
@@ -726,32 +761,36 @@ impl GpuLightTable {
     /// Update extracted emissive voxels for a single chunk.
     pub fn upsert_chunk(&mut self, coord: ChunkCoord, s64: &S64, palette: &[MaterialGpu]) {
         let lighting = chunk_lighting(coord, s64, palette);
-        if lighting.has_crystals {
-            self.crystal_chunks.insert(coord);
-        } else {
-            self.crystal_chunks.remove(&coord);
-        }
+        self.terrain.update(coord, &lighting);
         self.sources
             .replace_chunk(coord, lighting.emitters, palette);
     }
 
     /// Remove all emissive voxels belonging to the chunk.
     pub fn remove_chunk(&mut self, coord: ChunkCoord) {
-        self.crystal_chunks.remove(&coord);
+        self.terrain.remove(coord);
         self.sources.remove_chunk(coord);
     }
 
     /// Replace all chunk emissive records by scanning packed scene words.
     pub fn rebuild_from_scene_words(&mut self, scene_words: &[u32], palette: &[MaterialGpu]) {
-        self.crystal_chunks.clear();
-        let lights = scene_lighting(scene_words, palette, |coord| {
-            self.crystal_chunks.insert(coord);
+        self.terrain = TerrainSurfaces::default();
+        let lights = scene_lighting(scene_words, palette, |coord, lighting| {
+            self.terrain.update(coord, lighting);
         });
         self.sources.replace_scene(lights, palette);
     }
 
+    pub(crate) fn has_turf(&self) -> bool {
+        !self.terrain.turf.is_empty()
+    }
+
+    pub(crate) fn has_bulk_crystals(&self) -> bool {
+        !self.terrain.bulk_crystals.is_empty()
+    }
+
     pub(crate) fn has_crystals(&self) -> bool {
-        !self.crystal_chunks.is_empty()
+        !self.terrain.crystals.is_empty()
     }
 
     /// Rebuild and upload the GPU light table buffer if dirty, and refresh the
@@ -947,6 +986,44 @@ mod tests {
                 subsurface_color_pad: [0.0; 4],
             },
         ]
+    }
+
+    #[test]
+    fn terrain_surfaces_follow_edits_and_coarse_replacements() {
+        use super::{TerrainSurfaces, chunk_lighting};
+        use crate::material_gpu::{MATERIAL_FLAG_CRYSTAL_ICE, MATERIAL_FLAG_GRASS_TURF};
+
+        let mut palette = [MaterialGpu::empty(); 3];
+        palette[1].subsurface_color_pad[3] = MATERIAL_FLAG_CRYSTAL_ICE;
+        palette[1].metallic_emission_opacity_ior[2] = 0.45;
+        palette[2].subsurface_color_pad[3] = MATERIAL_FLAG_GRASS_TURF;
+        let coord = ChunkCoord { x: 0, y: 0, z: -1 };
+        let second = ChunkCoord { x: 1, ..coord };
+        let mut builder = S64Builder::new();
+        let mut terrain = TerrainSurfaces::default();
+        let cells = std::array::from_fn(|i| if LocalPos::from_index(i).x < 16 { 1 } else { 2 });
+        let solid = builder.build_for_chunk_material(&cells);
+        terrain.update(coord, &chunk_lighting(coord, &solid, &palette));
+        assert!(terrain.bulk_crystals.contains(&coord));
+        for lod in [solid.to_l1(), solid.to_l0()] {
+            terrain.update(coord, &chunk_lighting(coord, &lod, &palette));
+            assert!(terrain.crystals.contains(&coord));
+            assert!(terrain.turf.contains(&coord));
+            assert!(terrain.bulk_crystals.is_empty());
+        }
+        terrain.update(second, &chunk_lighting(second, &solid, &palette));
+        let pane = std::array::from_fn(|i| u16::from(LocalPos::from_index(i).z == 0));
+        let sheet = builder.build_for_chunk_material(&pane);
+        terrain.update(coord, &chunk_lighting(coord, &sheet, &palette));
+        assert!(!terrain.turf.contains(&coord));
+        assert!(terrain.bulk_crystals.contains(&second));
+        terrain.remove(second);
+        assert!(terrain.bulk_crystals.is_empty());
+        assert!(terrain.turf.is_empty());
+        assert!(terrain.crystals.contains(&coord));
+        palette[1].metallic_emission_opacity_ior[2] = 1.0;
+        terrain.update(coord, &chunk_lighting(coord, &sheet, &palette));
+        assert!(terrain.crystals.is_empty());
     }
 
     #[test]

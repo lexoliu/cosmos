@@ -106,7 +106,9 @@ fn value_noise_2d_grad(p: vec2<f32>) -> vec3<f32> {
 
 /// Rotated 2D matrix (37 degrees) to break axis-alignment across FBM octaves.
 fn rot2_oct(p: vec2<f32>) -> vec2<f32> {
-    return vec2<f32>(p.x * 0.7986 - p.y * 0.6018, p.x * 0.6018 + p.y * 0.7986);
+    // Keep one rounding order for the octave rotation. At planetary
+    // coordinates a different contraction can shift a narrow crack.
+    return fma(p.yy, vec2<f32>(-0.6018, 0.7986), p.xx * vec2<f32>(0.7986, 0.6018));
 }
 
 /// Inverse rotation to map octave gradients back into face `(u, v)` space.
@@ -1364,6 +1366,25 @@ fn foliage_surface(base: vec3<f32>, roughness: f32, needles: bool,
     return ProceduralSurface(cluster.rgb * mix(1.0, color, resolved), gloss, normal, cluster.w);
 }
 
+struct SurfaceFilter {
+    footprint: f32,
+    micro: f32,
+    fine: f32,
+    detail: f32,
+}
+
+fn surface_filter(geom_n: vec3<f32>, view_dir: vec3<f32>, distance: f32) -> SurfaceFilter {
+    // Filter details below two samples per period, including at grazing
+    // incidence. The fine and micro layers span about 4 cm and 2 cm.
+    let footprint = 2.0 * pixel_radius_m(distance) / max(abs(dot(geom_n, view_dir)), 0.05);
+    let micro_fade = (1.0 - smoothstep(0.005, 0.01, footprint))
+        * (1.0 - smoothstep(6.0, 18.0, distance));
+    let fine_fade = (1.0 - smoothstep(0.01, 0.02, footprint))
+        * (1.0 - smoothstep(12.0, 32.0, distance));
+    let detail_fade = 1.0 - smoothstep(24.0, 64.0, distance);
+    return SurfaceFilter(footprint, micro_fade, fine_fade, detail_fade);
+}
+
 /// Evaluate photorealistic procedural surface texture, micro-roughness, and
 /// optional normal perturbation for any voxel surface hit.
 fn evaluate_procedural_surface_ex(
@@ -1381,14 +1402,11 @@ fn evaluate_procedural_surface_ex(
     let emission = material_emission_of(material);
     let opacity = material_opacity_of(material);
 
-    // Filter details below two samples per period, including at grazing
-    // incidence. The fine and micro layers span about 4 cm and 2 cm.
-    let footprint = 2.0 * pixel_radius_m(distance) / max(abs(dot(geom_n, view_dir)), 0.05);
-    let micro_fade = (1.0 - smoothstep(0.005, 0.01, footprint))
-        * (1.0 - smoothstep(6.0, 18.0, distance));
-    let fine_fade = (1.0 - smoothstep(0.01, 0.02, footprint))
-        * (1.0 - smoothstep(12.0, 32.0, distance));
-    let detail_fade = 1.0 - smoothstep(24.0, 64.0, distance);
+    let bands = surface_filter(geom_n, view_dir, distance);
+    let footprint = bands.footprint;
+    let micro_fade = bands.micro;
+    let fine_fade = bands.fine;
+    let detail_fade = bands.detail;
     let pom_fade = 1.0 - smoothstep(8.0, 22.0, distance);
 
     let surface_class = material_surface_class(material);

@@ -282,15 +282,18 @@ struct WaterLightAccess {
     sky: vec3<f32>,
 }
 
+fn water_sun_access(pos: vec3<f32>, up: vec3<f32>, sun: vec3<f32>) -> vec3<f32> {
+    if (dot(up, sun) > 0.0 && any(params.solar > vec3<f32>(0.0))) {
+        return trace_shadow_transmittance(pos, sun, MAX_WATER_TRACE_DIST) * cloud_visibility(pos, sun);
+    }
+    return vec3<f32>(0.0);
+}
+
 fn water_light_access(pos: vec3<f32>, up: vec3<f32>, sun: vec3<f32>) -> WaterLightAccess {
     // A coarse leaf can replace a thin pane and the air beside it by
     // four metres of ice. Trace the actual column, skipping empty nodes.
     let skylight = trace_segment_transmittance(pos, up, MAX_WATER_TRACE_DIST);
-    var sunlight = vec3<f32>(0.0);
-    if (dot(up, sun) > 0.0 && any(params.solar > vec3<f32>(0.0))) {
-        sunlight = trace_shadow_transmittance(pos, sun, MAX_WATER_TRACE_DIST) * cloud_visibility(pos, sun);
-    }
-    return WaterLightAccess(sunlight, skylight);
+    return WaterLightAccess(water_sun_access(pos, up, sun), skylight);
 }
 
 struct MediumSegment {
@@ -318,56 +321,77 @@ fn medium_ior(medium: u32) -> f32 {
     return select(material_ior_of(medium), IOR_WATER, is_liquid_water(medium));
 }
 
-// A snow cap can mask the zenith above a steep face while the
-// opposite bank obscures the horizon. Integrate the outward half-sky
-// in solid angle (azimuth and sine of elevation) by 2x2 Gauss quadrature.
-// Interpolate the diffuse visibility from the four corners of the
-// metre cell. Sample the four directions at each corner in one loop
-// so the compiler only needs one copy of the optical traversal.
-fn lateral_skylight(pos: vec3<f32>, up: vec3<f32>, outward: vec3<f32>) -> vec3<f32> {
+// The face key is the grid vertex with minimum tangential coordinates.
+// Round only along the normal, undoing the ray's interior offset.
+fn ice_face_base(pos: vec3<f32>, outward: vec3<f32>) -> vec3<f32> {
+    return select(floor(pos), round(pos), outward != vec3<f32>(0.0));
+}
+
+fn ice_face_uv(pos: vec3<f32>, outward: vec3<f32>) -> vec2<f32> {
+    return fract(vec2<f32>(dot(pos, abs(outward.yzx)), dot(pos, abs(outward.zxy))));
+}
+
+// A snow cap can mask the zenith while the opposite bank obscures the
+// horizon. At each face corner integrate the outward half-sky in azimuth
+// and sine of elevation with 2x2 Gauss quadrature. Both the frame and
+// the interior probe belong to the corner, independent of the eye ray.
+fn sky_quadrature(base: vec3<f32>, outward: vec3<f32>, sample: u32) -> vec3<f32> {
     let u = abs(outward.yzx);
     let v = abs(outward.zxy);
-    let f = fract(vec2<f32>(dot(pos,u), dot(pos,v)));
-    let base = pos - f.x * u - f.y * v;
-
+    let edge = vec2<f32>(f32((sample >> 2u) & 1u), f32(sample >> 3u));
+    let corner = base + edge.x * u + edge.y * v;
+    let uv = offset_interface(corner, (1.0 - 2.0 * edge.x) * u + (1.0 - 2.0 * edge.y) * v - outward);
+    let up = radial_up_at(corner);
     let across = normalize(cross(up, outward));
     let facing = cross(across, up);
     const node = 1.0 / sqrt(3.0);
     const azimuth = 0.5 * SKY_PI * node;
     let front = facing * cos(azimuth);
     let side = across * sin(azimuth);
+    let height = 0.5 + select(-0.5, 0.5, (sample & 2u) != 0u) * node;
+    let horizon = front + select(-side, side, (sample & 1u) != 0u);
+    let dir = up * height + horizon * sqrt(1.0 - height * height);
+    return trace_segment_transmittance(uv, dir, MAX_WATER_TRACE_DIST);
+}
 
-    var sum = vec3<f32>(0.0);
-    for (var sample = 0u; sample < 16u; sample++) {
-        let edge = vec2<f32>(f32((sample >> 2u) & 1u), f32(sample >> 3u));
-        let uv = offset_interface(base + edge.x*u + edge.y*v,
-                                  (1.0 - 2.0*edge.x)*u + (1.0 - 2.0*edge.y)*v);
-        let weight = 1.0 - abs(edge - f);
-        let height = 0.5 + select(-0.5, 0.5, (sample & 2u) != 0u) * node;
-        let horizon = front + select(-side, side, (sample & 1u) != 0u);
-        let dir = up * height + horizon * sqrt(1.0 - height * height);
-        sum += (weight.x * weight.y) * trace_segment_transmittance(uv, dir, MAX_WATER_TRACE_DIST);
+fn sample_sky_face(corners: mat3x4<f32>, f: vec2<f32>) -> vec3<f32> {
+    let w = vec4<f32>(1.0 - f.x, f.x, 1.0 - f.x, f.x) * vec4<f32>(1.0 - f.y, 1.0 - f.y, f.y, f.y);
+    return w * corners;
+}
+
+fn sky_corners(base: vec3<f32>, outward: vec3<f32>) -> mat3x4<f32> {
+    var result: mat3x4<f32>;
+    for (var j = 0u; j < 4u; j++) {
+        var sum = vec3<f32>(0.0);
+        for (var i = 0u; i < 4u; i++) {
+            sum += sky_quadrature(base, outward, j * 4u + i);
+        }
+        result[0][j] = sum.r * 0.25;
+        result[1][j] = sum.g * 0.25;
+        result[2][j] = sum.b * 0.25;
     }
-    return sum * 0.25;
+    return result;
 }
 
 // At 45° the lateral sky contribution has fallen to zero.
 const HORIZONTAL_COSINE = 1.0 / sqrt(2.0);
 
+fn lateral_fraction(tilt: f32) -> f32 {
+    return 0.5 * (1.0 - smoothstep(0.0, HORIZONTAL_COSINE, abs(tilt)));
+}
+
 fn medium_light_access(material: u32, pos: vec3<f32>, up: vec3<f32>,
                        outward: vec3<f32>) -> WaterLightAccess {
     let water = is_liquid_water(material);
     if (!water && material_subsurface_of(material) == 0.0) {
-        return WaterLightAccess(vec3<f32>(0.0), vec3<f32>(0.0));
+        return WaterLightAccess();
     }
     var access = water_light_access(pos, up, sun_dir());
-    let tilt = abs(dot(outward, up));
-    // Fade the lateral sample to zero as the face becomes more
-    // horizontal than vertical (cos 45 degrees).
-    if (!water && tilt < HORIZONTAL_COSINE) {
-        let transmittance = lateral_skylight(pos, up, outward);
-        let fraction = 0.5 * (1.0 - smoothstep(0.0, HORIZONTAL_COSINE, tilt));
-        access.sky = mix(access.sky, transmittance, fraction);
+    let tilt = dot(outward, up);
+    if (!water && abs(tilt) < HORIZONTAL_COSINE) {
+        let corners = sky_corners(ice_face_base(pos, outward), outward);
+        let lateral = sample_sky_face(corners, ice_face_uv(pos, outward));
+        access.sky = mix(access.sky, lateral, lateral_fraction(tilt));
     }
     return access;
 }

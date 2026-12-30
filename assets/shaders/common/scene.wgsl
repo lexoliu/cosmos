@@ -258,12 +258,9 @@ fn sample_mixed_leaf(payload: u32, uniform_bits: u32, local: vec3<i32>) -> Scene
     let voxel_index = (lx & 3u) | ((ly & 3u) << 2u) | ((lz & 3u) << 4u);
     let material = scene_lane(payload, voxel_index);
     // The upper half of the descriptor records x,y,z uniform octants.
-    // Only vacuum and continuous water can skip voxel-local evaluation.
-    // Partial liquids are palette indirections, never the raw water ID.
     let octant = ((lx >> 1u) & 1u) | (ly & 2u) | ((lz & 2u) << 1u);
     let uniform_block = (uniform_bits & (0x10000u << octant)) != 0u;
-    let skip = uniform_block && (material == 0u || material == params.water_material_id);
-    return SceneSample(material, select(1, 2, skip), 1.0, uniform_bits >> 24u);
+    return SceneSample(material, select(1, 2, uniform_block), 1.0, uniform_bits >> 24u);
 }
 
 /// Decode at max(stored_lod, min_lod) for a voxel local to this chunk.
@@ -339,8 +336,7 @@ fn sample_chunk_lod(address: u32, local: vec3<i32>, min_lod: u32,
     let desc_lo = scene_words[desc_addr].x;
     if ((desc_hi & SCENE_UNIFORM_LEAF_FLAG_HI) != 0u) {
         let mat = desc_lo & 0xFFFFu;
-        // A whole uniform water leaf is one continuous optical medium.
-        return SceneSample(mat, select(1, SCENE_LEAF_AXIS, mat == params.water_material_id), 1.0, 0u);
+        return SceneSample(mat, SCENE_LEAF_AXIS, 1.0, 0u);
     }
 
     let payload = leaves_start + leaf_count + desc_lo;
@@ -369,9 +365,7 @@ fn sample_terrain(
         let leaf = scene_words[6u + 512u * page + key];
         if ((leaf.y & SCENE_UNIFORM_LEAF_FLAG_HI) != 0u) {
             let span = i32(leaf.y & ~SCENE_UNIFORM_LEAF_FLAG_HI);
-            let full_water = min_lod == SCENE_LOD_L2 && leaf.x == params.water_material_id;
-            let skip = select(1, span, leaf.x == 0u || full_water);
-            return SceneSample(leaf.x, skip, 1.0, 0u);
+            return SceneSample(leaf.x, span, 1.0, 0u);
         }
         if (min_lod == SCENE_LOD_L1) {
             // The mixed descriptor already contains the dominant material.
@@ -387,8 +381,9 @@ fn sample_terrain(
     return sample_chunk_lod(address, local, min_lod, cache);
 }
 
-/// Sample the scene at a world voxel with LOD floor `min_lod`, reusing `cache`.
-fn sample_scene_cached_lod(
+// A constant palette entry describes a continuous volume unless it
+// encodes a partial liquid. Every such cell has its own free surface.
+fn sample_volume(
     world: vec3<i32>,
     cache: ptr<function, ChunkCache>,
     min_lod: u32,
@@ -401,6 +396,15 @@ fn sample_scene_cached_lod(
         if (layer.w < 0.0) {
             return SceneSample(u32(layer.x), 1, -layer.w, 0u);
         }
+    }
+    return sample;
+}
+
+// Solid surfaces can carry voxel-local detail even in a uniform leaf.
+fn sample_scene_cached_lod(world: vec3<i32>, cache: ptr<function, ChunkCache>, min_lod: u32) -> SceneSample {
+    var sample = sample_volume(world, cache, min_lod);
+    if (sample.material != 0u && (sample.material != params.water_material_id || min_lod != SCENE_LOD_L2)) {
+        sample.skip = 1;
     }
     return sample;
 }
@@ -1372,7 +1376,7 @@ fn trace_medium_static(origin: vec3<f32>, dir: vec3<f32>, max_dist: f32, medium:
     var cache = empty_chunk_cache();
     let steps = segment_cell_limit(dir * max_dist);
     for (var i = 0u; i < steps; i += 1u) {
-        let sample = sample_scene_cached_lod(voxel, &cache, SCENE_LOD_L2);
+        let sample = sample_volume(voxel, &cache, SCENE_LOD_L2);
         if (sample.fill < 1.0) {
             let up = growth_frame(voxel_radial(voxel))[1];
             let exit = cell_exit(voxel, 1, base, frac, dir, inv).distance;
@@ -1496,7 +1500,7 @@ fn trace_static_scene(origin: vec3<f32>, dir: vec3<f32>, max_distance: f32) -> R
         let cell = voxel & vec3<i32>(~(sample.skip - 1));
         let crossing = cell_exit(cell, sample.skip, origin_cell, origin_frac, dir, inv_dir);
 
-        if (sample.material == 0u && t < MEADOW_RANGE) {
+        if ((params.scene_flags & SCENE_NO_TURF) == 0u && sample.material == 0u && t < MEADOW_RANGE) {
             let leave = min(crossing.distance, t_limit);
             let blade = trace_meadow(origin_cell, origin_frac, dir, cell, sample.skip,
                                      t, min(leave, MEADOW_RANGE), &cache);
@@ -1814,11 +1818,14 @@ fn trace_shadow_transmittance_impl(
             select(SCENE_LOD_L2, SCENE_LOD_L1, t > 8.0),
             coarse_lod,
         );
-        let sample = sample_scene_cached_lod(voxel, &cache, min_lod);
+        var sample = sample_volume(voxel, &cache, min_lod);
 
         // Fast-out on opaque occluders before computing exit planes.
         var opacity = 0.0;
         if (sample.material != 0u) {
+            if (detailed_foliage && material_is_porous_foliage(sample.material) && min_lod == SCENE_LOD_L2) {
+                sample.skip = 1;
+            }
             opacity = material_opacity_of(sample.material);
             if (opacity >= 0.99 && sample.fill >= 1.0) {
                 return vec3<f32>(0.0);
@@ -1954,7 +1961,7 @@ fn trace_static_optics(
 
     for (var i = 0u; i < max_steps; i += 1u) {
         let min_lod = select(SCENE_LOD_L2, SCENE_LOD_L1, t > detail_range);
-        let sample = sample_scene_cached_lod(voxel, &cache, min_lod);
+        let sample = sample_volume(voxel, &cache, min_lod);
 
         var opacity = 0.0;
         if (sample.material != 0u) {

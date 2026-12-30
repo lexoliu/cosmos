@@ -93,48 +93,44 @@ fn trace_reflection_radiance(
     allow_second_bounce: bool,
     pixel: vec2<u32>,
 ) -> vec3<f32> {
-    let hit = trace_scene(origin, dir, max_dist);
-    if (!hit.hit) {
-        return cloud_reflection(dir, sky_radiance_indirect(dir));
-    }
-
-    let hit_world = origin + dir * hit.distance;
-    let surface = shade_reflection_hit(hit, hit_world);
-    var radiance = surface.radiance;
-
-    if (allow_second_bounce) {
-        let hit_rough = material_roughness_of(hit.material);
-        let hit_metal = material_metallic_of(hit.material);
-        let crystal = terrain_crystal(hit);
-        if (traces_reflection(hit_metal, hit_rough, crystal)) {
-            let hit_n = surface.normal;
-            let hit_v = -dir;
-            let hit_f0 = surface_f0(hit.material, surface.albedo);
-            let u2 = stbn_vec2(pixel, params.frame_index, 3u);
-            let s2 = sample_ggx_vndf(hit_n, hit_v, hit_rough, u2);
-            let n2_dot_v2 = max(dot(hit_n, hit_v), 1e-4);
-
-            // Second-bounce ray: trace sampled direction when above hemisphere,
-            // or a hemisphere fallback for multi-scattering energy recovery.
-            var bounce2_dir = s2.dir;
-            if (dot(bounce2_dir, hit_n) <= 1e-4) {
-                bounce2_dir = normalize(s2.dir - hit_n * (dot(s2.dir, hit_n) - 0.15));
-            }
-            let hit2 = trace_scene(hit_world + hit_n * 0.004, bounce2_dir, REFL_BOUNCE2_MAX_DISTANCE);
-            var li2: vec3<f32>;
-            if (hit2.hit) {
-                let hit2_world = hit_world + hit_n * 0.004 + bounce2_dir * hit2.distance;
-                li2 = shade_reflection_hit(hit2, hit2_world).radiance;
-            } else {
-                li2 = cloud_reflection(bounce2_dir, sky_radiance_indirect(bounce2_dir));
-            }
-
-            let v2_dot_h2 = max(dot(hit_v, s2.h), 0.0);
-            let f2 = reflected_fraction(crystal, hit.material, n2_dot_v2, v2_dot_h2, hit_f0);
-            let ss2 = f2 * s2.weight_g;
-            let ms2 = kulla_conty_indirect_ms(n2_dot_v2, hit_rough, hit_f0);
-            radiance += (ss2 + ms2) * li2;
+    var start = origin;
+    var ray = dir;
+    var limit = max_dist;
+    var weight = vec3<f32>(1.0);
+    var radiance = vec3<f32>(0.0);
+    let bounces = select(1u, 2u, allow_second_bounce);
+    for (var bounce = 0u; bounce < bounces; bounce++) {
+        let hit = trace_scene(start, ray, limit);
+        if (!hit.hit) {
+            return radiance + weight * cloud_reflection(ray, sky_radiance_indirect(ray));
         }
+
+        let point = start + ray * hit.distance;
+        let surface = shade_reflection_hit(hit, point);
+        radiance += weight * surface.radiance;
+        if (bounce + 1u == bounces) {
+            break;
+        }
+        let roughness = material_roughness_of(hit.material);
+        let metal = material_metallic_of(hit.material);
+        let crystal = terrain_crystal(hit);
+        if (!traces_reflection(metal, roughness, crystal)) {
+            break;
+        }
+        let n = surface.normal;
+        let v = -ray;
+        let f0 = surface_f0(hit.material, surface.albedo);
+        let sample = sample_ggx_vndf(n, v, roughness, stbn_vec2(pixel, params.frame_index, 3u));
+        let n_dot_v = max(dot(n, v), 1e-4);
+        let v_dot_h = max(dot(v, sample.h), 0.0);
+        let f = reflected_fraction(crystal, hit.material, n_dot_v, v_dot_h, f0);
+        weight = f * sample.weight_g + kulla_conty_indirect_ms(n_dot_v, roughness, f0);
+        ray = sample.dir;
+        if (dot(ray, n) <= 1e-4) {
+            ray = normalize(ray - n * (dot(ray, n) - 0.15));
+        }
+        start = point + n * 0.004;
+        limit = REFL_BOUNCE2_MAX_DISTANCE;
     }
 
     return radiance;

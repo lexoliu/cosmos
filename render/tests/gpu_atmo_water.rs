@@ -1648,6 +1648,153 @@ fn covered_glacier_receives_side_light_only_through_an_opening() {
 }
 
 #[test]
+fn glacier_skylight_tracks_neighbouring_terrain_and_its_optics() {
+    let gpu = shared_test_gpu();
+    let (d, q) = (&gpu.device, &gpu.queue);
+    let (registry, mut palette, _) = crystal_palette();
+    let ice = registry.id_of("ice").unwrap();
+    let glass = registry.id_of("glass").unwrap();
+    let baffle = registry.id_of("coal").unwrap();
+    palette[usize::from(baffle)].albedo_roughness = [0.0, 0.0, 0.0, 1.0];
+    let mut p = crystal_presenter(&gpu, &palette, 37, 35);
+    p.set_camera_origin(16, 30, 17);
+    p.set_sun_direction(0.0, 0.8, -0.6);
+    // The overhang blocks the zenith probe above the vertical ice.
+    // Only the opening in the neighbouring chunk admits skylight.
+    let mut builder = S64Builder::new();
+    let chamber = std::array::from_fn::<_, CHUNK_VOLUME, _>(|i| {
+        let cell = LocalPos::from_index(i);
+        if matches!(cell.z, 7 | 22)
+            || matches!(cell.x, 8 | 24)
+            || cell.y == 25
+            || (cell.y == 31 && cell.z < 15)
+        {
+            baffle
+        } else if (8..15).contains(&cell.z) {
+            ice
+        } else {
+            0
+        }
+    });
+    let here = ChunkCoord { x: 0, y: 0, z: 0 };
+    let roof = ChunkCoord { y: 1, ..here };
+    p.upsert_chunk_s64(here, &builder.build_for_chunk_material(&chamber))
+        .unwrap();
+    let roof_cells = std::array::from_fn::<_, CHUNK_VOLUME, _>(|i| {
+        if LocalPos::from_index(i).y == 0 {
+            glass
+        } else {
+            0
+        }
+    });
+    let pane = builder.build_for_chunk_material(&roof_cells);
+    let radiance = |presenter: &mut ComputePresenter| {
+        presenter.flush_scene_arena(d, q);
+        // Hold the view and the reflection sample fixed, even after an edit.
+        presenter.reset_temporal_history();
+        presenter.set_frame_index(1);
+        let (w, _, pixels) = presenter.render_and_readback_hdr_lit(d, q);
+        mean_rgb(&pixels, w, 13, 14, 24, 21)[2]
+    };
+    let open = radiance(&mut p);
+    assert!(open > 0.02, "open skylight {open}");
+    let check = |presenter: &mut ComputePresenter, target: f32| {
+        for _ in 0..2 {
+            let value = radiance(presenter);
+            assert!((value - target).abs() < open * 0.01, "{value} vs {target}");
+        }
+    };
+    check(&mut p, open);
+    let mut opaque = palette.clone();
+    opaque[usize::from(glass)] = palette[usize::from(baffle)];
+    p.upload_material_palette(d, q, &opaque);
+    check(&mut p, open);
+    p.upsert_chunk_s64(roof, &pane).unwrap();
+    check(&mut p, 0.0);
+    p.upload_material_palette(d, q, &palette);
+    let filtered = radiance(&mut p);
+    assert!(
+        filtered > 0.5 * open && filtered < open,
+        "{filtered} vs {open}"
+    );
+    check(&mut p, filtered);
+    p.upload_material_palette(d, q, &opaque);
+    check(&mut p, 0.0);
+    assert!(p.remove_chunk_s64(roof));
+    check(&mut p, open);
+    p.set_sun_direction(0.0, -1.0, 0.0);
+    let night = radiance(&mut p);
+    assert!(night < 0.25 * open, "night {night}, daylight {open}");
+    p.set_sun_direction(0.0, 0.8, -0.6);
+    check(&mut p, open);
+}
+
+#[test]
+fn queued_crystal_paths_match_direct_rays_across_pages_in_air_and_water() {
+    let gpu = shared_test_gpu();
+    let (device, queue) = (&gpu.device, &gpu.queue);
+    let (registry, palette, emitter) = crystal_palette();
+    let ice = registry.id_of("ice").unwrap();
+    let glass = registry.id_of("glass").unwrap();
+    let water = registry.id_of("water").unwrap();
+    let rock = registry.id_of("coal").unwrap();
+    // 177,097 unjittered pixels cross a page boundary in air and two
+    // underwater. Both dimensions leave a partial tile.
+    let (width, height) = (433, 409);
+    let mut presenter = crystal_presenter(&gpu, &palette, width, height);
+    presenter.set_quality(QualityTier::HIGH);
+    presenter.set_water_material_id(u32::from(water));
+    presenter.set_sun_direction(0.0, 0.8, 0.6);
+    let mut builder = S64Builder::new();
+    let mut render = |medium, hidden| {
+        let cells = std::array::from_fn(|i| {
+            let p = LocalPos::from_index(i);
+            match p.z {
+                // A single full crystal leaf selects the queue. The opaque
+                // wall hides it from both the camera and the light paths.
+                0..=3 if p.x < 4 && p.y < 4 => hidden,
+                8 if p.x < 20 => emitter,
+                8 => rock,
+                14 if p.x < 16 => ice,
+                11 | 14 => glass,
+                15..=20 => medium,
+                _ => 0,
+            }
+        });
+        presenter
+            .upsert_chunk_s64(
+                ChunkCoord { x: 0, y: 0, z: 0 },
+                &builder.build_for_chunk_material(&cells),
+            )
+            .unwrap();
+        presenter.flush_scene_arena(device, queue);
+        presenter.reset_temporal_history();
+        presenter.set_frame_index(1);
+        let (w, h, pixels) = presenter.render_and_readback_hdr_lit(device, queue);
+        assert_eq!((w, h), (width, height));
+        pixels
+    };
+    for medium in [0, water] {
+        let direct = render(medium, rock);
+        let queued = render(medium, ice);
+        assert!(
+            direct.iter().any(|p| p[2] > 1.0),
+            "missing light through the panes"
+        );
+        for (i, (a, b)) in direct.iter().zip(queued).enumerate() {
+            // Allow two binary16 rounding steps when kernels contract
+            // floating-point expressions differently.
+            for c in 0..3 {
+                assert!(
+                    (a[c] - b[c]).abs() <= a[c].max(0.01) / 512.0,
+                    "medium {medium}, pixel {i}, direct {a:?}, queued {b:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn compare_solar_disc_refraction_through_clear_glass() {
     let gpu = shared_test_gpu();
     let (d, q) = (&gpu.device, &gpu.queue);
@@ -1724,11 +1871,14 @@ fn temporal_crystal_paths_keep_the_ice_glass_seam_in_air_and_water() {
     // 8 cm apart on the near sheet and 30 cm apart on the distant one.
     // The latter exercises the projected footprint beyond the 25 cm limit.
     for (medium, pane) in [(0, 14), (liquid, 14), (0, 7), (liquid, 7)] {
+        // The nearby sheet stays in the workgroup. The distant slab
+        // fills a four-metre leaf and sends the same phases to the queue.
+        let start = if pane == 7 { 4 } else { pane };
         let cells = std::array::from_fn::<_, CHUNK_VOLUME, _>(|i| {
             let p = LocalPos::from_index(i);
             match p.z {
-                z if z == pane && p.x < 16 => ice,
-                z if z == pane => glass,
+                z if (start..=pane).contains(&z) && p.x < 16 => ice,
+                z if (start..=pane).contains(&z) => glass,
                 z if z > pane && z <= 20 => medium,
                 _ => 0,
             }

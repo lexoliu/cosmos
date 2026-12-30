@@ -55,6 +55,9 @@ pub mod sources {
         pub const CLOUD_LIGHT_WGSL: &str = shader_source!("common/cloud_light.wgsl");
         /// Dispersive water interfaces, surface waves and submerged scene traversal.
         pub const WATER_WGSL: &str = shader_source!("common/water.wgsl");
+        pub(in crate::shader) const ICE_SKY_WGSL: &str = shader_source!("common/ice_sky.wgsl");
+        pub(in crate::shader) const CRYSTAL_WGSL: &str = shader_source!("common/crystal.wgsl");
+        pub(in crate::shader) const ICE_QUEUE_WGSL: &str = shader_source!("common/ice_queue.wgsl");
         /// `AgX` tone-mapping matrices, curve, and vignette.
         pub const TONEMAP_WGSL: &str = shader_source!("common/tonemap.wgsl");
         /// Corner visibility for opaque and submerged surfaces.
@@ -163,6 +166,9 @@ const INCLUDES: &[(&str, &str)] = &[
     ),
     ("common/cloud_light.wgsl", sources::common::CLOUD_LIGHT_WGSL),
     ("common/water.wgsl", sources::common::WATER_WGSL),
+    ("common/ice_sky.wgsl", sources::common::ICE_SKY_WGSL),
+    ("common/crystal.wgsl", sources::common::CRYSTAL_WGSL),
+    ("common/ice_queue.wgsl", sources::common::ICE_QUEUE_WGSL),
     ("common/tonemap.wgsl", sources::common::TONEMAP_WGSL),
     ("common/brdf.wgsl", sources::common::BRDF_WGSL),
     ("common/voxel_ao.wgsl", sources::common::VOXEL_AO_WGSL),

@@ -2,6 +2,7 @@
 //! temporal-spatial denoising, `ComputeTAAU`, and headless frame readback.
 
 mod bindings;
+mod crystal;
 #[cfg(all(target_os = "macos", feature = "metalfx"))]
 #[allow(unsafe_code)]
 mod metalfx;
@@ -42,6 +43,7 @@ use crate::stbn::StbnTexture;
 use crate::upscale::{ComputeTAAU, TemporalUpscaleInputs, TemporalUpscaler};
 use crate::{DynamicResolutionController, GpuContext, QualityTier, RenderScale};
 pub(crate) use bindings::HistoryBindings;
+use crystal::CrystalPipelines;
 
 /// A linear HDR frame needs no display transform. Copies also work on
 /// drawables that lack storage-write support.
@@ -199,6 +201,7 @@ impl Params {
     const MIN_LIGHT_SAMPLES: u32 = 64;
     const SURFACE_MAP: u32 = 128;
     const NEAR_FIELD: u32 = 256;
+    const NO_TURF: u32 = 512;
 
     pub(crate) fn for_reference(
         width: u32,
@@ -550,7 +553,7 @@ impl PassTimestampRecorder {
 
 // Adjacent dispatches share one encoder pass. Leave boundaries between
 // independent ray workloads so the driver can schedule them concurrently.
-// The profiler needs a separate timestamp pair around each dispatch.
+// The profiler measures a single dispatch or a dependent sequence as a unit.
 trait GraphEncoder {
     fn batch<'a>(
         &'a mut self,
@@ -588,13 +591,21 @@ impl GraphEncoder for PassTimestampRecorder {
 }
 
 trait GraphPass {
+    fn sequence(&mut self, label: &str, encode: impl FnOnce(&mut wgpu::ComputePass<'_>));
+
     fn dispatch(
         &mut self,
         label: &str,
         pipeline: &wgpu::ComputePipeline,
         bindings: &wgpu::BindGroup,
         groups: (u32, u32),
-    );
+    ) {
+        self.sequence(label, |pass| {
+            pass.set_pipeline(pipeline);
+            pass.set_bind_group(0, bindings, &[]);
+            pass.dispatch_workgroups(groups.0, groups.1, 1);
+        });
+    }
 
     fn tiles(
         &mut self,
@@ -613,16 +624,8 @@ trait GraphPass {
 }
 
 impl GraphPass for wgpu::ComputePass<'_> {
-    fn dispatch(
-        &mut self,
-        _label: &str,
-        pipeline: &wgpu::ComputePipeline,
-        bindings: &wgpu::BindGroup,
-        groups: (u32, u32),
-    ) {
-        self.set_pipeline(pipeline);
-        self.set_bind_group(0, bindings, &[]);
-        self.dispatch_workgroups(groups.0, groups.1, 1);
+    fn sequence(&mut self, _label: &str, encode: impl FnOnce(&mut wgpu::ComputePass<'_>)) {
+        encode(self);
     }
 }
 
@@ -632,19 +635,15 @@ struct ProfiledPass<'a> {
 }
 
 impl GraphPass for ProfiledPass<'_> {
-    fn dispatch(
-        &mut self,
-        label: &str,
-        pipeline: &wgpu::ComputePipeline,
-        bindings: &wgpu::BindGroup,
-        groups: (u32, u32),
-    ) {
-        self.encoder
-            .begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some(label),
-                timestamp_writes: self.recorder.next_writes(label),
-            })
-            .dispatch(label, pipeline, bindings, groups);
+    fn sequence(&mut self, label: &str, encode: impl FnOnce(&mut wgpu::ComputePass<'_>)) {
+        encode(
+            &mut self
+                .encoder
+                .begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some(label),
+                    timestamp_writes: self.recorder.next_writes(label),
+                }),
+        );
     }
 }
 
@@ -1096,12 +1095,6 @@ impl GraphTextures {
 }
 
 #[derive(Debug)]
-struct CrystalPipelines {
-    lighting: wgpu::ComputePipeline,
-    paths: [wgpu::ComputePipeline; 2],
-}
-
-#[derive(Debug)]
 struct GraphPipelines {
     interaction_probe: wgpu::ComputePipeline,
     raymarch: [wgpu::ComputePipeline; 2],
@@ -1408,7 +1401,7 @@ impl GraphPipelines {
         let gi_temporal = make_pipeline_with_constants(
             device,
             "graph gi_temporal",
-            &gi_temporal_layout,
+            &[&gi_temporal_layout],
             &gi_shader,
             "main_temporal",
             &[("CACHE_MIXED_LEAVES", 1.0)],
@@ -1449,7 +1442,7 @@ impl GraphPipelines {
         let gi_spatial = make_pipeline_with_constants(
             device,
             "graph gi_spatial",
-            &gi_spatial_layout,
+            &[&gi_spatial_layout],
             &gi_shader,
             "main_spatial",
             &[("CACHE_MIXED_LEAVES", 1.0)],
@@ -1818,7 +1811,7 @@ fn make_medium_pipelines(
 ) -> [wgpu::ComputePipeline; 2] {
     [0.0, 1.0].map(|submerged| {
         let constants = [overrides, &[("SUBMERGED", submerged)]].concat();
-        make_pipeline_with_constants(device, label, bg_layout, shader, "main", &constants)
+        make_pipeline_with_constants(device, label, &[bg_layout], shader, "main", &constants)
     })
 }
 
@@ -1829,20 +1822,20 @@ fn make_pipeline_entry(
     shader: &wgpu::ShaderModule,
     entry_point: &str,
 ) -> wgpu::ComputePipeline {
-    make_pipeline_with_constants(device, label, bg_layout, shader, entry_point, &[])
+    make_pipeline_with_constants(device, label, &[bg_layout], shader, entry_point, &[])
 }
 
 fn make_pipeline_with_constants(
     device: &wgpu::Device,
     label: &str,
-    bg_layout: &wgpu::BindGroupLayout,
+    bind_group_layouts: &[&wgpu::BindGroupLayout],
     shader: &wgpu::ShaderModule,
     entry_point: &str,
     constants: &[(&str, f64)],
 ) -> wgpu::ComputePipeline {
     let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
         label: Some(label),
-        bind_group_layouts: &[bg_layout],
+        bind_group_layouts,
         push_constant_ranges: &[],
     });
     device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
@@ -2006,6 +1999,7 @@ pub struct ComputePresenter {
     // A changed emitter or occluder invalidates incident radiance, but
     // depth, motion vectors and temporal reconstruction can still be valid.
     lighting_changed: bool,
+    ice_sky_dirty: bool,
     legacy_scene_words: Option<wgpu::Buffer>,
     dynamic_bodies: GpuDynamicBodyManager,
     cached_legacy_scene_words: Option<Vec<u32>>,
@@ -2399,6 +2393,7 @@ impl ComputePresenter {
             scene_arena,
             scene_lights_dirty: false,
             lighting_changed: false,
+            ice_sky_dirty: false,
             legacy_scene_words,
             dynamic_bodies,
             cached_legacy_scene_words: None,
@@ -2629,6 +2624,8 @@ impl ComputePresenter {
             target_voxel_y: self.target_voxel.map_or(0, |v| v[1]),
             target_voxel_z: self.target_voxel.map_or(0, |v| v[2]),
             scene_flags: scene.scene_flags
+                | (u32::from(!self.scene_lights_dirty && !self.light_table.has_turf())
+                    * Params::NO_TURF)
                 | (u32::from(self.legacy_scene_words.is_none() && self.scene_arena.has_index())
                     * Params::NEAR_FIELD)
                 | (u32::from(self.target_voxel.is_some()) * Params::SELECTION)
@@ -3020,6 +3017,8 @@ impl ComputePresenter {
     /// Configure the active planet's Bruneton/Hillaire atmosphere parameters.
     /// Triggers LUT regeneration on GPU when physical scattering/scale parameters change.
     pub fn set_atmosphere(&mut self, config: PlanetAtmosphereConfig) {
+        self.ice_sky_dirty |= !self.atmosphere_configured_explicitly
+            || self.atmosphere.config().planet_center_m != config.planet_center_m;
         if !self.atmosphere.config().lut_parameters_equal(&config) {
             self.pending_history_reset = true;
         }
@@ -3085,6 +3084,7 @@ impl ComputePresenter {
 
     /// Set the material id treated as liquid water (default `5` matching `assets/materials.toml`).
     pub const fn set_water_material_id(&mut self, material_id: u32) {
+        self.ice_sky_dirty |= self.water_material_id != material_id;
         self.water_material_id = material_id;
     }
 
@@ -3171,6 +3171,7 @@ impl ComputePresenter {
         // the primary and the list of emissive voxels stay identical.
         let replaced = self.scene_arena.arena().chunk_lod(coord).is_some();
         self.scene_arena.upsert_chunk(coord, s64)?;
+        self.ice_sky_dirty = true;
         self.lighting_changed |= replaced;
         // An external arena edit already requires one complete scan at flush
         // or render time. This includes the initial bulk load after clear().
@@ -3462,24 +3463,14 @@ impl ComputePresenter {
         // palette without a transmissive solid never needs this traversal.
         let graph = &mut self.graph_pipelines;
         if palette.iter().any(MaterialGpu::is_transparent_crystal) {
-            graph.crystal.get_or_insert_with(|| CrystalPipelines {
-                lighting: make_pipeline_entry(
+            graph.crystal.get_or_insert_with(|| {
+                CrystalPipelines::new(
                     device,
-                    "graph crystal lighting",
+                    &self.overlay_params,
+                    &graph.water_layout,
                     &graph.shadow_layout,
                     &graph.water_shader,
-                    "crystal_lighting",
-                ),
-                paths: INTERFACE_PATH_SLOTS.map(|slots| {
-                    make_pipeline_with_constants(
-                        device,
-                        "graph crystal",
-                        &graph.water_layout,
-                        &graph.water_shader,
-                        "crystal",
-                        &[("PATH_SLOTS", slots)],
-                    )
-                }),
+                )
             });
         } else {
             graph.crystal = None;
@@ -3920,6 +3911,17 @@ impl ComputePresenter {
         encoder: &mut wgpu::CommandEncoder,
         view: &Params,
     ) -> ActiveSubExtents {
+        // Terrain and palette changes invalidate the corner integrals.
+        // Moving bodies, clouds and the direct beam are evaluated live.
+        if let Some(crystal) = &mut self.graph_pipelines.crystal {
+            crystal.prepare(
+                device,
+                encoder,
+                self.lighting_changed || self.ice_sky_dirty,
+                self.light_table.has_bulk_crystals(),
+            );
+            self.ice_sky_dirty = false;
+        }
         let extents = ActiveSubExtents::from_render(self.render_width, self.render_height);
         self.write_bloom_mip_params(queue, extents);
         self.atmosphere.write_frame_params(
@@ -4182,9 +4184,9 @@ impl ComputePresenter {
         if self.light_table.has_crystals()
             && let Some(pipelines) = &self.graph_pipelines.crystal
         {
-            graph.batch(encoder, "ice and glass").tiles(
-                "crystal",
-                &pipelines.paths[path_bank],
+            pipelines.trace(
+                &mut graph.batch(encoder, "ice and glass"),
+                self,
                 &bindings.water,
                 interface_tiles,
             );

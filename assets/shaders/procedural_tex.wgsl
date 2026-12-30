@@ -180,16 +180,13 @@ fn voronoi_2d(p: vec2<f32>) -> Voronoi2D {
             let rnd = proc_hash2_2(cell);
             let offset = vec2<f32>(f32(dx), f32(dy)) + (0.12 + rnd * 0.76) - f;
             let dist2 = dot(offset, offset);
-            if (dist2 < d1) {
-                d2 = d1;
-                next_vec = best_vec;
-                d1 = dist2;
-                best_vec = offset;
-                best_id = rnd.x;
-            } else if (dist2 < d2) {
-                d2 = dist2;
-                next_vec = offset;
-            }
+            let closer = dist2 < d1;
+            let next = dist2 < d2;
+            d2 = select(d2, select(dist2, d1, closer), next);
+            next_vec = select(next_vec, select(offset, best_vec, closer), next);
+            d1 = min(d1, dist2);
+            best_vec = select(best_vec, offset, closer);
+            best_id = select(best_id, rnd.x, closer);
         }
     }
 

@@ -421,9 +421,17 @@ fn partial_s64_rebuild_and_incremental_arena_upload_updates_rendered_pixel() {
 
 #[test]
 fn near_pages_match_tree_traversal_after_wrapping_and_eviction() {
+    let gpu = shared_gpu_optional();
+    // Exercise both the compact branch table and the wrapping window.
+    for (near, distant) in [(S64Lod::L2, S64Lod::L2), (S64Lod::L1, S64Lod::L0)] {
+        compare_indexed_walls(&gpu, near, distant);
+    }
+}
+
+fn compare_indexed_walls(gpu: &TestGpu, near: S64Lod, distant: S64Lod) {
     let mut builder = S64Builder::new();
-    // The two walls use the same page. A third wall lies beyond the
-    // directory so rays through a hole must resume tree traversal.
+    // The two walls alias in the wrapping window. A third wall is
+    // visible through the hole and lies outside that window.
     let west = ChunkCoord { x: -2, y: 0, z: -1 };
     let east = ChunkCoord { x: 2, ..west };
     let far = ChunkCoord { z: -4, ..west };
@@ -436,13 +444,12 @@ fn near_pages_match_tree_traversal_after_wrapping_and_eviction() {
         }
     }
     let red = builder.build_for_chunk_material(&material);
-    let green = builder.build_for_chunk_lod(&solid_wall_chunk(2), S64Lod::L1);
-    let blue = builder.build_for_chunk_lod(&solid_wall_chunk(3), S64Lod::L0);
+    let green = builder.build_for_chunk_lod(&solid_wall_chunk(2), near);
+    let blue = builder.build_for_chunk_lod(&solid_wall_chunk(3), distant);
     let palette = test_palette();
-    let gpu = shared_gpu_optional();
     let (d, q) = (&gpu.device, &gpu.queue);
-    let mut indexed = make_horizon_presenter(&gpu, &palette);
-    let mut tree = make_horizon_presenter(&gpu, &palette);
+    let mut indexed = make_horizon_presenter(gpu, &palette);
+    let mut tree = make_horizon_presenter(gpu, &palette);
     for (coord, wall) in [(west, &red), (east, &green), (far, &blue)] {
         indexed.upsert_chunk_s64(coord, wall).unwrap();
     }
@@ -487,7 +494,6 @@ fn near_pages_match_tree_traversal_after_wrapping_and_eviction() {
             }
         }
     }
-    drop(gpu);
 }
 
 #[test]

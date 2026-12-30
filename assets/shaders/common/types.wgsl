@@ -83,6 +83,8 @@ struct Params {
     surface_gravity_m_s2: f32,
     // Linear straw reflectance and mean turf shading at the horizon.
     turf: vec4<f32>,
+    // Separating normal and maximum occupied L1 height from the camera voxel.
+    sky_plane: vec4<f32>,
 }
 
 // Shared with the host's Params.
@@ -96,6 +98,7 @@ const SCENE_MIN_LIGHT_SAMPLES = 64u;
 const SCENE_SURFACE_MAP = 128u;
 const SCENE_NEAR_FIELD = 256u;
 const SCENE_NO_TURF = 512u;
+const SCENE_COMPACT = 1024u;
 
 /// Dynamic `VoxelBody` motion region for body-relative motion vector emission.
 /// Mirrors `BodyMotionRegion` in `render/src/drs.rs`.

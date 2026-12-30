@@ -34,8 +34,8 @@ const DOMINANT_MATERIAL_SHIFT: u32 = 32;
 pub(crate) const UNIFORM_OCTANTS_SHIFT: u32 = 48;
 const DOMINANT_MATERIAL_MASK: u64 = 0xFFFF;
 
-pub(crate) const fn occupied_root(header: u64) -> bool {
-    header & HEADER_ROOT_MASK_MASK != 0
+pub(crate) const fn root_mask(header: u64) -> u8 {
+    (header & HEADER_ROOT_MASK_MASK) as u8
 }
 
 const ROOT_CHILD_AXIS: usize = 16;

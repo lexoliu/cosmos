@@ -38,7 +38,7 @@ use crate::restir::{
     DiReservoirGpu, GiReservoirGpu, GpuLightTable, RestirParams,
 };
 use crate::s64::S64;
-use crate::shader::{resolve_includes, sources};
+use crate::shader::{resolve_for_features, sources};
 use crate::stbn::StbnTexture;
 use crate::upscale::{ComputeTAAU, TemporalUpscaleInputs, TemporalUpscaler};
 use crate::{DynamicResolutionController, GpuContext, QualityTier, RenderScale};
@@ -188,6 +188,7 @@ pub(crate) struct Params {
     sky_filter: [f32; 3],
     surface_gravity_m_s2: f32,
     turf: [f32; 4],
+    sky_plane: [f32; 4],
 }
 
 impl Params {
@@ -202,6 +203,7 @@ impl Params {
     const SURFACE_MAP: u32 = 128;
     const NEAR_FIELD: u32 = 256;
     const NO_TURF: u32 = 512;
+    const COMPACT: u32 = 1024;
 
     pub(crate) fn for_reference(
         width: u32,
@@ -272,6 +274,7 @@ impl Params {
             first_liquid_layer: 1,
             sky_filter: [1.0; 3],
             turf: crate::PlanetSurfaceSample::TURF,
+            sky_plane: [0.0; 4],
             surface_gravity_m_s2: PlanetAtmosphereConfig::earth_like().surface_gravity_m_s2,
         }
     }
@@ -1097,7 +1100,7 @@ impl GraphTextures {
 #[derive(Debug)]
 struct GraphPipelines {
     interaction_probe: wgpu::ComputePipeline,
-    raymarch: [wgpu::ComputePipeline; 2],
+    raymarch: [[wgpu::ComputePipeline; 2]; TERRAIN_VARIANTS.len()],
     raymarch_layout: wgpu::BindGroupLayout,
     shadow: wgpu::ComputePipeline,
     shadow_1tap: wgpu::ComputePipeline,
@@ -1209,13 +1212,15 @@ impl GraphPipelines {
             &raymarch_shader,
             "update_interaction_probe",
         );
-        let raymarch = make_medium_pipelines(
-            device,
-            "graph raymarch",
-            &raymarch_layout,
-            &raymarch_shader,
-            &[],
-        );
+        let raymarch = TERRAIN_VARIANTS.map(|constants| {
+            make_medium_pipelines(
+                device,
+                "graph raymarch",
+                &raymarch_layout,
+                &raymarch_shader,
+                constants,
+            )
+        });
 
         let shadow_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("graph shadow bgl"),
@@ -1788,7 +1793,7 @@ fn make_modules<const N: usize>(
 fn make_shader(device: &wgpu::Device, label: &str, src: &str) -> wgpu::ShaderModule {
     device.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: Some(label),
-        source: wgpu::ShaderSource::Wgsl(Cow::Owned(resolve_includes(src))),
+        source: wgpu::ShaderSource::Wgsl(Cow::Owned(resolve_for_features(src, device.features()))),
     })
 }
 
@@ -1800,6 +1805,14 @@ fn make_pipeline(
 ) -> wgpu::ComputePipeline {
     make_pipeline_entry(device, label, bg_layout, shader, "main")
 }
+
+// The camera and crystal paths share the same residency and material
+// inventory. See ComputePresenter::terrain_variant for the selection.
+const TERRAIN_VARIANTS: [&[(&str, f64)]; 3] = [
+    &[],
+    &[("COMPACT_INDEX", 1.0)],
+    &[("COMPACT_INDEX", 1.0), ("WHOLE_VOXELS", 1.0)],
+];
 
 // Each view is wholly in air or water. Specialize before GPU code
 // generation so the other medium's ray traversal cannot raise the
@@ -2596,6 +2609,11 @@ impl ComputePresenter {
         let scene = self.scene_params(self.render_width, self.render_height, self.exposure);
         Params {
             preset: self.preset,
+            sky_plane: if self.legacy_scene_words.is_none() {
+                self.scene_arena.arena().sky_plane(self.camera_origin)
+            } else {
+                [0.0; 4]
+            },
             frame_index: self.frame_index,
             shadow_taps: self.effective_shadow_taps(),
             // Retain one ray pair per group. Spread the remainder
@@ -2628,8 +2646,7 @@ impl ComputePresenter {
             scene_flags: scene.scene_flags
                 | (u32::from(!self.scene_lights_dirty && !self.light_table.has_turf())
                     * Params::NO_TURF)
-                | (u32::from(self.legacy_scene_words.is_none() && self.scene_arena.has_index())
-                    * Params::NEAR_FIELD)
+                | self.terrain_index_flag()
                 | (u32::from(self.target_voxel.is_some()) * Params::SELECTION)
                 | (u32::from(self.submerged) * Params::SUBMERGED)
                 | (u32::from(self.reuse_lighting()) * Params::LIGHTING_HISTORY)
@@ -3628,7 +3645,7 @@ impl ComputePresenter {
     fn sync_view_bodies(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
         if self.legacy_scene_words.is_none() {
             self.scene_arena
-                .sync_index(self.camera_origin, device, queue);
+                .sync_index(self.camera_origin, self.local_up(), device, queue);
         }
         if self
             .dynamic_bodies
@@ -3636,6 +3653,34 @@ impl ComputePresenter {
         {
             self.flush_dynamic_bodies(device, queue);
         }
+    }
+
+    fn terrain_index_flag(&self) -> u32 {
+        if self.legacy_scene_words.is_some() {
+            0
+        } else if self.scene_arena.has_compact_index() {
+            Params::COMPACT
+        } else {
+            u32::from(self.scene_arena.has_index()) * Params::NEAR_FIELD
+        }
+    }
+
+    fn terrain_variant(&self) -> usize {
+        if self.terrain_index_flag() != Params::COMPACT {
+            return 0;
+        }
+        // A severed canopy carries its terrain origin into the dynamic
+        // BVH. Animals use their own surfaces in all variants.
+        1 + usize::from(
+            !self.scene_lights_dirty
+                && !self.light_table.has_subcells()
+                && self
+                    .dynamic_bodies
+                    .scene()
+                    .descriptors()
+                    .iter()
+                    .all(|b| b.payload_meta[3] == 0),
+        )
     }
 
     fn encode_raymarch(
@@ -3657,7 +3702,9 @@ impl ComputePresenter {
         pass.set_bind_group(0, &bindings.raymarch, &[]);
         pass.dispatch_workgroups(1, 1, 1);
         if let Some([width, height]) = extent {
-            pass.set_pipeline(&self.graph_pipelines.raymarch[usize::from(self.submerged)]);
+            pass.set_pipeline(
+                &self.graph_pipelines.raymarch[self.terrain_variant()][usize::from(self.submerged)],
+            );
             pass.dispatch_workgroups(width.div_ceil(8), height.div_ceil(8), 1);
         }
     }

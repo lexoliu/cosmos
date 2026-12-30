@@ -170,6 +170,10 @@ const INCLUDES: &[(&str, &str)] = &[
     ("common/ice_sky.wgsl", sources::common::ICE_SKY_WGSL),
     ("common/crystal.wgsl", sources::common::CRYSTAL_WGSL),
     ("common/ice_work.wgsl", sources::common::ICE_WORK_WGSL),
+    (
+        "common/ice_slots.wgsl",
+        shader_source!("common/ice_slots.wgsl"),
+    ),
     ("common/ice_queue.wgsl", sources::common::ICE_QUEUE_WGSL),
     ("common/tonemap.wgsl", sources::common::TONEMAP_WGSL),
     ("common/brdf.wgsl", sources::common::BRDF_WGSL),
@@ -215,6 +219,10 @@ fn include_source(name: &str) -> &'static str {
 /// not themselves include.
 #[must_use]
 pub fn resolve_includes(source: &str) -> String {
+    resolve_for_features(source, wgpu::Features::empty())
+}
+
+pub(crate) fn resolve_for_features(source: &str, features: wgpu::Features) -> String {
     let mut expanded = Vec::new();
     let mut out = String::with_capacity(source.len());
     for line in source.lines() {
@@ -223,7 +231,13 @@ pub fn resolve_includes(source: &str) -> String {
                 continue;
             }
             expanded.push(name);
-            out.push_str(include_source(name));
+            let body =
+                if name == "common/ice_slots.wgsl" && features.contains(wgpu::Features::SUBGROUP) {
+                    shader_source!("common/ice_subgroups.wgsl")
+                } else {
+                    include_source(name)
+                };
+            out.push_str(body);
         } else {
             out.push_str(line);
         }
@@ -318,6 +332,28 @@ mod tests {
     fn lines_without_directives_pass_through_unchanged() {
         let source = "struct Params {\n    width: u32,\n}\n";
         assert_eq!(resolve_includes(source), source);
+    }
+
+    #[test]
+    fn both_ice_queue_paths_validate_with_their_device_features() {
+        for source in [sources::REFLECT_WGSL, sources::WATER_WGSL] {
+            for features in [wgpu::Features::empty(), wgpu::Features::SUBGROUP] {
+                let text = super::resolve_for_features(source, features);
+                let module = naga::front::wgsl::parse_str(&text).unwrap();
+                let mut caps = naga::valid::Capabilities::all();
+                caps.set(
+                    naga::valid::Capabilities::SUBGROUP,
+                    features.contains(wgpu::Features::SUBGROUP),
+                );
+                let info = naga::valid::Validator::new(naga::valid::ValidationFlags::all(), caps)
+                    .validate(&module);
+                info.unwrap();
+                assert_eq!(
+                    text.contains("subgroupExclusiveAdd"),
+                    features.contains(wgpu::Features::SUBGROUP)
+                );
+            }
+        }
     }
 
     #[test]

@@ -100,9 +100,16 @@ fn travel_crystal(ray: ptr<function, CrystalRay>, up: vec3<f32>, local_up: vec3<
     let start = (*ray).pos;
     let dir = (*ray).dir;
     let medium = (*ray).medium;
-    var hit: RayHit;
+    var terrain: RayHit;
+    var limit = MAX_WATER_TRACE_DIST;
     if (medium == 0u) {
-        hit = trace_scene(start, dir, 96.0);
+        limit = 96.0;
+        terrain = trace_static_scene(start, dir, limit);
+    } else {
+        terrain = trace_medium_static(start, dir, limit, medium);
+    }
+    let hit = nearest_surface(start, dir, limit, terrain);
+    if (medium == 0u) {
         if (!hit.hit) {
             // The GGX lobe already has a separate solar glint.
             var sky: vec3<f32>;
@@ -114,7 +121,6 @@ fn travel_crystal(ray: ptr<function, CrystalRay>, up: vec3<f32>, local_up: vec3<
             (*ray).sum += (*ray).weight * sky;
         }
     } else {
-        hit = trace_medium(start, dir, MAX_WATER_TRACE_DIST, medium);
         let water = is_liquid_water(medium);
         if (secondary || !water || !hit.hit || !is_backing(hit)) {
             var volume: MediumSegment;

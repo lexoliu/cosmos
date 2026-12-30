@@ -180,6 +180,21 @@ pub(crate) struct SceneBounds {
 }
 
 impl SceneBounds {
+    pub(crate) fn chunk_box(&self) -> Option<([i32; 3], [usize; 3])> {
+        let mut first = [0; 3];
+        let mut size = [0; 3];
+        for (i, planes) in self.resident.iter().enumerate() {
+            let (&lo, _) = planes.first_key_value()?;
+            let (&hi, _) = planes.last_key_value()?;
+            // The direct shader uses exact, chunk-aligned i32 voxel bounds.
+            lo.checked_mul(CHUNK_AXIS)?;
+            hi.checked_add(1)?.checked_mul(CHUNK_AXIS)?;
+            first[i] = lo;
+            size[i] = lo.abs_diff(hi) as usize + 1;
+        }
+        Some((first, size))
+    }
+
     pub(crate) fn insert(&mut self, coord: ChunkCoord, occupied: bool) {
         for (axis, value) in [coord.x, coord.y, coord.z].into_iter().enumerate() {
             *self.resident[axis].entry(value).or_default() += 1;
@@ -233,6 +248,95 @@ impl SceneBounds {
     }
 }
 
+// A support plane of the resident terrain along local up. A chunk
+// whose highest corner is below the current maximum cannot raise it.
+// Only the masks are needed, even when a mixed leaf holds 64 materials.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct SkyPlane {
+    normal: [f32; 3],
+    height: f64,
+    pub(crate) peak: Option<ChunkCoord>,
+}
+
+impl SkyPlane {
+    pub(crate) const fn new(normal: [f32; 3]) -> Self {
+        Self {
+            normal,
+            height: f64::NEG_INFINITY,
+            peak: None,
+        }
+    }
+
+    fn project(self, p: [i32; 3]) -> f64 {
+        let [x, y, z] = self.normal.map(f64::from);
+        f64::mul_add(
+            z,
+            f64::from(p[2]),
+            f64::mul_add(y, f64::from(p[1]), x * f64::from(p[0])),
+        )
+    }
+
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "subtract camera in f64 before projecting in shader precision"
+    )]
+    pub(crate) fn relative_to(self, camera: [i32; 3]) -> [f32; 4] {
+        if self.peak.is_none() {
+            return [0.0; 4];
+        }
+        let [x, y, z] = self.normal;
+        [x, y, z, (self.height - self.project(camera)) as f32]
+    }
+
+    pub(crate) fn include(&mut self, scene: SceneView<'_>, coord: ChunkCoord, offset: u32) {
+        let edge = self
+            .normal
+            .map(|v| f64::from(v.max(0.0)))
+            .into_iter()
+            .sum::<f64>();
+        let base = self.project([coord.x, coord.y, coord.z]) * f64::from(CHUNK_AXIS);
+        if f64::mul_add(f64::from(CHUNK_AXIS), edge, base) <= self.height {
+            return;
+        }
+        let header = scene.s64_word(offset);
+        let coarse = S64Lod::from_bits(((header >> 24) & 3) as u8) == S64Lod::L0;
+        let mut roots = u32::from(crate::s64::root_mask(header));
+        let mut branch = offset + 1;
+        while roots != 0 {
+            let root = roots.trailing_zeros().cast_signed();
+            roots &= roots - 1;
+            let corner = [root & 1, (root >> 1) & 1, root >> 2];
+            let origin = self
+                .project(corner)
+                .mul_add(f64::from(ROOT_CHILD_AXIS), base);
+            let high = f64::mul_add(f64::from(ROOT_CHILD_AXIS), edge, origin);
+            let address = branch;
+            branch += 2;
+            if high <= self.height {
+                continue;
+            }
+            if coarse {
+                self.height = high;
+                self.peak = Some(coord);
+                continue;
+            }
+            // L1 may fill the whole 4 m cube, including the air next to
+            // a thin sheet. Enclose that cube at both L1 and L2.
+            let mut mask = scene.s64_word(address);
+            while mask != 0 {
+                let leaf = mask.trailing_zeros().cast_signed();
+                mask &= mask - 1;
+                let corner = [leaf & 3, (leaf >> 2) & 3, leaf >> 4];
+                let top = (self.project(corner) + edge).mul_add(f64::from(LEAF_AXIS), origin);
+                if top > self.height {
+                    self.height = top;
+                    self.peak = Some(coord);
+                }
+            }
+        }
+    }
+}
+
 /// The GPU reads the header as aligned pairs of u32 words even
 /// when the first word tells it the scene is empty.
 pub(crate) const fn shader_words(words: &[u32]) -> &[u32] {
@@ -271,7 +375,7 @@ pub fn pack_scene_words(chunk_gpu: &ChunkGpuManager) -> Vec<u32> {
         if source.is_empty() {
             continue;
         }
-        bounds.insert(chunk.coord, crate::s64::occupied_root(source[0]));
+        bounds.insert(chunk.coord, crate::s64::root_mask(source[0]) != 0);
 
         let offset = payload_words.len() / 2;
         for &word in source {
@@ -320,6 +424,12 @@ fn insert_hash_slot(table: &mut [u32], capacity: usize, coord: ChunkCoord, offse
         index = (index + 1) & mask;
     }
     unreachable!("chunk hash table is sized at twice the chunk count and cannot fill");
+}
+
+pub(crate) struct CompactBranch {
+    pub(crate) dominant: MaterialId,
+    pub(crate) payload: u32,
+    pub(crate) leaves: [u32; 64],
 }
 
 /// Read-only view over a packed scene buffer, mirroring the WGSL decode.
@@ -510,6 +620,50 @@ impl<'a> SceneView<'a> {
         ];
 
         self.sample_leaf(self.resolve_leaf(offset, local, min_lod), local)
+    }
+
+    // One packed page per occupied 16 m branch. S64 stores the mixed
+    // payloads consecutively, sixteen u64s per leaf. Only the dominant
+    // material of a mixed leaf has a narrower field than in S64.
+    pub(crate) fn compact_branch(&self, offset: u32, root: usize) -> Option<CompactBranch> {
+        let header = self.s64_word(offset);
+        let rank = (header & ((1 << root) - 1)).count_ones();
+        let branch = offset + 1 + 2 * rank;
+        let mask = self.s64_word(branch);
+        let info = self.s64_word(branch + 1);
+        let descriptors = offset + 1 + 2 * ((header >> 8) & 15) as u32;
+        let mixed = self.payload_base() / 2 + descriptors + ((header >> 12) & 4095) as u32;
+        let mut descriptor = descriptors + (info & 0xffff_ffff) as u32;
+        let mut leaves = [0; 64];
+        let mut base = None;
+        for (index, entry) in leaves.iter_mut().enumerate() {
+            if mask & (1 << index) == 0 {
+                let leaf = ResolvedLeaf::empty_leaf(mask, i32::try_from(index).expect("leaf"));
+                let span = leaf.0[1] & !UNIFORM_LEAF_FLAG_HI;
+                *entry = UNIFORM_LEAF_FLAG_HI | (span << 16);
+                continue;
+            }
+            let word = self.s64_word(descriptor);
+            descriptor += 1;
+            let high = (word >> 32) as u32;
+            let low = (word & 0xffff_ffff) as u32;
+            if high & UNIFORM_LEAF_FLAG_HI != 0 {
+                *entry = UNIFORM_LEAF_FLAG_HI | (LEAF_AXIS.cast_unsigned() << 16) | (low & 0xffff);
+                continue;
+            }
+            // 11 bits of material, 6 of relative payload, 8 uniform
+            // octants and 6 slice bits. Never truncate a palette id.
+            let relative = low.checked_sub(*base.get_or_insert(low))?;
+            if high & 0x4000_f800 != 0 || relative >= 64 * 16 || !relative.is_multiple_of(16) {
+                return None;
+            }
+            *entry = ((high & 0x3fff_0000) << 1) | ((relative / 16) << 11) | (high & 0x7ff);
+        }
+        Some(CompactBranch {
+            dominant: ((info >> 32) & 0xffff) as MaterialId,
+            payload: mixed + base.unwrap_or(0),
+            leaves,
+        })
     }
 
     pub(crate) fn resolved_chunk(&self, offset: u32) -> [ResolvedLeaf; LEAVES_PER_CHUNK] {

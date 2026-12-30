@@ -299,8 +299,11 @@ fn atmosphere_noon_sunset_and_distinct_planet_luts() {
     );
 }
 
+// The six compare_ tests warm the shared Vulkan pipelines one per
+// partition. Keep palettes that also compile the crystal queue in the
+// parallel part of the run.
 #[test]
-fn distant_surface_transmission_matches_the_reference_in_each_band() {
+fn compare_transmission_from_a_distant_emitter_in_each_band() {
     let gpu = shared_test_gpu();
     let (d, q) = (&gpu.device, &gpu.queue);
     let mut scene = ComputePresenter::new(d, wgpu::TextureFormat::Rgba16Float, 64, 64);
@@ -1795,7 +1798,7 @@ fn queued_crystal_paths_match_direct_rays_across_pages_in_air_and_water() {
 }
 
 #[test]
-fn compare_solar_disc_refraction_through_clear_glass() {
+fn disc_refraction_through_clear_glass_matches_the_reference() {
     let gpu = shared_test_gpu();
     let (d, q) = (&gpu.device, &gpu.queue);
     let (registry, palette, _) = crystal_palette();

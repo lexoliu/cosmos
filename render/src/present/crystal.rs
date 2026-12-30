@@ -1,5 +1,5 @@
 //! Crystal paths share the water bindings. A second group owns the
-//! view-independent corner samples and, on glaciers, the ray queue.
+//! view-independent corner samples and a queue shared by eye and reflection paths.
 
 use std::mem::offset_of;
 
@@ -13,17 +13,19 @@ use super::{
 const SKY_FACES: u32 = 1 << 16;
 const SKY_BYTES: u64 = SKY_FACES as u64 * size_of::<[[f32; 4]; 4]>() as u64;
 
-// Match IceWork in common/ice_queue.wgsl. A tile has 32 groups of
+// Match IceWork in common/ice_work.wgsl. A tile has 32 groups of
 // 2x2 or 2x3 pixels. Submerged pixels can send out two rays each.
 const LANES: u32 = 32;
 const MAX_TILE_RAYS: u32 = LANES * 6 * 2;
 // 448 whole tiles fit the 24 MiB budget including the directory.
 // Reserve one for a tile starting just before a page boundary.
 const CAPACITY: u32 = 448 * MAX_TILE_RAYS;
+// Either specular hit can launch a transmitted ray.
+const REFLECT_PIXELS: u32 = CAPACITY / 2;
 const PAGE_RAYS: u32 = CAPACITY - MAX_TILE_RAYS;
 const PAGES: u32 = 6;
 const DIRECTORY_TILES: u32 = PAGES * (PAGE_RAYS / (LANES * 4));
-const HEADER_BYTES: u64 = 10 * 4;
+const HEADER_BYTES: u64 = 12 * 4;
 const DIRECTORY_BYTES: u64 = DIRECTORY_TILES as u64 * (1 + LANES as u64) * 4;
 // Eight vec4s for the ray and three index streams.
 const WORK_BYTES: u64 =
@@ -41,7 +43,12 @@ struct Dispatches {
     solve: [u32; 4],
 }
 
-const _: () = assert!(WORK_BYTES + size_of::<Dispatches>() as u64 <= 24 << 20);
+const _: () = {
+    assert!(WORK_BYTES + size_of::<Dispatches>() as u64 <= 24 << 20);
+    // The reflection pass reuses one directory ticket per possible ray.
+    assert!(DIRECTORY_TILES * LANES >= CAPACITY);
+    assert!(REFLECT_PIXELS.is_multiple_of(64));
+};
 
 #[derive(Debug)]
 pub(super) struct CrystalPipelines {
@@ -66,10 +73,11 @@ impl CrystalPipelines {
     pub(super) fn new(
         device: &wgpu::Device,
         params: &wgpu::Buffer,
-        water: &wgpu::BindGroupLayout,
-        shadow: &wgpu::BindGroupLayout,
-        shader: &wgpu::ShaderModule,
+        graph: &super::GraphPipelines,
     ) -> Self {
+        let water = &graph.water_layout;
+        let shadow = &graph.shadow_layout;
+        let shader = &graph.water_shader;
         let sky = storage(device, "ice skylight", SKY_BYTES);
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("ice skylight"),
@@ -96,7 +104,7 @@ impl CrystalPipelines {
             publish: paths("publish_ice_sky", &[]),
             sky,
             sky_group,
-            queue: RayQueue::new(device, params, water, shader),
+            queue: RayQueue::new(device, params, graph),
         }
     }
 
@@ -105,12 +113,12 @@ impl CrystalPipelines {
         device: &wgpu::Device,
         encoder: &mut wgpu::CommandEncoder,
         invalidate: bool,
-        bulk: bool,
+        queued: bool,
     ) {
         if invalidate {
             encoder.clear_buffer(&self.sky, 0, None);
         }
-        if bulk {
+        if queued {
             let work = self.queue.work.get_or_insert_with(|| {
                 let rays = storage(device, "crystal rays", WORK_BYTES);
                 let bindings = bind(
@@ -129,6 +137,23 @@ impl CrystalPipelines {
         }
     }
 
+    fn crossings(scene: &ComputePresenter) -> u32 {
+        2 * (1 + scene.quality.reflection_bounces.max(1))
+    }
+
+    pub(super) fn reflect(
+        &self,
+        pass: &mut impl GraphPass,
+        scene: &ComputePresenter,
+        bindings: &super::bindings::SceneBindings,
+        half: (u32, u32),
+    ) {
+        pass.sequence("reflect", |pass| {
+            self.queue
+                .reflect(pass, bindings, half.0 * half.1, Self::crossings(scene));
+        });
+    }
+
     pub(super) fn trace(
         &self,
         pass: &mut impl GraphPass,
@@ -138,11 +163,17 @@ impl CrystalPipelines {
     ) {
         // One profiler interval covers every page, independent of viewport size.
         pass.sequence("crystal", |pass| {
+            // Publish the preceding frame before either eye or reflection
+            // paths start. A face touched by both ages just once per frame.
+            pass.set_pipeline(&self.publish);
+            pass.set_bind_group(0, water, &[]);
+            pass.set_bind_group(1, &self.sky_group, &[]);
+            pass.dispatch_workgroups(SKY_FACES.div_ceil(64), 1, 1);
             let groups = (tiles.0.div_ceil(8), tiles.1.div_ceil(8));
             if scene.light_table.has_bulk_crystals() {
                 let rows = if scene.wide_interface() { 3 } else { 2 };
                 let paths = 1 + u32::from(scene.submerged);
-                let crossings = 2 * (1 + scene.quality.reflection_bounces.max(1));
+                let crossings = Self::crossings(scene);
                 self.queue.trace(
                     pass,
                     water,
@@ -157,10 +188,6 @@ impl CrystalPipelines {
                 pass.set_bind_group(1, &self.sky_group, &[]);
                 pass.dispatch_workgroups(groups.0, groups.1, 1);
             }
-            pass.set_pipeline(&self.publish);
-            pass.set_bind_group(0, water, &[]);
-            pass.set_bind_group(1, &self.sky_group, &[]);
-            pass.dispatch_workgroups(SKY_FACES.div_ceil(64), 1, 1);
         });
     }
 }
@@ -185,15 +212,15 @@ struct RayQueue {
     lit: wgpu::ComputePipeline,
     resolve: wgpu::ComputePipeline,
     advance: wgpu::ComputePipeline,
+    begin_reflections: wgpu::ComputePipeline,
+    seed_reflections: wgpu::ComputePipeline,
+    resolve_reflections: wgpu::ComputePipeline,
 }
 
 impl RayQueue {
-    fn new(
-        device: &wgpu::Device,
-        params: &wgpu::Buffer,
-        water: &wgpu::BindGroupLayout,
-        shader: &wgpu::ShaderModule,
-    ) -> Self {
+    fn new(device: &wgpu::Device, params: &wgpu::Buffer, graph: &super::GraphPipelines) -> Self {
+        let water = &graph.water_layout;
+        let shader = &graph.water_shader;
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("ice skylight and rays"),
             entries: &[
@@ -225,7 +252,20 @@ impl RayQueue {
         let stage = |entry, inputs| {
             make_pipeline_with_constants(device, entry, &[inputs, &layout], shader, entry, &[])
         };
+        let reflection = |entry| {
+            make_pipeline_with_constants(
+                device,
+                entry,
+                &[&graph.reflect_layout, &layout],
+                &graph.reflect_shader,
+                entry,
+                &[],
+            )
+        };
         Self {
+            begin_reflections: stage("begin_reflections", &control),
+            seed_reflections: reflection("seed_reflections"),
+            resolve_reflections: reflection("resolve_reflections"),
             seed: stage("seed_ice", water),
             swap: stage("swap_ice", &control),
             solve: stage("solve_ice", water),
@@ -241,6 +281,62 @@ impl RayQueue {
         }
     }
 
+    fn control(&self, pass: &mut wgpu::ComputePass<'_>, pipeline: &wgpu::ComputePipeline) {
+        pass.set_pipeline(pipeline);
+        pass.set_bind_group(0, &self.controller, &[]);
+        pass.dispatch_workgroups(1, 1, 1);
+    }
+
+    fn indirect(
+        &self,
+        pass: &mut wgpu::ComputePass<'_>,
+        inputs: &wgpu::BindGroup,
+        pipeline: &wgpu::ComputePipeline,
+        offset: usize,
+    ) {
+        pass.set_pipeline(pipeline);
+        pass.set_bind_group(0, inputs, &[]);
+        pass.dispatch_workgroups_indirect(&self.commands, offset as u64);
+    }
+
+    fn transport(&self, pass: &mut wgpu::ComputePass<'_>, water: &wgpu::BindGroup, crossings: u32) {
+        for _ in 0..crossings {
+            self.control(pass, &self.swap);
+            self.indirect(pass, water, &self.solve, offset_of!(Dispatches, solve));
+            self.indirect(pass, water, &self.step, offset_of!(Dispatches, step));
+        }
+        self.indirect(pass, water, &self.shade, offset_of!(Dispatches, shade));
+    }
+
+    fn reflect(
+        &self,
+        pass: &mut wgpu::ComputePass<'_>,
+        bindings: &super::bindings::SceneBindings,
+        pixels: u32,
+        crossings: u32,
+    ) {
+        let work = self.work.as_ref().expect("prepared crystal queue");
+        pass.set_bind_group(1, &work.bindings, &[]);
+        // A full page holds two transmissions per pixel. Opaque hits
+        // release their slots, so later pages can have zero groups.
+        for _ in 0..pixels.div_ceil(REFLECT_PIXELS) {
+            self.control(pass, &self.begin_reflections);
+            self.indirect(
+                pass,
+                &bindings.reflect,
+                &self.seed_reflections,
+                offset_of!(Dispatches, seed),
+            );
+            self.transport(pass, &bindings.water, crossings);
+            self.indirect(
+                pass,
+                &bindings.reflect,
+                &self.resolve_reflections,
+                offset_of!(Dispatches, resolve),
+            );
+        }
+    }
+
     fn trace(
         &self,
         pass: &mut wgpu::ComputePass<'_>,
@@ -251,18 +347,6 @@ impl RayQueue {
     ) {
         let work = self.work.as_ref().expect("prepared crystal queue");
         pass.set_bind_group(1, &work.bindings, &[]);
-        let control = |pass: &mut wgpu::ComputePass<'_>, pipeline: &wgpu::ComputePipeline| {
-            pass.set_pipeline(pipeline);
-            pass.set_bind_group(0, &self.controller, &[]);
-            pass.dispatch_workgroups(1, 1, 1);
-        };
-        let indirect =
-            |pass: &mut wgpu::ComputePass<'_>, pipeline: &wgpu::ComputePipeline, offset: usize| {
-                pass.set_pipeline(pipeline);
-                pass.set_bind_group(0, water, &[]);
-                pass.dispatch_workgroups_indirect(&self.commands, offset as u64);
-            };
-
         // Only the first dispatch of a region needs all tiles. It assigns
         // one contiguous range per active tile. Later pages can be empty
         // even at full resolution, so the GPU supplies their group counts.
@@ -277,18 +361,13 @@ impl RayQueue {
                     pass.set_bind_group(0, water, &[]);
                     pass.dispatch_workgroups(region, 1, 1);
                 } else {
-                    indirect(pass, &self.seed, offset_of!(Dispatches, seed));
+                    self.indirect(pass, water, &self.seed, offset_of!(Dispatches, seed));
                 }
-                for _ in 0..crossings {
-                    control(pass, &self.swap);
-                    indirect(pass, &self.solve, offset_of!(Dispatches, solve));
-                    indirect(pass, &self.step, offset_of!(Dispatches, step));
-                }
-                indirect(pass, &self.shade, offset_of!(Dispatches, shade));
-                indirect(pass, &self.lit, offset_of!(Dispatches, shade));
-                indirect(pass, &self.resolve, offset_of!(Dispatches, resolve));
+                self.transport(pass, water, crossings);
+                self.indirect(pass, water, &self.lit, offset_of!(Dispatches, shade));
+                self.indirect(pass, water, &self.resolve, offset_of!(Dispatches, resolve));
                 if tiles > 0 || page + 1 < pages {
-                    control(pass, &self.advance);
+                    self.control(pass, &self.advance);
                 }
             }
         }

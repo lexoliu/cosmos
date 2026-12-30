@@ -33,6 +33,10 @@
 //!include "common/kulla_conty.wgsl"
 //!include "common/importance_sample.wgsl"
 //!include "common/stbn.wgsl"
+//!include "common/water.wgsl"
+//!include "procedural_tex.wgsl"
+//!include "common/ice_sky.wgsl"
+//!include "common/ice_work.wgsl"
 
 const REFL_MAX_DISTANCE: f32 = 96.0;
 const REFL_BOUNCE2_MAX_DISTANCE: f32 = 48.0;
@@ -48,72 +52,71 @@ fn reflected_fraction(crystal: bool, material: u32, n_dot_v: f32, v_dot_h: f32,
     return F_Schlick(v_dot_h, f0);
 }
 
-// The next specular bounce uses the same material footprint as the
-// diffuse return, including the coat on a moving body or a leaf cluster.
-struct ReflectedHit {
-    radiance: vec3<f32>,
-    normal: vec3<f32>,
-    albedo: vec3<f32>,
+// At each specular contact the transmitted lobe can reach different
+// geometry. Retain both paths until their contributions are summed.
+struct Reflection {
+    light: vec4<f32>,
+    first: CrystalRay,
+    second: CrystalRay,
 }
 
-fn shade_reflection_hit(hit: RayHit, hit_world: vec3<f32>) -> ReflectedHit {
-    let hit_n = normalize(vec3<f32>(hit.normal));
-    let albedo = bounce_color(hit, hit_world, hit_n, linear_sampler);
-    let emission = material_emission_of(hit.material);
-
-    let l = sun_dir();
-    let n_dot_l = max(dot(hit_n, l), 0.0);
-    var sun_vis = vec3<f32>(0.0);
-    if (n_dot_l > 0.0) {
-        sun_vis = trace_shadow_transmittance(hit_world + hit_n * 0.005, l, 48.0) * cloud_visibility(hit_world, l);
-    }
-
-    let diffuse_albedo = diffuse_reflectance(hit.material, albedo);
-    let direct = (diffuse_albedo * BRDF_INV_PI) * params.solar * n_dot_l * sun_vis;
-
-    // Gate ambient sky fill on local outward sky visibility so reflective
-    // surfaces inside sealed underground caves never leak outdoor daylight.
-    let sky_vis = trace_shadow_transmittance_coarse(hit_world + hit_n * 0.02, hit_n, 16.0);
-    let sky_amb = sky_radiance_indirect(hit_n);
-    let elevation = dot(hit_n, params.local_up);
-    let ground_amb = sky_radiance_indirect(-params.local_up);
-    let hemi = mix(ground_amb, sky_amb, 0.5 + 0.5 * elevation);
-    let ambient = diffuse_albedo * hemi * sky_vis * 0.35;
-
-    let emissive = albedo * emission;
-    return ReflectedHit(direct + ambient + emissive, hit_n, albedo);
-}
-
-/// Trace one reflection ray and return incoming radiance (optionally executing
-/// a second GGX bounce on reflective hit surfaces when `allow_second_bounce`).
+// Keep opaque and sky returns with the lobe that produced them.
 fn trace_reflection_radiance(
     origin: vec3<f32>,
     dir: vec3<f32>,
     max_dist: f32,
+    eye_distance: f32,
     allow_second_bounce: bool,
     pixel: vec2<u32>,
-) -> vec3<f32> {
+    volumes: bool,
+    result: ptr<function, Reflection>,
+) {
+    var footprint = eye_distance;
     var start = origin;
     var ray = dir;
     var limit = max_dist;
     var weight = vec3<f32>(1.0);
-    var radiance = vec3<f32>(0.0);
     let bounces = select(1u, 2u, allow_second_bounce);
     for (var bounce = 0u; bounce < bounces; bounce++) {
         let hit = trace_scene(start, ray, limit);
-        if (!hit.hit) {
-            return radiance + weight * cloud_reflection(ray, sky_radiance_indirect(ray));
-        }
-
+        var through = CrystalRay();
+        through.visibility = weight;
         let point = start + ray * hit.distance;
-        let surface = shade_reflection_hit(hit, point);
-        radiance += weight * surface.radiance;
-        if (bounce + 1u == bounces) {
+        footprint += hit.distance;
+        let crystal = volumes && hit.hit && terrain_crystal(hit);
+        var roughness: f32;
+        var surface = ReflectedHit();
+        if (!hit.hit) {
+            surface.radiance = cloud_reflection(ray, sky_radiance_indirect(ray));
+        } else if (crystal) {
+            let finish = secondary_crystal(hit, start, -ray, footprint);
+            roughness = finish.roughness;
+            surface.normal = dielectric_normal(ray, hit.normal, finish.normal);
+            surface.albedo = finish.albedo;
+            let f = fresnel_dielectric_exact(dot(-ray, surface.normal), IOR_AIR, medium_ior(hit.material));
+            if (f < 1.0) {
+                through.footprint = footprint;
+                through.medium = hit.material;
+                through.normal = hit.normal;
+                through.pos = offset_interface(point, -hit.normal);
+                through.dir = normalize(refract(ray, surface.normal, IOR_AIR / medium_ior(hit.material)));
+                through.layer = bitcast<vec4<u32>>(ice_frost(hit.material, finish.albedo, finish.roughness));
+                through.weight = vec3<f32>(1.0 - f);
+            }
+        } else {
+            roughness = material_roughness_of(hit.material);
+            surface = shade_reflection_hit(hit, point);
+        }
+        through.sum = surface.radiance;
+        if (bounce == 0u) {
+            (*result).first = through;
+        } else {
+            (*result).second = through;
+        }
+        if (!hit.hit || bounce + 1u == bounces) {
             break;
         }
-        let roughness = material_roughness_of(hit.material);
         let metal = material_metallic_of(hit.material);
-        let crystal = terrain_crystal(hit);
         if (!traces_reflection(metal, roughness, crystal)) {
             break;
         }
@@ -126,30 +129,23 @@ fn trace_reflection_radiance(
         let f = reflected_fraction(crystal, hit.material, n_dot_v, v_dot_h, f0);
         weight = f * sample.weight_g + kulla_conty_indirect_ms(n_dot_v, roughness, f0);
         ray = sample.dir;
-        if (dot(ray, n) <= 1e-4) {
-            ray = normalize(ray - n * (dot(ray, n) - 0.15));
+        if (dot(ray, hit.normal) <= 1e-4) {
+            ray = normalize(ray - hit.normal * (dot(ray, hit.normal) - 0.15));
         }
-        start = point + n * 0.004;
+        start = point + hit.normal * 0.004;
         limit = REFL_BOUNCE2_MAX_DISTANCE;
     }
-
-    return radiance;
 }
 
-@compute @workgroup_size(8, 8, 1)
-fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let out_size = half_render_size(params.width, params.height);
-    if (gid.x >= out_size.x || gid.y >= out_size.y) {
-        return;
-    }
-    let coord = vec2<i32>(i32(gid.x), i32(gid.y));
+fn reflect_at(pixel: vec2<u32>, volumes: bool) -> Reflection {
+    var result: Reflection;
+    let coord = vec2<i32>(pixel);
     let max_xy = vec2<i32>(max(i32(params.width) - 1, 0), max(i32(params.height) - 1, 0));
     let read = clamp(vec2<i32>(coord.x * 2 + 1, coord.y * 2 + 1), vec2<i32>(0, 0), max_xy);
 
     let pos_depth = textureLoad(pos_depth_in, read, 0);
     if (pos_depth.w <= 0.0) {
-        textureStore(reflect_out, coord, vec4<f32>(0.0));
-        return;
+        return result;
     }
 
     let normal_material = textureLoad(normal_material_in, read, 0);
@@ -158,10 +154,9 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let metallic = material_metallic_of(surface_material);
 
     // The water pass traces its own wave-normal reflection.
-    let crystal = crystal_boundary(normal_material.w);
+    let crystal = volumes && crystal_boundary(normal_material.w);
     if (is_liquid_water(surface_material) || !traces_reflection(metallic, surface.roughness, crystal)) {
-        textureStore(reflect_out, coord, vec4<f32>(0.0));
-        return;
+        return result;
     }
 
     let geom_n = normalize(decode_normal(normal_material.xyz));
@@ -176,7 +171,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let f0 = surface_f0(surface_material, surface.color);
 
     // STBN-driven GGX VNDF importance sampling.
-    let u = stbn_vec2(gid.xy, params.frame_index, 2u);
+    let u = stbn_vec2(pixel, params.frame_index, 2u);
     let sample = sample_ggx_vndf(n, v, surface.roughness, u);
     let n_dot_v = max(dot(n, v), 1e-4);
     let v_dot_h = max(dot(v, sample.h), 0.0);
@@ -198,18 +193,99 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 
     // A grazing ray across a frozen lake can reach the opposite bank
     // anywhere in the full-detail range used by the reference tracer.
-    let li = trace_reflection_radiance(
+    trace_reflection_radiance(
         origin,
         trace_dir,
         select(REFL_MAX_DISTANCE, SCENE_L2_MAX_DISTANCE, crystal),
+        pos_depth.w,
         allow_second_bounce,
-        gid.xy,
+        pixel,
+        volumes,
+        &result,
     );
 
     let fresnel = reflected_fraction(crystal, surface_material, n_dot_v, v_dot_h, f0);
     let single_scatter = select(vec3<f32>(0.0), fresnel * sample.weight_g, valid_ss);
     let multi_scatter = kulla_conty_indirect_ms(n_dot_v, surface.roughness, f0);
-    let contribution = max((single_scatter + multi_scatter) * li, vec3<f32>(0.0));
+    // Apply the Fresnel fraction to each complete transmission,
+    // then the specular weights from the inside out.
+    result.first.visibility = single_scatter + multi_scatter;
+    let li = result.first.sum + result.second.visibility * result.second.sum;
+    result.light = vec4<f32>(max(result.first.visibility * li, vec3<f32>(0.0)), 1.0);
+    return result;
+}
 
-    textureStore(reflect_out, coord, vec4<f32>(contribution, 1.0));
+// Scenes without transparent terrain need no continuation storage.
+@compute @workgroup_size(8, 8)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+    if (all(gid.xy < half_render_size(params.width, params.height))) {
+        textureStore(reflect_out, gid.xy, reflect_at(gid.xy, false).light);
+    }
+}
+
+fn send_reflected(id: u32, source: CrystalRay) {
+    var ray = source;
+    // The primary tile directory is free during the reflection pass.
+    let transmission = select(1.0, ray.weight.x, ray.medium != 0u);
+    ice_work.tickets[id] = bitcast<u32>(transmission);
+    if (ray.medium != 0u) {
+        ray.weight = vec3<f32>(1.0);
+        request_sky(id, &ray, ray.medium, radial_up_at(ray.pos));
+        enqueue_ice(id, false);
+    }
+    ice_work.rays[id] = ray;
+}
+
+var<workgroup> strip_start: u32;
+
+@compute @workgroup_size(REFLECT_LANES)
+fn seed_reflections(@builtin(local_invocation_index) lid: u32) {
+    let size = half_render_size(params.width, params.height);
+    let pixels = size.x * size.y;
+    // Reserve the worst case before claiming a strip. A pixel that
+    // finishes here returns its pair. A rejected group consumes no
+    // input, so the next page resumes at the first unclaimed strip.
+    if (lid == 0u) {
+        strip_start = pixels;
+        let used = atomicAdd(&ice_work.reserved_pairs, REFLECT_LANES);
+        if (used <= REFLECT_PIXELS - REFLECT_LANES) {
+            strip_start = atomicAdd(&ice_work.reflected_groups, 1u) * REFLECT_LANES;
+        }
+    }
+    let lane = workgroupUniformLoad(&strip_start) + lid;
+    if (lane >= pixels) {
+        return;
+    }
+    // Adjacent lanes span a small patch of the same surface. Pack the
+    // final partial strip without padding, even when a page cuts it.
+    let row = 4u * (lane / (4u * size.x));
+    let rows = min(size.y - row, 4u);
+    let slot = lane - row * size.x;
+    let pixel = vec2<u32>(slot / rows, row + slot % rows);
+    let index = pixel.y * size.x + pixel.x;
+    var sample = reflect_at(pixel, true);
+    if (sample.first.medium == 0u && sample.second.medium == 0u) {
+        textureStore(reflect_out, pixel, sample.light);
+        atomicSub(&ice_work.reserved_pairs, 1u);
+        return;
+    }
+    let pair = atomicAdd(&ice_work.region_rays, 1u);
+    sample.first.pixel = index;
+    send_reflected(2u * pair, sample.first);
+    send_reflected(2u * pair + 1u, sample.second);
+}
+
+@compute @workgroup_size(64)
+fn resolve_reflections(@builtin(global_invocation_id) gid: vec3<u32>) {
+    if (gid.x >= atomicLoad(&ice_work.region_rays)) {
+        return;
+    }
+    let id = 2u * gid.x;
+    let index = ice_work.rays[id].pixel;
+    let width = half_render_size(params.width, params.height).x;
+    let pixel = vec2<u32>(index % width, index / width);
+    let first = bitcast<f32>(ice_work.tickets[id]) * ice_work.rays[id].sum;
+    let second = bitcast<f32>(ice_work.tickets[id + 1u]) * ice_work.rays[id + 1u].sum;
+    let light = ice_work.rays[id].visibility * (first + ice_work.rays[id + 1u].visibility * second);
+    textureStore(reflect_out, pixel, vec4<f32>(max(light, vec3<f32>(0.0)), 1.0));
 }

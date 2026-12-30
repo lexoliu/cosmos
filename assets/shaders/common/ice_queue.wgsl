@@ -1,41 +1,3 @@
-// A tile contains 32 groups of up to six samples. Below water
-// each sample has two lobes. A tile belongs to the page where its
-// first ray lands, so leave room for one tile crossing the page end.
-// See present/crystal.rs for the 24 MiB budget and the layout test.
-const TILE_LANES = 32u;
-const COHORTS = 6u;
-const MAX_TILE_RAYS = TILE_LANES * COHORTS * 2u;
-const ICE_JOBS = 448u * MAX_TILE_RAYS;
-const PAGE_JOBS = ICE_JOBS - MAX_TILE_RAYS;
-const PAGES = 6u;
-const MAX_TILES = PAGES * (PAGE_JOBS / (TILE_LANES * 4u));
-
-struct IceWork {
-    phase: u32,
-    ready: u32,
-    next_medium: atomic<u32>,
-    end_count: atomic<u32>,
-    next_air: atomic<u32>,
-    in_medium: u32,
-    page: u32,
-    region_rays: atomic<u32>,
-    miss_count: atomic<u32>,
-    pending: u32,
-
-    // The directory survives all pages in the region. A lane's ticket
-    // packs its ray offset above a bit per independently traced sample.
-    base: array<u32, MAX_TILES>,
-    tickets: array<u32, MAX_TILES * TILE_LANES>,
-
-    // Reorder indices after each crossing. The path records stay put
-    // through resolve, including those that terminated on the first hit.
-    even: array<u32, ICE_JOBS>,
-    odd: array<u32, ICE_JOBS>,
-    backing: array<u32, ICE_JOBS>,
-    rays: array<CrystalRay, ICE_JOBS>,
-}
-@group(1) @binding(1) var<storage, read_write> ice_work: IceWork;
-
 var<workgroup> tile_begin: u32;
 var<workgroup> tile_jobs: atomic<u32>;
 
@@ -78,6 +40,13 @@ fn active_tiles() -> u32 {
     return select(0u, n, atomicLoad(&ice_work.region_rays) > (ice_work.page % PAGES) * PAGE_JOBS);
 }
 
+fn reset_page() {
+    ice_work.phase = 0u;
+    atomicStore(&ice_work.next_medium, 0u);
+    atomicStore(&ice_work.end_count, 0u);
+    atomicStore(&ice_work.miss_count, 0u);
+}
+
 @compute @workgroup_size(1)
 fn advance_ice() {
     ice_work.page++;
@@ -85,10 +54,22 @@ fn advance_ice() {
         atomicStore(&ice_work.region_rays, 0u);
     }
     commands.seed = vec3<u32>(active_tiles(), 1u, 1u);
-    ice_work.phase = 0u;
-    atomicStore(&ice_work.next_medium, 0u);
-    atomicStore(&ice_work.end_count, 0u);
-    atomicStore(&ice_work.miss_count, 0u);
+    reset_page();
+}
+
+// The primary paths have been consumed. Each half-resolution pixel
+// can contribute a transmission at either of the two specular hits.
+@compute @workgroup_size(1)
+fn begin_reflections() {
+    let size = half_render_size(params.width, params.height);
+    let groups = (size.x * size.y + REFLECT_LANES - 1u) / REFLECT_LANES;
+    let left = groups - atomicLoad(&ice_work.reflected_groups);
+    // WebGPU guarantees 65535 workgroups per dimension. Another
+    // page can pick up the remaining strips even at native 8K.
+    commands.seed = vec3<u32>(min(left, 65535u), 1u, 1u);
+    atomicStore(&ice_work.reserved_pairs, 0u);
+    atomicStore(&ice_work.region_rays, 0u);
+    reset_page();
 }
 
 // Four 16-lane corner integrals per group. Zenith and sun rays
@@ -112,32 +93,12 @@ fn swap_ice() {
     commands.step = groups;
     if (ice_work.phase == 1u) {
         commands.shade = groups;
-        commands.resolve = vec3<u32>(active_tiles(), 1u, 1u);
-    }
-}
-
-fn enqueue_ice(id: u32, air: bool) {
-    var slot: u32;
-    if (air) {
-        slot = ICE_JOBS - 1u - atomicAdd(&ice_work.next_air, 1u);
-    } else {
-        slot = atomicAdd(&ice_work.next_medium, 1u);
-    }
-    if ((ice_work.phase & 1u) == 0u) {
-        ice_work.even[slot] = id;
-    } else {
-        ice_work.odd[slot] = id;
-    }
-}
-
-fn request_sky(id: u32, ray: ptr<function, CrystalRay>, material: u32, up: vec3<f32>) {
-    let query = lookup_sky(material, (*ray).pos, (*ray).normal, up);
-    (*ray).slot = query.slot;
-    (*ray).sky = query.value;
-    if (query.slot != SKY_READY) {
-        // Each ray is either finished or active, never both. Their lists
-        // share a buffer, growing from opposite ends.
-        ice_work.backing[ICE_JOBS - 1u - atomicAdd(&ice_work.miss_count, 1u)] = id;
+        if (secondary_page()) {
+            let pairs = atomicLoad(&ice_work.region_rays);
+            commands.resolve = vec3<u32>((pairs + 63u) / 64u, 1u, 1u);
+        } else {
+            commands.resolve = vec3<u32>(active_tiles(), 1u, 1u);
+        }
     }
 }
 
@@ -205,7 +166,7 @@ fn solve_ice(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(local_invoc
     let pixel = vec2<u32>(pixel_index % params.width, pixel_index / params.width);
     let normal = ice_work.rays[id].normal;
     let pos = ice_work.rays[id].pos;
-    let first = ice_work.phase == 1u;
+    let first = !secondary_page() && ice_work.phase == 1u;
     var point = pos;
     if (first) {
         point = camera_origin() + textureLoad(pos_depth_in, pixel, 0).xyz;
@@ -316,20 +277,24 @@ fn step_ice(@builtin(global_invocation_id) gid: vec3<u32>) {
     let item = select(gid.x, ICE_JOBS - (ice_work.ready - gid.x), gid.x >= ice_work.in_medium);
     let id = queued_id(item);
     var ray = ice_work.rays[id];
-    let entry = ray_origin_point(ray.pixel);
+    let secondary = secondary_page();
+    var entry = ray.pos;
+    if (!secondary) {
+        entry = ray_origin_point(ray.pixel);
+    }
     let up = radial_up_at(entry);
     var local_up = up;
-    if (phase > 1u && ray.medium != 0u) {
+    if (!secondary && phase > 1u && ray.medium != 0u) {
         local_up = radial_up_at(ray.pos);
     }
     let access = ray_access(ray);
-    if (phase == 1u) {
+    if (!secondary && phase == 1u) {
         ray.visibility = ice_illumination(up, access);
         if (is_liquid_water(ray.medium)) {
             ray.pos = offset_interface(entry, ray.normal);
         }
     }
-    let hit = travel_crystal(&ray, up, local_up, access);
+    let hit = travel_crystal(&ray, up, local_up, access, secondary);
     if (hit.hit && is_backing(hit)) {
         // Once the path ends, reuse the sky slot and frost layer.
         ray.normal = hit.normal;
@@ -339,7 +304,7 @@ fn step_ice(@builtin(global_invocation_id) gid: vec3<u32>) {
         ice_work.backing[atomicAdd(&ice_work.end_count, 1u)] = id;
     } else if (!hit.hit || phase == crystal_crossings()) {
         ice_work.rays[id].sum = ray.sum;
-        if (phase == 1u) {
+        if (!secondary && phase == 1u) {
             ice_work.rays[id].visibility = ray.visibility;
         }
     } else {
@@ -365,6 +330,12 @@ fn shade_ice(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
     let id = ice_work.backing[gid.x];
     let ray = ice_work.rays[id];
+    if (secondary_page()) {
+        let hit = backing_hit(ray);
+        let solid = shade_reflection_hit(hit, ray.pos + ray.dir * hit.distance);
+        ice_work.rays[id].sum = ray.sum + ray.weight * solid.radiance;
+        return;
+    }
     if (!is_liquid_water(ray.medium)) {
         let hit = backing_hit(ray);
         let access = exterior_visibility(hit, ray.pos + ray.dir * hit.distance);

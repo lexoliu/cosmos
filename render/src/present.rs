@@ -1117,6 +1117,7 @@ struct GraphPipelines {
     denoise_spatial: wgpu::ComputePipeline,
     denoise_layout: wgpu::BindGroupLayout,
     reflect: wgpu::ComputePipeline,
+    reflect_shader: wgpu::ShaderModule,
     reflect_layout: wgpu::BindGroupLayout,
     sss: wgpu::ComputePipeline,
     sss_layout: wgpu::BindGroupLayout,
@@ -1738,6 +1739,7 @@ impl GraphPipelines {
             denoise_spatial,
             denoise_layout,
             reflect,
+            reflect_shader,
             reflect_layout,
             sss,
             sss_layout,
@@ -3463,15 +3465,9 @@ impl ComputePresenter {
         // palette without a transmissive solid never needs this traversal.
         let graph = &mut self.graph_pipelines;
         if palette.iter().any(MaterialGpu::is_transparent_crystal) {
-            graph.crystal.get_or_insert_with(|| {
-                CrystalPipelines::new(
-                    device,
-                    &self.overlay_params,
-                    &graph.water_layout,
-                    &graph.shadow_layout,
-                    &graph.water_shader,
-                )
-            });
+            if graph.crystal.is_none() {
+                graph.crystal = Some(CrystalPipelines::new(device, &self.overlay_params, graph));
+            }
         } else {
             graph.crystal = None;
         }
@@ -3918,7 +3914,7 @@ impl ComputePresenter {
                 device,
                 encoder,
                 self.lighting_changed || self.ice_sky_dirty,
-                self.light_table.has_bulk_crystals(),
+                self.light_table.has_crystals(),
             );
             self.ice_sky_dirty = false;
         }
@@ -4357,12 +4353,18 @@ impl ComputePresenter {
             );
         }
         if shade_air {
-            pass.tiles(
-                "reflect",
-                &self.graph_pipelines.reflect,
-                &bindings.reflect,
-                extents.half,
-            );
+            if self.light_table.has_crystals()
+                && let Some(crystal) = &self.graph_pipelines.crystal
+            {
+                crystal.reflect(pass, self, bindings, extents.half);
+            } else {
+                pass.tiles(
+                    "reflect",
+                    &self.graph_pipelines.reflect,
+                    &bindings.reflect,
+                    extents.half,
+                );
+            }
             pass.tiles(
                 "denoise_reflect_temporal",
                 &self.graph_pipelines.denoise_temporal,

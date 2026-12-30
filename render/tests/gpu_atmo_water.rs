@@ -1870,7 +1870,9 @@ fn temporal_crystal_paths_keep_the_ice_glass_seam_in_air_and_water() {
     // At 37 pixels and 60 degrees the centres of adjacent pixels are
     // 8 cm apart on the near sheet and 30 cm apart on the distant one.
     // The latter exercises the projected footprint beyond the 25 cm limit.
-    for (medium, pane) in [(0, 14), (liquid, 14), (0, 7), (liquid, 7)] {
+    // Start underwater with a thin sheet. The first frame initializes
+    // reflection history before any above-water frame could supply a queue.
+    for (medium, pane) in [(liquid, 14), (0, 14), (0, 7), (liquid, 7)] {
         // The nearby sheet stays in the workgroup. The distant slab
         // fills a four-metre leaf and sends the same phases to the queue.
         let start = if pane == 7 { 4 } else { pane };
@@ -1953,22 +1955,152 @@ fn temporal_crystal_paths_keep_the_ice_glass_seam_in_air_and_water() {
     }
 }
 
+// Half a metre above a black-backed sheet. The central rays have an
+// incidence cosine near 1/8, where Schlick overestimates the ice return.
+fn grazing_sheet(
+    gpu: &TestGpu,
+    palette: &mut [MaterialGpu],
+    emitter: u16,
+    backing: u16,
+) -> ComputePresenter {
+    // A smooth source keeps the incident light independent of its footprint.
+    palette[usize::from(emitter)].albedo_roughness[3] = 0.15;
+    palette[usize::from(backing)].albedo_roughness = [0.0, 0.0, 0.0, 1.0];
+    let mut presenter = crystal_presenter(gpu, palette, 48, 64);
+    presenter.set_camera_origin(16, 16, 29);
+    presenter.set_camera_angles(0.0, -0.125_f32.asin());
+    presenter
+}
+
+#[test]
+fn reflected_panes_keep_both_bounces_across_queue_pages() {
+    let gpu = shared_test_gpu();
+    let (device, queue) = (&gpu.device, &gpu.queue);
+    let (registry, mut palette, red) = crystal_palette();
+    let glass = registry.id_of("glass").unwrap();
+    palette[usize::from(red)].albedo_roughness = [1.0, 0.0, 0.0, 0.15];
+    let blue = u16::try_from(palette.len()).unwrap();
+    palette.push(MaterialGpu {
+        albedo_roughness: [0.0, 0.0, 1.0, 0.15],
+        ..palette[usize::from(red)]
+    });
+
+    // The eye faces the blue lamp through glass. Its reflection reaches
+    // the red lamp through the opposite pane. Only a second reflection
+    // can carry blue light into the raw specular buffer.
+    let cells = std::array::from_fn(|i| match LocalPos::from_index(i).z {
+        13 => blue,
+        14 | 20 => glass,
+        21 => red,
+        _ => 0,
+    });
+    // 321 × 297 samples exceed the 86,016 pairs on one page and leave
+    // both a partial strip and a partial workgroup at the end.
+    let mut p = crystal_presenter(&gpu, &palette, 643, 595);
+    p.upsert_chunk_s64(
+        ChunkCoord { x: 0, y: 0, z: 0 },
+        &S64Builder::new().build_for_chunk_material(&cells),
+    )
+    .unwrap();
+    p.flush_scene_arena(device, queue);
+    let mut sample = |tier| {
+        p.set_quality(tier);
+        p.reset_temporal_history();
+        let (w, h, raw) = p.render_and_readback_reflect_raw(device, queue);
+        assert_eq!((w, h), (321, 297));
+        assert!(
+            raw.iter()
+                .all(|px| px[3] > 0.0 && px.iter().all(|v| v.is_finite()))
+        );
+        assert!(raw.iter().filter(|px| px[0] > 0.1).count() > 86_016);
+        mean_rgb(&raw, w, w / 2 - 8, h / 2 - 8, w / 2 + 8, h / 2 + 8)
+    };
+    let one = sample(QualityTier::STANDARD);
+    let two = sample(QualityTier::HIGH);
+    let pane = palette[usize::from(glass)];
+    let n = pane.metallic_emission_opacity_ior[3];
+    let sigma = pane.absorption_subsurface;
+    // Near normal incidence the extra reflection contributes F0. Both
+    // lamps traverse one metre of glass, at different wavelengths.
+    let ratio = ((n - 1.0) / (n + 1.0)).powi(2) * (sigma[0] - sigma[2]).exp();
+    assert!(one[0] > 0.1 && one[2] < 1e-4, "{one:?}");
+    assert!((one[0] - two[0]).abs() < 1e-3, "{one:?} vs {two:?}");
+    assert!(
+        (two[2] / two[0] - ratio).abs() < 0.005,
+        "{two:?} vs {ratio}"
+    );
+}
+
+#[test]
+fn reflected_light_crosses_a_second_pane_before_reaching_the_emitter() {
+    let gpu = shared_test_gpu();
+    let (device, queue) = (&gpu.device, &gpu.queue);
+    let (registry, mut palette, source) = crystal_palette();
+    let black = registry.id_of("coal").unwrap();
+    let glass = registry.id_of("glass").unwrap();
+    let ice = registry.id_of("ice").unwrap();
+    // The direct eye ray cannot see the emitter. A vertical pane
+    // separates it from the horizontal sheet in the reflection.
+    let mut p = grazing_sheet(&gpu, &mut palette, source, black);
+    p.set_quality(QualityTier::HIGH);
+    let tracer = ReferenceRenderer::new(device);
+    let config = ReferenceConfig::default()
+        .with_resolution(48, 64)
+        .with_spp(32)
+        .with_max_bounces(3);
+    let mut builder = S64Builder::new();
+    let mut sample = |pane, depth: u8| {
+        let cells = std::array::from_fn(|i| {
+            let cell = LocalPos::from_index(i);
+            match cell.y {
+                14 | 30 => black,
+                15 => glass,
+                _ if cell.z == 6 => source,
+                _ if (17 - depth..17).contains(&cell.z) => pane,
+                _ => 0,
+            }
+        });
+        p.upsert_chunk_s64(
+            ChunkCoord { x: 0, y: 0, z: 0 },
+            &builder.build_for_chunk_material(&cells),
+        )
+        .unwrap();
+        p.flush_scene_arena(device, queue);
+        p.reset_temporal_history();
+        let (w, _, raw) = p.render_and_readback_reflect_raw(device, queue);
+        let reference = tracer
+            .render_presenter_scene(device, queue, &p, &config)
+            .unwrap();
+        assert!(reference.all_finite());
+        let measured = mean_rgb(&raw, w, 4, 14, 20, 18);
+        let expected = mean_rgb(&reference.pixels, 48, 9, 29, 40, 36);
+        for c in 0..3 {
+            // The half-resolution band has 64 GGX samples and the
+            // corresponding reference band has 6944 Fresnel draws.
+            assert!(
+                (expected[c] - measured[c]).abs() < 0.25,
+                "pane {pane}, depth {depth}: {measured:?} vs {expected:?}"
+            );
+        }
+        measured
+    };
+    let open = sample(0, 0);
+    let thin = sample(glass, 1);
+    let thick = sample(glass, 3);
+    let blocked = sample(black, 1);
+    assert_glass_attenuation(open, thin, thick, blocked, palette[usize::from(glass)]);
+    let frozen = sample(ice, 1);
+    assert!(frozen[0] < frozen[2] && frozen[2] < thin[2], "{frozen:?}");
+}
+
 #[test]
 fn ice_and_glass_reflect_near_and_distant_light_once_at_grazing_incidence() {
     let gpu = shared_test_gpu();
     let (device, queue) = (&gpu.device, &gpu.queue);
     let (registry, mut palette, emitter) = crystal_palette();
     let backing = registry.id_of("coal").unwrap();
-    // Disable the rock relief on the source so its procedural cracks
-    // don't change the incident radiance between sampling footprints.
-    palette[usize::from(emitter)].albedo_roughness[3] = 0.15;
-    palette[usize::from(backing)].albedo_roughness = [0.0, 0.0, 0.0, 1.0];
+    let mut presenter = grazing_sheet(&gpu, &mut palette, emitter, backing);
     let radiance = palette[usize::from(emitter)].metallic_emission_opacity_ior[1];
-    let mut presenter = crystal_presenter(&gpu, &palette, 48, 64);
-    presenter.set_camera_origin(16, 16, 29);
-    // Half a metre above the sheet. The centre rays have incidence
-    // cosines near 1/8, where Schlick overestimates the return from ice.
-    presenter.set_camera_angles(0.0, -0.125_f32.asin());
     let tracer = ReferenceRenderer::new(device);
     // One interface event followed by either the emitter or black backing.
     let config = ReferenceConfig::default()

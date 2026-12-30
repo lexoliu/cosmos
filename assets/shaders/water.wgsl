@@ -594,6 +594,7 @@ fn crystal_lighting(@builtin(global_invocation_id) gid: vec3<u32>) {
 }
 
 //!include "common/ice_sky.wgsl"
+//!include "common/ice_work.wgsl"
 //!include "common/crystal.wgsl"
 
 fn pair_tile(tile: vec2<u32>, capillary: bool) -> bool {

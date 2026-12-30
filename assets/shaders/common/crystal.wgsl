@@ -1,21 +1,3 @@
-fn secondary_crystal(hit: RayHit, start: vec3<f32>, view: vec3<f32>, distance: f32) -> ProceduralSurface {
-    let geom = hit.normal;
-    let id = hit.material;
-    let bands = surface_filter(geom, view, distance);
-    let rough = material_roughness_of(id);
-    let color = material_albedo_of(id);
-    if (bands.detail <= 1e-3) {
-        return ProceduralSurface(color, rough, geom, 0.5);
-    }
-    let basis = growth_frame(voxel_radial(hit.voxel));
-    let offset = fma(-view, vec3<f32>(hit.distance), start - vec3<f32>(hit.voxel));
-    let p = vec3<f32>(surface_voxel(hit.voxel)) + offset;
-    var s = evaluate_crystal_ice_surface(color, rough, p * basis, geom * basis,
-                                         material_opacity_of(id), bands.micro, bands.fine, bands.detail);
-    s.normal = basis * s.normal;
-    return s;
-}
-
 struct CrystalInput {
     pd: vec4<f32>,
     geom: vec3<f32>,
@@ -79,22 +61,6 @@ fn write_path(q: SampleGroup, source: CrystalInput, light: WaterLight) {
     textureStore(hdr_out, q.pixel, vec4<f32>(half_radiance(color), 1.0));
 }
 
-// A path segment starts just inside its incident medium. The three
-// spare scalar lanes of the RGB fields carry solar transmittance on
-// the queue. The direct integrator keeps the same values in registers.
-struct CrystalRay {
-    pos: vec3<f32>, footprint: f32,
-    dir: vec3<f32>, medium: u32,
-    weight: vec3<f32>, pixel: u32,
-    sum: vec3<f32>, slot: u32,
-    normal: vec3<f32>, sun_r: f32,
-    visibility: vec3<f32>, sun_g: f32,
-    sky: vec3<f32>, sun_b: f32,
-    // While travelling, the layer is the frost RGBA at the interface.
-    // On a solid backing it becomes the voxel and hit distance.
-    layer: vec4<u32>,
-}
-
 fn crystal_crossings() -> u32 {
     return 2u * (1u + params.reflection_bounces);
 }
@@ -130,7 +96,7 @@ fn is_backing(hit: RayHit) -> bool {
 // Integrate to the next change of medium. A solid bed receives the
 // water segment with its caustic lighting in backing_radiance.
 fn travel_crystal(ray: ptr<function, CrystalRay>, up: vec3<f32>, local_up: vec3<f32>,
-                  access: WaterLightAccess) -> RayHit {
+                  access: WaterLightAccess, secondary: bool) -> RayHit {
     let start = (*ray).pos;
     let dir = (*ray).dir;
     let medium = (*ray).medium;
@@ -138,12 +104,19 @@ fn travel_crystal(ray: ptr<function, CrystalRay>, up: vec3<f32>, local_up: vec3<
     if (medium == 0u) {
         hit = trace_scene(start, dir, 96.0);
         if (!hit.hit) {
-            (*ray).sum += (*ray).weight * water_sky_sample(dir, up, true);
+            // The GGX lobe already has a separate solar glint.
+            var sky: vec3<f32>;
+            if (secondary) {
+                sky = cloud_reflection(dir, sky_radiance_indirect(dir));
+            } else {
+                sky = water_sky_sample(dir, up, true);
+            }
+            (*ray).sum += (*ray).weight * sky;
         }
     } else {
         hit = trace_medium(start, dir, MAX_WATER_TRACE_DIST, medium);
         let water = is_liquid_water(medium);
-        if (!water || !hit.hit || !is_backing(hit)) {
+        if (secondary || !water || !hit.hit || !is_backing(hit)) {
             var volume: MediumSegment;
             if (water) {
                 volume = water_segment(hit.distance, dir, up, refracted_sun(up, sun_dir()), access);
@@ -292,7 +265,7 @@ fn trace_crystal(q: SampleGroup, source: CrystalInput) -> WaterLight {
                 access = path_light(true, true, ray.medium, ray.pos, ray.normal, local_up,
                                     lateral, q.pixel, point, false);
             }
-            let hit = travel_crystal(&ray, up, local_up, access);
+            let hit = travel_crystal(&ray, up, local_up, access, false);
             if (!hit.hit) {
                 break;
             }

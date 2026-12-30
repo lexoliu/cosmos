@@ -143,6 +143,17 @@ impl MaterialGpu {
             == MATERIAL_FLAG_GRASS_TURF.to_bits()
     }
 
+    // Negative classes are partially filled liquids. A ray can also
+    // pass between blades or through gaps in the two foliage classes.
+    pub(crate) const fn has_subcell_geometry(&self) -> bool {
+        let kind = self.subsurface_color_pad[3];
+        let class = kind.round_ties_even().to_bits();
+        kind < 0.0
+            || self.is_grass_turf()
+            || class == MATERIAL_FLAG_POROUS_FOLIAGE.to_bits()
+            || class == PINE_NEEDLES.to_bits()
+    }
+
     /// Mirror the class tag and opaque-panel exception in `is_crystal`.
     pub(crate) fn is_transparent_crystal(&self) -> bool {
         self.subsurface_color_pad[3].round_ties_even().to_bits()

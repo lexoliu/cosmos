@@ -14,7 +14,7 @@
 //   3            payload_base
 //   4..10        resident voxel bounds (min inclusive, max exclusive)
 //   10..12       empty chunk layers at the low and high faces
-//   12..         optional near-field pages (512 S64 words per chunk)
+//   12..         camera index (compact branches or a 4³ chunk window)
 //   hash table   hash_capacity * 4: [coord.x, coord.y, coord.z, offset + 1]
 //   payload      S64 words, low half then high half
 //
@@ -58,6 +58,12 @@ struct DynamicBvhNodeGpu {
 @group(0) @binding(16) var<storage, read> dynamic_bodies: array<DynamicBodyGpu>;
 @group(0) @binding(17) var<storage, read> dynamic_bvh_nodes: array<DynamicBvhNodeGpu>;
 @group(0) @binding(18) var<storage, read> dynamic_s64_words: array<u32>;
+
+// A complete directory removes the tree walk. Only the subset without
+// partial liquid, grass, porous foliage or detached terrain can also
+// omit intersections inside a voxel.
+override COMPACT_INDEX: bool = false;
+override WHOLE_VOXELS: bool = false;
 
 const SCENE_NO_BODY: u32 = 0xFFFFFFFFu;
 const DYNAMIC_BODY_FLAG_ACTIVE: u32 = 1u;
@@ -128,6 +134,25 @@ fn occupied_min() -> vec3<i32> {
 
 fn occupied_max() -> vec3<i32> {
     return scene_aabb_max_i() - air_layers(scene_words[5].y);
+}
+
+// Test this plane only at a cell boundary. Clipping an occupied
+// interval to a rounded exit distance would change its optical depth.
+// An L0 lookup may expand an occupied leaf to its 16 m parent.
+fn sky_exit(origin: vec3<f32>, dir: vec3<f32>, end: f32) -> f32 {
+    let n = params.sky_plane.xyz;
+    let rate = dot(n, dir);
+    if (rate <= 1e-4) {
+        return end;
+    }
+    let cell = vec3<i32>(floor(origin));
+    let delta = vec3<f32>(cell - scene_camera_voxel()) + fract(origin);
+    let reach = f32(SCENE_ROOT_CHILD_AXIS - SCENE_LEAF_AXIS) * dot(abs(n), vec3<f32>(1.0));
+    let top = params.sky_plane.w + select(0.0, reach, end > SCENE_L1_MAX_DISTANCE);
+    // Include the roundoff of both projections and the parametric
+    // boundary crossing, even for an almost parallel ray.
+    let margin = 16.0 * 1.1920929e-7 * (1.0 + dot(abs(delta), abs(n)) + end + abs(top));
+    return min(end, (top + margin - dot(n, delta)) / rate);
 }
 
 /// Four 16-bit material slots fit in a single aligned S64 word.
@@ -348,11 +373,56 @@ fn sample_chunk_lod(address: u32, local: vec3<i32>, min_lod: u32,
     return sample_mixed_leaf(payload, desc_hi, local);
 }
 
+// The first two pages are common to every box. Page 0 is an absent
+// chunk and page 1 an absent branch in an occupied chunk. The dense
+// table of branch headers starts immediately after these pages.
+fn sample_compact(world: vec3<i32>, min_lod: u32) -> SceneSample {
+    let start = scene_aabb_min_i();
+    let extent = vec3<u32>(scene_aabb_max_i() - start);
+    let pos = vec3<u32>(world - start);
+    if (any(pos >= extent)) {
+        return SceneSample(0u, SCENE_CHUNK_AXIS, 1.0, 0u);
+    }
+    let size = extent >> vec3<u32>(5u);
+    let chunk = dot(pos >> vec3<u32>(5u), vec3<u32>(1u, size.x, size.x * size.y));
+    let cell = vec3<u32>(world);
+    let root = dot((cell >> vec3<u32>(4u)) & vec3<u32>(1u), vec3<u32>(1u, 2u, 4u));
+    let base = 6u; // 12 u32 header words, addressed in pairs
+    let branch = scene_words[base + 2u * 32u + chunk * 8u + root];
+    let page = branch.x & 0xffffu;
+    if (min_lod == SCENE_LOD_L0) {
+        let mat = branch.x >> 16u;
+        let span = select(SCENE_ROOT_CHILD_AXIS, SCENE_CHUNK_AXIS, page == 0u);
+        return SceneSample(mat, select(1, span, mat == 0u), 1.0, 0u);
+    }
+    let index = dot((cell >> vec3<u32>(2u)) & vec3<u32>(3u), vec3<u32>(1u, 4u, 16u));
+    let pair = scene_words[base + 32u * page + (index >> 1u)];
+    let entry = select(pair.x, pair.y, (index & 1u) != 0u);
+    let constant = (entry & SCENE_UNIFORM_LEAF_FLAG_HI) != 0u;
+    let span = i32((entry >> 16u) & 63u);
+    let mat = entry & 0x7ffu;
+    let coarse = min_lod == SCENE_LOD_L1;
+    // Mixed leaves carry the dominant id, a six-bit relative payload
+    // and both S64 masks. Uniform lanes read a safe, unused header word
+    // to keep neighbouring rays on the same instruction stream.
+    let payload = branch.y + (((entry >> 11u) & 63u) << 4u);
+    let sample = sample_mixed_leaf(select(payload, 0u, constant), entry >> 1u, world);
+    let coarse_skip = select(1, SCENE_LEAF_AXIS, mat == 0u);
+    return SceneSample(
+        select(select(sample.material, mat, coarse), entry & 0xffffu, constant),
+        select(select(sample.skip, coarse_skip, coarse), span, constant),
+        1.0, select(sample.layers, 0u, constant || coarse),
+    );
+}
+
 fn sample_terrain(
     world: vec3<i32>,
     cache: ptr<function, ChunkCache>,
     min_lod: u32,
 ) -> SceneSample {
+    if (COMPACT_INDEX || (params.scene_flags & SCENE_COMPACT) != 0u) {
+        return sample_compact(world, min_lod);
+    }
     let local = world & vec3<i32>(SCENE_CHUNK_AXIS - 1);
     // The 4³ window is centred on the closest chunk boundary. Divide
     // before adding the half-chunk bias to keep the high coordinates exact.
@@ -389,7 +459,7 @@ fn sample_volume(
     min_lod: u32,
 ) -> SceneSample {
     let sample = sample_terrain(world, cache, min_lod);
-    if (sample.material >= params.first_liquid_layer) {
+    if (!WHOLE_VOXELS && sample.material >= params.first_liquid_layer) {
         // Render-only liquid entries store the optical material and negative
         // occupied height. Game probes always return the original species.
         let layer = material_of(sample.material).subsurface_color_pad;
@@ -681,7 +751,7 @@ fn trace_single_dynamic_body(
         let cell = voxel & vec3<i32>(~(sample.skip - 1));
         let crossing = cell_exit(cell, sample.skip, origin_cell, origin_frac, local_dir, inv_dir);
         if (sample.material != 0u) {
-            let leaf = body.payload_meta.w != 0u && material_is_porous_foliage(sample.material);
+            let leaf = !WHOLE_VOXELS && body.payload_meta.w != 0u && material_is_porous_foliage(sample.material);
             if (leaf && mode >= BODY_SHADOW) {
                 if (mode == BODY_SHADOW_DETAIL && detail_count < 2u
                         && t * scale < FOLIAGE_SHADOW_DETAIL_MAX_DIST) {
@@ -1409,13 +1479,20 @@ fn trace_medium_static(origin: vec3<f32>, dir: vec3<f32>, max_dist: f32, medium:
     return miss;
 }
 
-fn trace_medium(origin: vec3<f32>, dir: vec3<f32>, max_dist: f32, medium: u32) -> RayHit {
-    let terrain = trace_medium_static(origin, dir, max_dist, medium);
-    let body = trace_dynamic_bodies(origin, dir, terrain.distance, BODY_SURFACE);
+// The two static walks end differently on a miss. In either case a
+// moving body can still be the first surface anywhere up to max_dist.
+fn nearest_surface(origin: vec3<f32>, dir: vec3<f32>, max_dist: f32, terrain: RayHit) -> RayHit {
+    let limit = select(max_dist, terrain.distance, terrain.hit);
+    let body = trace_dynamic_bodies(origin, dir, limit, BODY_SURFACE);
     if (body.hit) {
         return body;
     }
     return terrain;
+}
+
+fn trace_medium(origin: vec3<f32>, dir: vec3<f32>, max_dist: f32, medium: u32) -> RayHit {
+    let terrain = trace_medium_static(origin, dir, max_dist, medium);
+    return nearest_surface(origin, dir, max_dist, terrain);
 }
 
 fn trace_water_medium(origin: vec3<f32>, dir: vec3<f32>, max_dist: f32) -> RayHit {
@@ -1444,8 +1521,11 @@ fn trace_static_scene(origin: vec3<f32>, dir: vec3<f32>, max_distance: f32) -> R
     let far = select(occupied_min(), occupied_max(), dir > vec3<f32>(0.0));
     let bound = (vec3<f32>(far - origin_cell) - origin_frac) * slopes.slabs;
     let exit = select(bound, vec3<f32>(1e30), slopes.slabs == vec3<f32>(0.0));
-    let stop = max(MEADOW_RANGE, min(exit.x, min(exit.y, exit.z)));
+    let occupied_end = min(exit.x, min(exit.y, exit.z));
     let t_limit = min(max_distance, scene_box.t_exit + 0.05);
+    let turf = !WHOLE_VOXELS && (params.scene_flags & SCENE_NO_TURF) == 0u;
+    let meadow = select(0.0, MEADOW_RANGE, turf);
+    let stop = max(meadow, min(occupied_end, sky_exit(origin, dir, t_limit)));
     let step_sign = vec3<i32>(axis_sign(dir.x), axis_sign(dir.y), axis_sign(dir.z));
     let inv_dir = slopes.cells;
     var t = scene_box.t_enter;
@@ -1472,7 +1552,7 @@ fn trace_static_scene(origin: vec3<f32>, dir: vec3<f32>, max_distance: f32) -> R
             if (
                 t < FOLIAGE_DETAIL_MAX_DIST
                     && min_lod == SCENE_LOD_L2
-                    && material_is_porous_foliage(sample.material)
+                    && !WHOLE_VOXELS && material_is_porous_foliage(sample.material)
             ) {
                 let leaf_hit = trace_foliage_voxel_hit(
                     voxel,
@@ -1500,7 +1580,7 @@ fn trace_static_scene(origin: vec3<f32>, dir: vec3<f32>, max_distance: f32) -> R
         let cell = voxel & vec3<i32>(~(sample.skip - 1));
         let crossing = cell_exit(cell, sample.skip, origin_cell, origin_frac, dir, inv_dir);
 
-        if ((params.scene_flags & SCENE_NO_TURF) == 0u && sample.material == 0u && t < MEADOW_RANGE) {
+        if (turf && sample.material == 0u && t < MEADOW_RANGE) {
             let leave = min(crossing.distance, t_limit);
             let blade = trace_meadow(origin_cell, origin_frac, dir, cell, sample.skip,
                                      t, min(leave, MEADOW_RANGE), &cache);
@@ -1727,13 +1807,8 @@ fn trace_scene_gi(origin: vec3<f32>, dir: vec3<f32>, max_distance: f32) -> RayHi
 /// Unified scene ray march intersecting both static world chunks and rotated
 /// dynamic VoxelBody instances, returning the closest hit.
 fn trace_scene(origin: vec3<f32>, dir: vec3<f32>, max_distance: f32) -> RayHit {
-    let static_hit = trace_static_scene(origin, dir, max_distance);
-    let dyn_limit = select(max_distance, static_hit.distance, static_hit.hit);
-    let dyn_hit = trace_dynamic_bodies(origin, dir, dyn_limit, BODY_SURFACE);
-    if (dyn_hit.hit) {
-        return dyn_hit;
-    }
-    return static_hit;
+    let terrain = trace_static_scene(origin, dir, max_distance);
+    return nearest_surface(origin, dir, max_distance, terrain);
 }
 
 /// Whole-voxel scene ray march for interaction targeting so players target whole
@@ -1797,6 +1872,7 @@ fn trace_shadow_transmittance_impl(
         return moving;
     }
     let t_limit = scene_box.t_exit;
+    let stop = sky_exit(origin, dir, t_limit);
     let inv_dir = slopes.cells;
     var t = scene_box.t_enter;
     var voxel = origin_cell;
@@ -1872,7 +1948,7 @@ fn trace_shadow_transmittance_impl(
         }
 
         t = max(t, crossing.distance);
-        if (t >= t_limit) {
+        if (t >= stop) {
             break;
         }
         voxel = adjacent_voxel(cell, span, origin_frac + dir * t, origin_cell, crossing.normal);
@@ -1946,6 +2022,7 @@ fn trace_static_optics(
         return vec3<f32>(1.0);
     }
     let t_limit = scene_box.t_exit;
+    let stop = sky_exit(origin, dir, t_limit);
     let inv_dir = slopes.cells;
     var t = scene_box.t_enter;
     var voxel = origin_cell;
@@ -1990,7 +2067,7 @@ fn trace_static_optics(
         }
 
         t = max(t, crossing.distance);
-        if (t >= t_limit) {
+        if (t >= stop) {
             break;
         }
         voxel = adjacent_voxel(cell, span, origin_frac + dir * t, origin_cell, crossing.normal);

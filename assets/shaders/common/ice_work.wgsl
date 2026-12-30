@@ -44,19 +44,34 @@ const PAGE_JOBS = ICE_JOBS - MAX_TILE_RAYS;
 const PAGES = 6u;
 const MAX_TILES = PAGES * (PAGE_JOBS / (TILE_LANES * 4u));
 
+// When the eye paths finish, reuse their storage for 128-byte rays
+// and 32-byte records with the returned light and both transmission
+// weights. Each strip can request two live rays per pixel.
+struct LobePair {
+    finished: vec3<f32>, first_transmission: f32,
+    weight: vec3<f32>, second_transmission: f32,
+}
+
+const REFLECT_LANES = 64u;
+const STRIP_RAYS = 2u * REFLECT_LANES;
+const REFLECT_RAYS = (ICE_JOBS * 4u / 5u / STRIP_RAYS) * STRIP_RAYS;
+const REFLECTION_PAGE = 0xffffffffu;
+
+const ICE_NEXT_MEDIUM = 0u;
+const ICE_NEXT_AIR = 1u;
+const ICE_END_COUNT = 2u;
+const ICE_MISS_COUNT = 3u;
+const ICE_REGION_RAYS = 4u;
+
 struct IceWork {
+    counts: array<atomic<u32>, 5>,
     phase: u32,
     ready: u32,
-    next_medium: atomic<u32>,
-    end_count: atomic<u32>,
-    next_air: atomic<u32>,
     in_medium: u32,
     page: u32,
-    region_rays: atomic<u32>,
-    miss_count: atomic<u32>,
     pending: u32,
     reflected_groups: atomic<u32>,
-    reserved_pairs: atomic<u32>,
+    reserved_rays: atomic<u32>,
 
     // The directory survives all pages in the region. A lane's ticket
     // packs its ray offset above a bit per independently traced sample.
@@ -68,23 +83,21 @@ struct IceWork {
     even: array<u32, ICE_JOBS>,
     odd: array<u32, ICE_JOBS>,
     backing: array<u32, ICE_JOBS>,
-    rays: array<CrystalRay, ICE_JOBS>,
+    rays: array<CrystalRay, STORED_RAYS>,
+    lobes: array<LobePair>,
 }
 @group(1) @binding(1) var<storage, read_write> ice_work: IceWork;
 
-const REFLECT_LANES = 64u;
-const REFLECT_PIXELS = ICE_JOBS / 2u;
-
 fn secondary_page() -> bool {
-    return atomicLoad(&ice_work.reflected_groups) != 0u;
+    return ice_work.page == REFLECTION_PAGE;
 }
 
 fn enqueue_ice(id: u32, air: bool) {
     var slot: u32;
     if (air) {
-        slot = ICE_JOBS - 1u - atomicAdd(&ice_work.next_air, 1u);
+        slot = ICE_JOBS - 1u - reserve_rays(ICE_NEXT_AIR, 1u);
     } else {
-        slot = atomicAdd(&ice_work.next_medium, 1u);
+        slot = reserve_rays(ICE_NEXT_MEDIUM, 1u);
     }
     if ((ice_work.phase & 1u) == 0u) {
         ice_work.even[slot] = id;
@@ -100,7 +113,7 @@ fn request_sky(id: u32, ray: ptr<function, CrystalRay>, material: u32, up: vec3<
     if (query.slot != SKY_READY) {
         // Each ray is either finished or active, never both. Their lists
         // share a buffer, growing from opposite ends.
-        ice_work.backing[ICE_JOBS - 1u - atomicAdd(&ice_work.miss_count, 1u)] = id;
+        ice_work.backing[ICE_JOBS - 1u - reserve_rays(ICE_MISS_COUNT, 1u)] = id;
     }
 }
 

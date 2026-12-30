@@ -6,6 +6,8 @@
 //! and chunk streaming mutate only touched payload blocks and hash slots
 //! instead of repacking and re-uploading the entire loaded world.
 
+mod compact;
+
 use bytemuck::cast_slice;
 use cosmos_core::coord::{CHUNK_SIZE, ChunkCoord};
 use rustc_hash::FxHashMap;
@@ -15,7 +17,7 @@ use crate::platform::BufferUploadPath;
 use crate::s64::{S64, S64Lod};
 use crate::scene::{
     LEAVES_PER_CHUNK, ResolvedLeaf, SCENE_HASH_SLOT_WORDS, SCENE_HEADER_WORDS, SceneBounds,
-    SceneView, chunk_hash,
+    SceneView, SkyPlane, chunk_hash,
 };
 
 /// Default GPU voxel residency budget from spec 05 (~220 MB across L2 + L1 + L0).
@@ -240,7 +242,8 @@ struct NearField {
 
 impl NearField {
     const EDGE: i32 = 4;
-    const WORDS: usize = Self::EDGE.pow(3) as usize * LEAVES_PER_CHUNK * 2;
+    // The two layouts share the same 1 MiB reservation.
+    const WORDS: usize = (1 << 20) / size_of::<u32>();
 
     fn around(camera: [i32; 3]) -> Self {
         let size = i64::try_from(CHUNK_SIZE).expect("chunk edge");
@@ -271,7 +274,7 @@ struct ArenaSlot {
     class_index: usize,
     used_u64: u32,
     lod: S64Lod,
-    occupied: bool,
+    roots: u8,
 }
 
 /// Persistent CPU-mirrored GPU scene arena with size-class free-list allocation,
@@ -290,6 +293,9 @@ pub struct SceneArena {
     lod_counts: LodCounts,
     bounds: SceneBounds,
     near_field: Option<NearField>,
+    compact: Option<compact::Directory>,
+    coverage: compact::Coverage,
+    sky: Option<SkyPlane>,
 }
 
 impl Default for SceneArena {
@@ -339,6 +345,9 @@ impl SceneArena {
             lod_counts: LodCounts::default(),
             bounds: SceneBounds::default(),
             near_field: None,
+            compact: None,
+            coverage: compact::Coverage::default(),
+            sky: None,
         }
     }
 
@@ -360,7 +369,7 @@ impl SceneArena {
 
     fn update_page(&mut self, coord: ChunkCoord) {
         let page = match self.slots.get(&coord) {
-            Some(slot) if slot.occupied => self.view().resolved_chunk(slot.offset_u64),
+            Some(slot) if slot.roots != 0 => self.view().resolved_chunk(slot.offset_u64),
             _ => [ResolvedLeaf::AIR; LEAVES_PER_CHUNK],
         };
         let start = NearField::page(coord);
@@ -381,6 +390,15 @@ impl SceneArena {
         if previous == Some(next) {
             return false;
         }
+        // Reorient the plane with the camera window. Between crossings
+        // its normal remains a valid separating direction as the eye moves.
+        self.sky = None;
+        if previous.is_none() {
+            self.compact = self.pack_directory();
+        }
+        if self.compact.is_some() {
+            return true;
+        }
         let [xs, ys, zs] = next.first.map(|v| v..v + NearField::EDGE);
         for z in zs {
             for y in ys.clone() {
@@ -395,11 +413,43 @@ impl SceneArena {
         true
     }
 
-    fn update_directory(&mut self, coord: ChunkCoord, old: Option<bool>, new: Option<bool>) {
-        if self.near_field.is_some_and(|field| field.contains(coord)) {
-            self.update_page(coord);
+    fn update_sky(&mut self, normal: [f32; 3]) {
+        if self.sky.is_none() && self.payload_base() != SCENE_HEADER_WORDS {
+            let mut plane = SkyPlane::new(normal);
+            let view = self.view();
+            for (&coord, slot) in &self.slots {
+                if slot.roots != 0 {
+                    plane.include(view, coord, slot.offset_u64);
+                }
+            }
+            self.sky = Some(plane);
+        }
+    }
+
+    pub(crate) fn sky_plane(&self, camera: [i32; 3]) -> [f32; 4] {
+        self.sky.map_or([0.0; 4], |plane| plane.relative_to(camera))
+    }
+
+    fn update_directory(&mut self, coord: ChunkCoord, old: Option<u8>, new: Option<u8>) {
+        self.coverage
+            .update(coord, old.unwrap_or_default(), new.unwrap_or_default());
+        let old = old.map(|mask| mask != 0);
+        let new = new.map(|mask| mask != 0);
+        // A replacement can raise or lower the roof without changing
+        // occupancy. Rebuild only when the previous peak may have gone.
+        if let Some(plane) = &mut self.sky {
+            if plane.peak == Some(coord) {
+                self.sky = None;
+            } else if new == Some(true) {
+                plane.include(
+                    SceneView::new(&self.words),
+                    coord,
+                    self.slots[&coord].offset_u64,
+                );
+            }
         }
         if old == new {
+            self.refresh_directory(coord, false);
             return;
         }
         if let Some(occupied) = old {
@@ -409,6 +459,7 @@ impl SceneArena {
             self.bounds.insert(coord, occupied);
         }
         let bounds = self.bounds.header();
+        self.refresh_directory(coord, self.words[4..10] != bounds[..6]);
         if self.words[4..SCENE_HEADER_WORDS] != bounds {
             self.words[4..SCENE_HEADER_WORDS].copy_from_slice(&bounds);
             self.record_dirty(4, SCENE_HEADER_WORDS);
@@ -551,7 +602,7 @@ impl SceneArena {
             return Ok(());
         }
         let lod = s64.lod_level();
-        let occupied = crate::s64::occupied_root(source[0]);
+        let roots = crate::s64::root_mask(source[0]);
         let new_class = Self::size_class_for(source.len())?;
         let used_u64 = u32::try_from(source.len()).expect("s64 length overflowed u32");
 
@@ -572,10 +623,10 @@ impl SceneArena {
                     class_index: new_class,
                     used_u64,
                     lod,
-                    occupied,
+                    roots,
                 },
             );
-            self.update_directory(coord, Some(existing.occupied), Some(occupied));
+            self.update_directory(coord, Some(existing.roots), Some(roots));
             return Ok(());
         }
 
@@ -592,7 +643,7 @@ impl SceneArena {
                 class_index: new_class,
                 used_u64,
                 lod,
-                occupied,
+                roots,
             },
         ) {
             self.free_lists[old.class_index].push(old.offset_u64);
@@ -601,13 +652,13 @@ impl SceneArena {
                 self.adjust_lod_count(lod, 1);
             }
             self.update_hash_slot(coord, new_offset);
-            self.update_directory(coord, Some(old.occupied), Some(occupied));
+            self.update_directory(coord, Some(old.roots), Some(roots));
         } else {
             self.adjust_lod_count(lod, 1);
             self.insert_hash_slot(coord, new_offset);
             self.words[0] = u32::try_from(self.slots.len()).expect("chunk count overflowed u32");
             self.record_dirty(0, 1);
-            self.update_directory(coord, None, Some(occupied));
+            self.update_directory(coord, None, Some(roots));
         }
 
         Ok(())
@@ -628,7 +679,7 @@ impl SceneArena {
         self.delete_hash_slot(coord);
         self.words[0] = u32::try_from(self.slots.len()).expect("chunk count overflowed u32");
         self.record_dirty(0, 1);
-        self.update_directory(coord, Some(old.occupied), None);
+        self.update_directory(coord, Some(old.roots), None);
         true
     }
 
@@ -646,6 +697,9 @@ impl SceneArena {
         self.lod_counts = LodCounts::default();
         self.bounds = SceneBounds::default();
         self.near_field = None;
+        self.compact = None;
+        self.coverage = compact::Coverage::default();
+        self.sky = None;
         self.words[0] = 0;
         // We are discarding pending writes. Invalidate every CPU page so
         // even a reload of the same region is uploaded on the next view.
@@ -1044,12 +1098,18 @@ impl GpuSceneArena {
     pub(crate) fn sync_index(
         &mut self,
         camera: [i32; 3],
+        up: [f32; 3],
         device: &wgpu::Device,
         queue: &wgpu::Queue,
     ) {
         if self.arena.position_index(camera) && self.arena.has_pending_writes() {
             self.flush(device, queue);
         }
+        self.arena.update_sky(up);
+    }
+
+    pub(crate) const fn has_compact_index(&self) -> bool {
+        self.arena.compact.is_some()
     }
 
     pub(crate) const fn has_index(&self) -> bool {
@@ -1252,6 +1312,10 @@ mod tests {
         let east = ChunkCoord { x: 2, ..west };
         let red = builder.build_for_chunk_material(&boxed_chunk(1));
         let green = builder.build_for_chunk_material(&boxed_chunk(2));
+        // A coarse resident exercises the camera window and S64 walk.
+        arena
+            .upsert_chunk(ChunkCoord { x: 4, ..west }, &red.to_l1())
+            .unwrap();
         arena.upsert_chunk(west, &red).unwrap();
         arena.upsert_chunk(east, &green).unwrap();
         assert!(arena.position_index([-16, 0, 0]));
@@ -1276,6 +1340,9 @@ mod tests {
         arena.upsert_chunk(east, &red).unwrap();
         assert_eq!(arena.words()[page], 1);
         arena.clear();
+        arena
+            .upsert_chunk(ChunkCoord { x: 4, ..west }, &red.to_l1())
+            .unwrap();
         arena.upsert_chunk(east, &red).unwrap();
         assert!(arena.position_index([16, 0, 0]));
         for dirty in arena.take_dirty_ranges() {
@@ -1287,6 +1354,61 @@ mod tests {
             &gpu[..arena.payload_end()],
             &arena.words()[..arena.payload_end()]
         );
+    }
+
+    #[test]
+    fn sky_plane_tracks_occupied_leaves_across_edits_lod_changes_and_eviction() {
+        let mut arena = SceneArena::for_camera();
+        let mut builder = S64Builder::new();
+        let camera = [-17, 5, 0];
+        let up = [-0.6, 0.8, 0.0];
+        let base = ChunkCoord { x: -1, y: 0, z: 0 };
+        let overhang = ChunkCoord { y: 1, ..base };
+        let pane = |builder: &mut S64Builder, x, y, lod| {
+            let mut cells = boxed_chunk(0);
+            cells[LocalPos::new(x, y, 20).to_index()] = 16;
+            builder.build_for_chunk_lod(&cells, lod)
+        };
+        let check = |arena: &mut SceneArena, expected: [i32; 2]| {
+            arena.update_sky(up);
+            let [nx, ny, nz, h] = arena.sky_plane(camera);
+            assert_eq!([nx, ny, nz].map(f32::to_bits), up.map(f32::to_bits));
+            let [x, y] = expected;
+            let top = f64::mul_add(
+                f64::from(y - camera[1]),
+                f64::from(ny),
+                f64::from(x - camera[0]) * f64::from(nx),
+            );
+            assert!((f64::from(h) - top).abs() < 1e-5);
+        };
+        let lower = pane(&mut builder, 15, 2, S64Lod::L2);
+        arena.upsert_chunk(base, &lower).unwrap();
+        assert!(arena.position_index(camera));
+        check(&mut arena, [-20, 4]);
+        // Same occupancy and allocation class. A mixed leaf may fill
+        // its entire L1 cube although the pane itself is one metre.
+        arena
+            .upsert_chunk(base, &pane(&mut builder, 2, 10, S64Lod::L2))
+            .unwrap();
+        check(&mut arena, [-32, 12]);
+        arena
+            .upsert_chunk(overhang, &pane(&mut builder, 11, 20, S64Lod::L1))
+            .unwrap();
+        check(&mut arena, [-24, 56]);
+        arena
+            .upsert_chunk(overhang, &pane(&mut builder, 11, 20, S64Lod::L0))
+            .unwrap();
+        check(&mut arena, [-32, 64]);
+        assert!(arena.remove_chunk(overhang));
+        check(&mut arena, [-32, 12]);
+        arena.upsert_chunk(base, &lower).unwrap();
+        check(&mut arena, [-20, 4]);
+        let other = [16, 5, 0];
+        assert!(arena.position_index(other));
+        arena.update_sky([0.0, 0.0, -1.0]);
+        assert_eq!(arena.sky_plane(other)[3].to_bits(), (-20.0f32).to_bits());
+        arena.clear();
+        assert_eq!(arena.sky_plane(other).map(f32::to_bits), [0; 4]);
     }
 
     #[test]

@@ -52,9 +52,13 @@ The codebase implements S64 in `render/src/s64/mod.rs` with `S64` (containing `d
 
 All chunk S64 data lives in a single large storage buffer. An index table maps `ChunkCoord → buffer offset`. Shaders access any chunk by looking up the index table — no per-chunk rebinding.
 
-The interactive camera uses a read-only index for L2 and L1 terrain queries in a 128 m cube centred on the nearest chunk boundary. The index occupies 256 KiB between the scene header and payload. Each of its 4×4×4 chunk pages has 512 aligned entries of eight bytes each. A constant entry stores the material and skip extent. A mixed entry stores the absolute address of the existing S64 voxel data, the dominant material for L1 and the leaf masks. The decoder still resolves liquid heights from the palette.
+The interactive camera reserves 1 MiB between the scene header and S64 payload for a read-only terrain index. Both layouts address the existing voxel data. Liquid fill still comes from the palette. Moving bodies keep their own transforms and S64 data. The reference renderer walks S64 directly.
 
-Wrap page coordinates modulo four. Update incoming pages on camera movement and refresh a resident page on edits, relocation or eviction. Upload only changed pages with the existing dirty ranges. Queries outside the cube, L0 queries and reference renders use the tree directly. Moving bodies keep their own transforms and S64 data.
+When the full-detail resident box fits, store eight branch headers per chunk and a 64-word page per occupied 16 m branch. Share two air pages for missing chunks and missing branches. A header holds the page index, the 16-bit L0 material and the address of the first mixed payload in the branch. Constant entries store a 16-bit material and skip extent. A mixed entry stores the L1 material in bits 0–10, a relative index in units of 16 S64 words in bits 11–16 and both uniformity masks in bits 17–30. Bit 31 marks constants. Refresh only changed headers and pages on edits and relocation. Recycle pages on removal and rebuild the directory when the resident box changes.
+
+For a larger box, a coarse resident chunk or a mixed leaf that cannot be encoded exactly, use a 128 m cube centred on the nearest chunk boundary. Wrap its 4×4×4 chunk pages modulo four. Each page has 512 eight-byte entries holding either a constant or the absolute payload address, dominant material and masks. Refresh incoming pages on camera movement and changed pages on edits and eviction. L0 and queries outside this window use S64.
+
+Track the number of occupied branches across edits and return to the full directory as soon as the resident box fits again. The camera and ice kernels can omit the tree walk when the full box is indexed. Omit intersections within individual voxels only if the scene also has no partial liquids, grass blades, porous foliage or detached terrain. Use the same material inventory for streamed edits and full rebuilds. Preserve moving objects and their shadows.
 
 ### Indirect dispatch
 
@@ -69,6 +73,8 @@ Transfer (chunk upload) and compute (ray march, shading) are built as independen
 The header addresses the S64 payload at the front of the buffer and the hash index at the back. Both grow into the free space between them. Rehash only the index when its capacity changes. On buffer growth, copy the old payload on the GPU and apply the batched dirty ranges after the copy in the same submission. The initial upload skips unused space.
 
 Keep the bounds of all resident chunks for terrain and horizon transitions. The final two header words record empty outer layers at the low and high faces, with ten bits per axis measured in chunks. Clip optical and shadow rays against the occupied bounds. Preserve the near grass interval where blades can extend into an empty chunk.
+
+Track the highest occupied corner along local up at the camera window. Enclose each occupied 4 m leaf and each resident L0 branch. Allow for expansion to a 16 m parent on rays that can reach L0. Test this bound at cell crossings so it removes empty steps without clipping a transmission interval. Update it on edits, removal and camera window changes. Test moving bodies separately.
 
 Use shared primary storage on devices with `MAPPABLE_PRIMARY_BUFFERS`. Map at creation and stream subsequent edits through `queue.write_buffer()` so frames reading this storage never need to drain for a new CPU mapping. Use reusable staging buffers on other devices and for ordered writes during growth.
 
@@ -205,7 +211,11 @@ Use the same rotating 2×2 sampling pattern as water for secondary paths on smoo
 
 Eye rays through thin sheets stay in one workgroup. When a full-detail 4 m cube consists entirely of transparent ice or glass, compact unfinished rays across tiles after each crossing. Keep the two lobes, air gaps, critical-angle tests and per-pixel resolve identical to the direct pass. Use GPU-written indirect dispatch counts and reuse at most 24 MiB of scratch space. A tile stays on one page so every tap sees its own leaders. Larger views process as many pages as needed without dropping paths.
 
-After the eye rays resolve, reuse their queue and sky cache for reflections. A half-resolution pixel can launch one transmitted path per specular contact. Keep the two returns together until both are complete. Reserve room for a whole group before assigning its pixels and return unused slots as pixels finish. The next page starts at the first unassigned group.
+For queued eye paths, classify and resolve a tile with one invocation per pixel. Publish the leading samples before their neighbours test compatibility or filter the returned light. Keep each tile’s tickets until its page resolves.
+
+On Metal devices with subgroup operations, reserve a contiguous range per active subgroup and use the exclusive prefix sum of requested counts to give each lane its slots. Other devices reserve per lane. Queue order must not affect how light contributions are combined.
+
+After the eye rays resolve, reuse their queue and sky cache for reflections. A half-resolution pixel can launch one transmitted path per specular contact. Reserve two slots per pixel before assigning a 64-pixel strip. Return a slot immediately for each finished contribution. Only continuing paths use a 128-byte ray record. Keep the completed light and both transmission weights in a 32-byte record alongside the first live ray. Sum both contributions in specular bounce order. The next page starts at the first unassigned strip.
 
 Keep sky and solar transmission separate. On sunlit upper ice faces, reuse the solar-disc shadow sample and attenuate it over the distance to the interior probe. For submerged 2×3 groups, compute both light terms for the first horizontal contact before tracing the two lobes. The shadow mask and scene colour carry these terms until the crystal pass reads them. Steep faces retain their lateral sky integral.
 

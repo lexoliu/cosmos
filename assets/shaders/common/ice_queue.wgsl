@@ -37,21 +37,21 @@ fn active_tiles() -> u32 {
     let tiles = width * ((params.height + height - 1u) / height);
     let region = region_tiles();
     let n = min(region, tiles - (ice_work.page / PAGES) * region);
-    return select(0u, n, atomicLoad(&ice_work.region_rays) > (ice_work.page % PAGES) * PAGE_JOBS);
+    return select(0u, n, atomicLoad(&ice_work.counts[ICE_REGION_RAYS]) > (ice_work.page % PAGES) * PAGE_JOBS);
 }
 
 fn reset_page() {
     ice_work.phase = 0u;
-    atomicStore(&ice_work.next_medium, 0u);
-    atomicStore(&ice_work.end_count, 0u);
-    atomicStore(&ice_work.miss_count, 0u);
+    atomicStore(&ice_work.counts[ICE_NEXT_MEDIUM], 0u);
+    atomicStore(&ice_work.counts[ICE_END_COUNT], 0u);
+    atomicStore(&ice_work.counts[ICE_MISS_COUNT], 0u);
 }
 
 @compute @workgroup_size(1)
 fn advance_ice() {
     ice_work.page++;
     if (ice_work.page % PAGES == 0u) {
-        atomicStore(&ice_work.region_rays, 0u);
+        atomicStore(&ice_work.counts[ICE_REGION_RAYS], 0u);
     }
     commands.seed = vec3<u32>(active_tiles(), 1u, 1u);
     reset_page();
@@ -61,14 +61,15 @@ fn advance_ice() {
 // can contribute a transmission at either of the two specular hits.
 @compute @workgroup_size(1)
 fn begin_reflections() {
+    ice_work.page = REFLECTION_PAGE;
     let size = half_render_size(params.width, params.height);
     let groups = (size.x * size.y + REFLECT_LANES - 1u) / REFLECT_LANES;
     let left = groups - atomicLoad(&ice_work.reflected_groups);
     // WebGPU guarantees 65535 workgroups per dimension. Another
     // page can pick up the remaining strips even at native 8K.
     commands.seed = vec3<u32>(min(left, 65535u), 1u, 1u);
-    atomicStore(&ice_work.reserved_pairs, 0u);
-    atomicStore(&ice_work.region_rays, 0u);
+    atomicStore(&ice_work.reserved_rays, 0u);
+    atomicStore(&ice_work.counts[ICE_REGION_RAYS], 0u);
     reset_page();
 }
 
@@ -85,17 +86,17 @@ fn medium_groups() -> u32 {
 @compute @workgroup_size(1)
 fn swap_ice() {
     ice_work.phase++;
-    ice_work.in_medium = atomicExchange(&ice_work.next_medium, 0u);
-    ice_work.ready = ice_work.in_medium + atomicExchange(&ice_work.next_air, 0u);
+    ice_work.in_medium = atomicExchange(&ice_work.counts[ICE_NEXT_MEDIUM], 0u);
+    ice_work.ready = ice_work.in_medium + atomicExchange(&ice_work.counts[ICE_NEXT_AIR], 0u);
     let groups = vec3<u32>((ice_work.ready + 63u) / 64u, 1u, 1u);
-    ice_work.pending = atomicExchange(&ice_work.miss_count, 0u);
+    ice_work.pending = atomicExchange(&ice_work.counts[ICE_MISS_COUNT], 0u);
     commands.solve = vec3<u32>(corner_groups() + 2u * medium_groups(), 1u, 1u);
     commands.step = groups;
     if (ice_work.phase == 1u) {
         commands.shade = groups;
         if (secondary_page()) {
-            let pairs = atomicLoad(&ice_work.region_rays);
-            commands.resolve = vec3<u32>((pairs + 63u) / 64u, 1u, 1u);
+            let rays = atomicLoad(&ice_work.counts[ICE_REGION_RAYS]);
+            commands.resolve = vec3<u32>((rays + 63u) / 64u, 1u, 1u);
         } else {
             commands.resolve = vec3<u32>(active_tiles(), 1u, 1u);
         }
@@ -180,82 +181,78 @@ fn solve_ice(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(local_invoc
     }
 }
 
-// Only the leader's own lane reads its geometry during classification.
-// The final resolve can therefore use this mask without tracing seam
-// paths again or repeating the plane and critical-angle tests.
-fn trace_mask(tile: vec2<u32>, thread: u32, paired: bool, rows: u32) -> u32 {
-    var mask = 0u;
-    for (var cohort = 0u; cohort < 2u * rows; cohort++) {
-        let q = tile_sample(tile, thread, cohort, paired, rows);
-        let c = crystal_input(q);
-        if (c.first == 0u) {
-            continue;
-        }
-        if (!c.rim) {
-            if (cohort == 0u) {
-                publish_path(q, c.pd.xyz, c.geom, c.kind, c.face, WaterLight());
-            } else if (reuse_path(q, c.pd.xyz, c.geom, c.kind)) {
-                continue;
-            }
-        }
-        mask |= 1u << cohort;
-    }
-    return mask;
-}
+// One invocation per pixel. Only the first row of lanes publishes the
+// leaders used for classification. Paired diagonal samples always trace
+// their own path, and both leaders publish before the resolve filter.
+var<workgroup> ray_masks: array<atomic<u32>, TILE_LANES>;
+var<workgroup> ray_tickets: array<u32, TILE_LANES>;
 
-@compute @workgroup_size(32)
-fn seed_ice(@builtin(workgroup_id) block: vec3<u32>, @builtin(local_invocation_index) thread: u32) {
+@compute @workgroup_size(TILE_LANES * COHORTS)
+fn seed_ice(@builtin(workgroup_id) block: vec3<u32>, @builtin(local_invocation_index) lane: u32) {
     let tile = ice_tile(block.x);
-    let paired = pair_tile(tile, false);
     let rows = ice_rows();
     let lobes = ice_paths();
+    let thread = lane % TILE_LANES;
+    let cohort = lane / TILE_LANES;
     let index = block.x * TILE_LANES + thread;
     let classify = (ice_work.page % PAGES) == 0u;
-    var mask: u32;
-    if (classify) {
-        mask = trace_mask(tile, thread, paired, rows);
-        let ticket = atomicAdd(&tile_jobs, countOneBits(mask) * lobes);
-        mask |= ticket << COHORTS;
-        ice_work.tickets[index] = mask;
-    } else {
-        mask = ice_work.tickets[index];
+    if (!classify && lane == 0u) {
+        tile_begin = page_offset(ice_work.base[block.x]);
+    }
+    let q = tile_sample(tile, thread, cohort, pair_tile(tile, false), rows);
+    var c: CrystalInput;
+    if (classify && cohort < 2u * rows) {
+        c = crystal_input(q);
+        if (c.first != 0u && cohort == 0u && !c.rim) {
+            publish_path(q, c.pd.xyz, c.geom, c.kind, c.face, WaterLight());
+        }
     }
     workgroupBarrier();
-    if (thread == 0u) {
+    if (classify && c.first != 0u &&
+        (c.rim || cohort == 0u || !reuse_path(q, c.pd.xyz, c.geom, c.kind))) {
+        atomicOr(&ray_masks[thread], 1u << cohort);
+    }
+    workgroupBarrier();
+    if (cohort == 0u) {
         if (classify) {
-            let count = atomicLoad(&tile_jobs);
-            var base = PAGES * PAGE_JOBS;
-            if (count != 0u) {
-                base = atomicAdd(&ice_work.region_rays, count);
-            }
-            ice_work.base[block.x] = base;
-            tile_begin = page_offset(base);
+            let mask = atomicLoad(&ray_masks[thread]);
+            let ticket = atomicAdd(&tile_jobs, countOneBits(mask) * lobes);
+            let value = (ticket << COHORTS) | mask;
+            ice_work.tickets[index] = value;
+            ray_tickets[thread] = value;
         } else {
-            tile_begin = page_offset(ice_work.base[block.x]);
+            ray_tickets[thread] = ice_work.tickets[index];
         }
+    }
+    workgroupBarrier();
+    if (lane == 0u && classify) {
+        let count = atomicLoad(&tile_jobs);
+        var base = PAGES * PAGE_JOBS;
+        if (count != 0u) {
+            base = atomicAdd(&ice_work.counts[ICE_REGION_RAYS], count);
+        }
+        ice_work.base[block.x] = base;
+        tile_begin = page_offset(base);
     }
     let first = workgroupUniformLoad(&tile_begin);
-    if (first == ICE_JOBS) {
+    let mask = ray_tickets[thread];
+    if (first == ICE_JOBS || (mask & (1u << cohort)) == 0u) {
         return;
     }
-    for (var cohort = 0u; cohort < 2u * rows; cohort++) {
-        if ((mask & (1u << cohort)) == 0u) {
-            continue;
+    if (!classify) {
+        c = crystal_input(q);
+    }
+    let first_id = ice_slot(first, cohort, mask);
+    for (var lobe = 0u; lobe < lobes; lobe++) {
+        let id = first_id + lobe;
+        var ray: CrystalRay;
+        if (lobe == 1u || c.f < 1.0) {
+            ray = begin_crystal(c, lobe == 1u);
+            ray.pixel = q.pixel.y * params.width + q.pixel.x;
+            request_sky(id, &ray, c.first, c.up);
+            enqueue_ice(id, false);
         }
-        let q = tile_sample(tile, thread, cohort, paired, rows);
-        let c = crystal_input(q);
-        let first_id = ice_slot(first, cohort, mask);
-        for (var lobe = 0u; lobe < lobes; lobe++) {
-            let id = first_id + lobe;
-            var ray: CrystalRay;
-            if (lobe == 1u || c.f < 1.0) {
-                ray = begin_crystal(c, lobe == 1u);
-                ray.pixel = q.pixel.y * params.width + q.pixel.x;
-                request_sky(id, &ray, c.first, c.up);
-                enqueue_ice(id, false);
-            }
-            ice_work.rays[id] = ray;
-        }
+        ice_work.rays[id] = ray;
     }
 }
 
@@ -301,7 +298,7 @@ fn step_ice(@builtin(global_invocation_id) gid: vec3<u32>) {
         ray.slot = pack_gbuffer_material_body(hit.material, hit.body_index + 1u);
         ray.layer = vec4<u32>(vec3<u32>(hit.voxel), bitcast<u32>(hit.distance));
         ice_work.rays[id] = ray;
-        ice_work.backing[atomicAdd(&ice_work.end_count, 1u)] = id;
+        ice_work.backing[reserve_rays(ICE_END_COUNT, 1u)] = id;
     } else if (!hit.hit || phase == crystal_crossings()) {
         ice_work.rays[id].sum = ray.sum;
         if (!secondary && phase == 1u) {
@@ -325,7 +322,7 @@ fn backing_hit(ray: CrystalRay) -> RayHit {
 
 @compute @workgroup_size(64)
 fn shade_ice(@builtin(global_invocation_id) gid: vec3<u32>) {
-    if (gid.x >= atomicLoad(&ice_work.end_count)) {
+    if (gid.x >= atomicLoad(&ice_work.counts[ICE_END_COUNT])) {
         return;
     }
     let id = ice_work.backing[gid.x];
@@ -346,12 +343,12 @@ fn shade_ice(@builtin(global_invocation_id) gid: vec3<u32>) {
         ice_work.rays[id].sky = access.sky;
     }
     // No refracted paths remain. Reuse their index buffer for lit hits.
-    ice_work.even[atomicAdd(&ice_work.miss_count, 1u)] = id;
+    ice_work.even[reserve_rays(ICE_MISS_COUNT, 1u)] = id;
 }
 
 @compute @workgroup_size(64)
 fn lit_ice(@builtin(global_invocation_id) gid: vec3<u32>) {
-    if (gid.x >= atomicLoad(&ice_work.miss_count)) {
+    if (gid.x >= atomicLoad(&ice_work.counts[ICE_MISS_COUNT])) {
         return;
     }
     let id = ice_work.even[gid.x];
@@ -361,41 +358,45 @@ fn lit_ice(@builtin(global_invocation_id) gid: vec3<u32>) {
     ice_work.rays[id].sum = ray.sum + ray.weight * value;
 }
 
-@compute @workgroup_size(32)
-fn resolve_ice(@builtin(workgroup_id) block: vec3<u32>, @builtin(local_invocation_index) thread: u32) {
-    if (thread == 0u) {
+@compute @workgroup_size(TILE_LANES * COHORTS)
+fn resolve_ice(@builtin(workgroup_id) block: vec3<u32>, @builtin(local_invocation_index) lane: u32) {
+    if (lane == 0u) {
         tile_begin = page_offset(ice_work.base[block.x]);
     }
     let first = workgroupUniformLoad(&tile_begin);
     if (first == ICE_JOBS) {
         return;
     }
+    let thread = lane % TILE_LANES;
+    let cohort = lane / TILE_LANES;
     let mask = ice_work.tickets[block.x * TILE_LANES + thread];
     let tile = ice_tile(block.x);
-    let paired = pair_tile(tile, false);
     let rows = ice_rows();
-    let lobes = ice_paths();
-    for (var cohort = 0u; cohort < 2u * rows; cohort++) {
-        wait_for_leaders(cohort);
-        let q = tile_sample(tile, thread, cohort, paired, rows);
-        let c = crystal_input(q);
-        if (c.first == 0u) {
-            continue;
-        }
-        var light: WaterLight;
-        if ((mask & (1u << cohort)) == 0u) {
-            light = filtered_light(q, c.pd.xyz, c.geom, c.kind, WaterInterface(c.face, c.surface.roughness));
-        } else {
-            let slot = ice_slot(first, cohort, mask);
-            light.refracted = ice_work.rays[slot].sum;
-            light.visibility = ice_work.rays[slot].visibility;
-            if (lobes == 2u) {
-                light.reflected = ice_work.rays[slot + 1u].sum;
-            }
-            if (!c.rim) {
-                publish_path(q, c.pd.xyz, c.geom, c.kind, c.face, light);
-            }
-        }
-        write_path(q, c, light);
+    let q = tile_sample(tile, thread, cohort, pair_tile(tile, false), rows);
+    var c: CrystalInput;
+    if (cohort < 2u * rows) {
+        c = crystal_input(q);
     }
+    let valid = c.first != 0u;
+    let own = (mask & (1u << cohort)) != 0u;
+    var light: WaterLight;
+    if (valid && own) {
+        let slot = ice_slot(first, cohort, mask);
+        light.refracted = ice_work.rays[slot].sum;
+        light.visibility = ice_work.rays[slot].visibility;
+        if (ice_paths() == 2u) {
+            light.reflected = ice_work.rays[slot + 1u].sum;
+        }
+        if (!c.rim) {
+            publish_path(q, c.pd.xyz, c.geom, c.kind, c.face, light);
+        }
+    }
+    workgroupBarrier();
+    if (!valid) {
+        return;
+    }
+    if (!own) {
+        light = filtered_light(q, c.pd.xyz, c.geom, c.kind, WaterInterface(c.face, c.surface.roughness));
+    }
+    write_path(q, c, light);
 }

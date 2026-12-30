@@ -1994,9 +1994,9 @@ fn reflected_panes_keep_both_bounces_across_queue_pages() {
         21 => red,
         _ => 0,
     });
-    // 321 × 297 samples exceed the 86,016 pairs on one page and leave
-    // both a partial strip and a partial workgroup at the end.
-    let mut p = crystal_presenter(&gpu, &palette, 643, 595);
+    // 401 × 391 samples span pages even with only one continuing
+    // lobe per pixel. The last strip and workgroup are both partial.
+    let mut p = crystal_presenter(&gpu, &palette, 803, 783);
     p.upsert_chunk_s64(
         ChunkCoord { x: 0, y: 0, z: 0 },
         &S64Builder::new().build_for_chunk_material(&cells),
@@ -2007,12 +2007,14 @@ fn reflected_panes_keep_both_bounces_across_queue_pages() {
         p.set_quality(tier);
         p.reset_temporal_history();
         let (w, h, raw) = p.render_and_readback_reflect_raw(device, queue);
-        assert_eq!((w, h), (321, 297));
+        assert_eq!((w, h), (401, 391));
         assert!(
             raw.iter()
                 .all(|px| px[3] > 0.0 && px.iter().all(|v| v.is_finite()))
         );
-        assert!(raw.iter().filter(|px| px[0] > 0.1).count() > 86_016);
+        // Over 90% of the pixels must see red through the pane. This
+        // alone requires more than the 137,600 slots in one page.
+        assert!(raw.iter().filter(|px| px[0] > 0.1).count() * 10 > raw.len() * 9);
         mean_rgb(&raw, w, w / 2 - 8, h / 2 - 8, w / 2 + 8, h / 2 + 8)
     };
     let one = sample(QualityTier::STANDARD);

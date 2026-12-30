@@ -36,7 +36,9 @@
 //!include "common/water.wgsl"
 //!include "procedural_tex.wgsl"
 //!include "common/ice_sky.wgsl"
+const STORED_RAYS = REFLECT_RAYS;
 //!include "common/ice_work.wgsl"
+//!include "common/ice_slots.wgsl"
 
 const REFL_MAX_DISTANCE: f32 = 96.0;
 const REFL_BOUNCE2_MAX_DISTANCE: f32 = 48.0;
@@ -225,16 +227,18 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 
 fn send_reflected(id: u32, source: CrystalRay) {
     var ray = source;
-    // The primary tile directory is free during the reflection pass.
-    let transmission = select(1.0, ray.weight.x, ray.medium != 0u);
-    ice_work.tickets[id] = bitcast<u32>(transmission);
-    if (ray.medium != 0u) {
-        ray.weight = vec3<f32>(1.0);
-        request_sky(id, &ray, ray.medium, radial_up_at(ray.pos));
-        enqueue_ice(id, false);
-    }
+    ray.weight = vec3<f32>(1.0);
+    request_sky(id, &ray, ray.medium, radial_up_at(ray.pos));
+    enqueue_ice(id, false);
     ice_work.rays[id] = ray;
 }
+
+// The first record owns the pixel. Two high bits distinguish first
+// only (zero), both, or second only. The other record never resolves.
+const BOTH_LOBES = 1u << 30u;
+const SECOND_ONLY = 2u << 30u;
+const PIXEL_MASK = BOTH_LOBES - 1u;
+const FOLLOWER = 0xffffffffu;
 
 var<workgroup> strip_start: u32;
 
@@ -242,13 +246,13 @@ var<workgroup> strip_start: u32;
 fn seed_reflections(@builtin(local_invocation_index) lid: u32) {
     let size = half_render_size(params.width, params.height);
     let pixels = size.x * size.y;
-    // Reserve the worst case before claiming a strip. A pixel that
-    // finishes here returns its pair. A rejected group consumes no
-    // input, so the next page resumes at the first unclaimed strip.
+    // Reserve the worst case before claiming a strip. Each lane gives
+    // back any unused slots. Rejected groups consume no input, so the
+    // next page resumes at the first unclaimed strip.
     if (lid == 0u) {
         strip_start = pixels;
-        let used = atomicAdd(&ice_work.reserved_pairs, REFLECT_LANES);
-        if (used <= REFLECT_PIXELS - REFLECT_LANES) {
+        let used = atomicAdd(&ice_work.reserved_rays, STRIP_RAYS);
+        if (used <= REFLECT_RAYS - STRIP_RAYS) {
             strip_start = atomicAdd(&ice_work.reflected_groups, 1u) * REFLECT_LANES;
         }
     }
@@ -264,28 +268,60 @@ fn seed_reflections(@builtin(local_invocation_index) lid: u32) {
     let pixel = vec2<u32>(slot / rows, row + slot % rows);
     let index = pixel.y * size.x + pixel.x;
     var sample = reflect_at(pixel, true);
-    if (sample.first.medium == 0u && sample.second.medium == 0u) {
+    let first = sample.first.medium != 0u;
+    let second = sample.second.medium != 0u;
+    let count = u32(first) + u32(second);
+    if (count < 2u) {
+        release_rays(2u - count);
+    }
+    if (count == 0u) {
         textureStore(reflect_out, pixel, sample.light);
-        atomicSub(&ice_work.reserved_pairs, 1u);
         return;
     }
-    let pair = atomicAdd(&ice_work.region_rays, 1u);
-    sample.first.pixel = index;
-    send_reflected(2u * pair, sample.first);
-    send_reflected(2u * pair + 1u, sample.second);
+    let id = reserve_rays(ICE_REGION_RAYS, count);
+    ice_work.lobes[id] = LobePair(
+        select(sample.first.sum, sample.second.sum, first),
+        select(1.0, sample.first.weight.x, first),
+        sample.second.visibility,
+        select(1.0, sample.second.weight.x, second),
+    );
+    if (first) {
+        sample.first.pixel = index | select(0u, BOTH_LOBES, second);
+        send_reflected(id, sample.first);
+        if (second) {
+            sample.second.pixel = FOLLOWER;
+            send_reflected(id + 1u, sample.second);
+        }
+    } else {
+        sample.second.visibility = sample.first.visibility;
+        sample.second.pixel = index | SECOND_ONLY;
+        send_reflected(id, sample.second);
+    }
 }
 
 @compute @workgroup_size(64)
 fn resolve_reflections(@builtin(global_invocation_id) gid: vec3<u32>) {
-    if (gid.x >= atomicLoad(&ice_work.region_rays)) {
+    let id = gid.x;
+    if (id >= atomicLoad(&ice_work.counts[ICE_REGION_RAYS])) {
         return;
     }
-    let id = 2u * gid.x;
-    let index = ice_work.rays[id].pixel;
+    let packed = ice_work.rays[id].pixel;
+    if (packed == FOLLOWER) {
+        return;
+    }
+    let index = packed & PIXEL_MASK;
+    let kind = packed & ~PIXEL_MASK;
     let width = half_render_size(params.width, params.height).x;
     let pixel = vec2<u32>(index % width, index / width);
-    let first = bitcast<f32>(ice_work.tickets[id]) * ice_work.rays[id].sum;
-    let second = bitcast<f32>(ice_work.tickets[id + 1u]) * ice_work.rays[id + 1u].sum;
-    let light = ice_work.rays[id].visibility * (first + ice_work.rays[id + 1u].visibility * second);
+    let info = ice_work.lobes[id];
+    let current = ice_work.rays[id].sum;
+    let first = info.first_transmission * select(current, info.finished, kind == SECOND_ONLY);
+    var value = select(current, info.finished, kind == 0u);
+    if (kind == BOTH_LOBES) {
+        value = ice_work.rays[id + 1u].sum;
+    }
+    let second = info.second_transmission * value;
+    // Keep the order of the specular sum independent of which lobe finished first.
+    let light = ice_work.rays[id].visibility * fma(info.weight, second, first);
     textureStore(reflect_out, pixel, vec4<f32>(max(light, vec3<f32>(0.0)), 1.0));
 }

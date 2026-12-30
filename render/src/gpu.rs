@@ -50,10 +50,13 @@ pub struct GpuContext {
 #[must_use]
 pub fn optional_device_features(adapter: &wgpu::Adapter) -> wgpu::Features {
     let mut desired = wgpu::Features::SHADER_F16 | wgpu::Features::TIMESTAMP_QUERY;
-    if matches!(
-        adapter.get_info().device_type,
-        wgpu::DeviceType::IntegratedGpu
-    ) {
+    let info = adapter.get_info();
+    // Metal can allocate a single contiguous range for all active
+    // lanes of a SIMD group in the crystal queues.
+    if info.backend == wgpu::Backend::Metal {
+        desired |= wgpu::Features::SUBGROUP;
+    }
+    if info.device_type == wgpu::DeviceType::IntegratedGpu {
         desired |= wgpu::Features::MAPPABLE_PRIMARY_BUFFERS;
     }
     adapter.features() & desired
@@ -62,7 +65,7 @@ pub fn optional_device_features(adapter: &wgpu::Adapter) -> wgpu::Features {
 /// Request a device with negotiated optional features, falling back cleanly
 /// to `Features::empty()` if an adapter rejects them.
 ///
-/// Negotiates `SHADER_F16`, `MAPPABLE_PRIMARY_BUFFERS`, and `TIMESTAMP_QUERY`.
+/// See [`optional_device_features`] for the features requested on each adapter.
 ///
 /// # Errors
 ///
